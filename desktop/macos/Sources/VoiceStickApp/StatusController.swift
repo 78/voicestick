@@ -64,7 +64,6 @@ final class StatusController {
         }
     }
 
-    private static let batteryPercentagePreference = "showBatteryPercentageInMenuBar"
     private static let compactStatusItemWidth: CGFloat = 18
     private let statusItem = NSStatusBar.system.statusItem(withLength: StatusController.compactStatusItemWidth)
     private let menu = NSMenu()
@@ -95,9 +94,15 @@ final class StatusController {
     private var deviceThemeColors: [String: OverlayThemeColor]
     private var deviceOverlayPositions: [String: OverlayPosition]
     private var connectedDevices: [ConnectedVoiceStickDevice] = []
-    private var batteryStatusByDeviceID: [String: DeviceBatteryStatus] = [:]
-    private var showsBatteryPercentage: Bool {
-        UserDefaults.standard.bool(forKey: Self.batteryPercentagePreference)
+    private var batteryStatusByDeviceID: [String: DeviceBatteryStatus] = [:] {
+        didSet {
+            for (deviceID, overlay) in overlays {
+                let percent = batteryStatusByDeviceID[deviceID]?.percent
+                if oldValue[deviceID]?.percent != percent {
+                    overlay.setBatteryPercentage(percent)
+                }
+            }
+        }
     }
     private var firmwareInfoByDeviceID: [String: DeviceFirmwareInfo] = [:]
     private var interactionMode: InteractionMode
@@ -159,7 +164,6 @@ final class StatusController {
     func setBatteryStatus(_ status: DeviceBatteryStatus, for deviceID: String) {
         guard batteryStatusByDeviceID[deviceID] != status else { return }
         batteryStatusByDeviceID[deviceID] = status
-        updateStatusButton()
         rebuildMenu()
     }
 
@@ -204,14 +208,6 @@ final class StatusController {
         }
 
         addDeviceItems()
-
-        let batteryPercentageItem = makeMenuItem(
-            title: "Show Battery Percentage in Menu Bar",
-            symbolName: "battery.100",
-            action: #selector(toggleBatteryPercentage)
-        )
-        batteryPercentageItem.state = showsBatteryPercentage ? .on : .off
-        menu.addItem(batteryPercentageItem)
 
         addInputItems()
 
@@ -631,22 +627,13 @@ final class StatusController {
 
     private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        var title = ""
-        var description = "VoiceStick: \(appStatus.accessibilityDescription)"
-        if showsBatteryPercentage, connectedDevices.count == 1, let device = connectedDevices.first,
-           let battery = batteryStatusByDeviceID[device.deviceID] {
-            title = "\(battery.percent)%"
-            description += ", battery \(title)"
-        }
-
+        let description = "VoiceStick: \(appStatus.accessibilityDescription)"
         button.image = Self.symbolImage(
             named: appStatus.symbolName(hasConnectedDevices: !connectedDevices.isEmpty),
             accessibilityDescription: appStatus.accessibilityDescription,
             pointSize: 16
         )
-        button.title = title
-        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
-        statusItem.length = title.isEmpty ? Self.compactStatusItemWidth : NSStatusItem.variableLength
+        button.imagePosition = .imageOnly
         button.toolTip = description
         button.setAccessibilityLabel(description)
     }
@@ -719,7 +706,10 @@ final class StatusController {
         if let overlay = overlays[key] {
             return overlay
         }
-        let overlay = OverlayController()
+        let overlay = OverlayController(
+            deviceID: self.deviceID(forOverlayKey: key),
+            batteryPercent: batteryStatusByDeviceID[key]?.percent
+        )
         overlays[key] = overlay
         return overlay
     }
@@ -779,12 +769,6 @@ final class StatusController {
     private func applyOverlayStyle(for deviceID: String?, overlay: OverlayController) {
         overlay.setThemeColor(themeColor(for: deviceID))
         overlay.setPosition(overlayPosition(for: deviceID))
-    }
-
-    @objc private func toggleBatteryPercentage() {
-        UserDefaults.standard.set(!showsBatteryPercentage, forKey: Self.batteryPercentagePreference)
-        updateStatusButton()
-        rebuildMenu()
     }
 
     @objc private func openGames() { onOpenGames?() }

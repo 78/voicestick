@@ -6,11 +6,13 @@ final class OverlayController {
     }
 
     private let window: EditableOverlayPanel
+    private let deviceID: String?
     private let surface = NSView()
     private let container = NSView()
     private let indicator = RecognitionIndicatorView()
     private let textLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
+    private let deviceStatusLabel = NSTextField(labelWithString: "")
     private let outputModeLabel = NSTextField(labelWithString: "")
     private let draftScroll = NSScrollView()
     private let draftEditor = OverlayTextView(frame: .zero)
@@ -36,7 +38,8 @@ final class OverlayController {
     private var position: OverlayPosition = .center
     private var stackIndex = 0
 
-    init() {
+    init(deviceID: String?, batteryPercent: Int?) {
+        self.deviceID = deviceID
         window = EditableOverlayPanel(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 132),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -83,6 +86,16 @@ final class OverlayController {
         hintLabel.lineBreakMode = .byClipping
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        deviceStatusLabel.font = .systemFont(ofSize: 10)
+        deviceStatusLabel.textColor = NSColor.black.withAlphaComponent(0.36)
+        deviceStatusLabel.alignment = .left
+        deviceStatusLabel.lineBreakMode = .byTruncatingTail
+        deviceStatusLabel.usesSingleLineMode = true
+        deviceStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        deviceStatusLabel.isHidden = deviceID == nil
+        setBatteryPercentage(batteryPercent)
+        surface.addSubview(deviceStatusLabel)
+
         outputModeLabel.font = .systemFont(ofSize: 10)
         outputModeLabel.textColor = NSColor.black.withAlphaComponent(0.36)
         outputModeLabel.alignment = .right
@@ -126,9 +139,11 @@ final class OverlayController {
         self.textCenterYConstraint = textCenterYConstraint
 
         NSLayoutConstraint.activate([
-            outputModeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: surface.leadingAnchor, constant: 23),
-            outputModeLabel.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -11),
-            outputModeLabel.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -11),
+            deviceStatusLabel.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 14),
+            deviceStatusLabel.topAnchor.constraint(equalTo: surface.topAnchor, constant: 8),
+            outputModeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: deviceStatusLabel.trailingAnchor, constant: 8),
+            outputModeLabel.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -14),
+            outputModeLabel.topAnchor.constraint(equalTo: deviceStatusLabel.topAnchor),
             container.topAnchor.constraint(equalTo: surface.topAnchor),
             container.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
             container.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
@@ -148,6 +163,13 @@ final class OverlayController {
             draftScroll.leadingAnchor.constraint(equalTo: textLabel.leadingAnchor),
             draftScroll.trailingAnchor.constraint(equalTo: textLabel.trailingAnchor),
         ])
+    }
+
+    func setBatteryPercentage(_ percent: Int?) {
+        guard let deviceID else { return }
+        let name = "VS-\(deviceID)"
+        deviceStatusLabel.stringValue = percent.map { "\(name) · \($0)%" } ?? name
+        deviceStatusLabel.setAccessibilityLabel(percent.map { "\(name), battery \($0) percent" } ?? name)
     }
 
     func setThemeColor(_ color: OverlayThemeColor) {
