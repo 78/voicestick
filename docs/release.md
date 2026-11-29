@@ -41,10 +41,24 @@ The GitHub Actions release workflow validates that `v<VERSION>` matches the push
 
 ## Firmware-Only Release
 
-Set the firmware version in `firmware/version.txt` and push the matching
-`firmware-v<version>` tag. The workflow builds all three boards,
-publishes the OTA and merged images, and updates their OSS manifests. The
-desktop apps keep their separate version and release tags.
+Set the firmware version in `firmware/version.txt` and commit the change.
+Push a tag that matches that version and the boards you want to release.
+
+| Tag | Firmware published |
+| --- | --- |
+| `firmware-v<version>` | All three boards |
+| `firmware-m5stack_stick_s3-v<version>` | M5Stack StickS3 |
+| `firmware-voicestick_c3-v<version>` | VoiceStick C3 |
+| `firmware-magiclick_2p5-v<version>` | MagiClick 2P5 |
+
+For example, tag the release commit with `firmware-magiclick_2p5-v0.5.1`
+to publish MagiClick 2P5 firmware `0.5.1`. To rerun a firmware release manually,
+enter the existing tag in the **Release Build** workflow's `tag` field.
+
+The workflow publishes OTA images, merged images, and manifests for the selected
+boards. Each selected board's OSS `latest/manifest.json` is updated, and GitHub
+Pages picks up those manifests on the next deployment. Other boards keep their
+current OTA versions. The desktop apps use separate version and release tags.
 
 For the firmware that introduces BLE bonding, release macOS and firmware together
 with `v0.3.7`. The updated macOS app can connect to older firmware before upgrading
@@ -56,8 +70,8 @@ is present. An omitted field or platform entry means every app version meets
 the version requirement for that platform. Older apps ignore the field.
 GitHub Pages serves the manifests for current clients. The release also
 updates the existing OSS manifests for installed clients that use those URLs.
-Verify that the Pages manifests report the new firmware and minimum app
-versions and that their OTA and merged URLs are reachable.
+Verify that each selected board's Pages manifest reports the new firmware and
+minimum app versions and that its OTA and merged URLs are reachable.
 
 ## macOS-Only Release
 
@@ -220,7 +234,7 @@ Also confirm these workflow runs are successful:
 - `Release Build`
 - `Deploy Website to GitHub Pages`
 
-The release is complete when:
+For a combined release with all firmware and desktop packages, check:
 
 - macOS appcast entry points to the new Sparkle ZIP.
 - Windows appcast entry points to the new signed MSI.

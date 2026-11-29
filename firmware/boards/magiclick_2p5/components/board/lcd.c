@@ -1,10 +1,15 @@
 #include "board_lcd.h"
 
 #include "driver/gpio.h"
+#include "esp_check.h"
 #include "esp_lcd_gc9a01.h"
 #include "esp_lcd_panel_st7789.h"
 
 #include "magiclick_2p5.h"
+
+static const char *TAG = "magiclick_lcd";
+static const gpio_num_t s_lcd_cs = GPIO_NUM_14;
+static const gpio_num_t s_lcd_reset = GPIO_NUM_17;
 
 /* The 2.5A's GC9107 uses the GC9A01 transport with this initialization table
  * from the upstream xiaozhi-esp32 Magiclick 2P5 board. */
@@ -39,13 +44,17 @@ static const gc9a01_lcd_init_cmd_t s_gc9107_init[] = {
 
 static esp_err_t new_panel(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t *panel)
 {
+    /* Keep the panel out of reset and deselected while the SPI bus is idle in light sleep. */
+    ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(s_lcd_reset), TAG, "keep LCD reset driven in light sleep");
+    ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(s_lcd_cs), TAG, "keep LCD chip select driven in light sleep");
+
     const bool gc9107 = magiclick_2p5_has_gc9107();
     gc9a01_vendor_config_t gc9107_config = {
         .init_cmds = s_gc9107_init,
         .init_cmds_size = sizeof(s_gc9107_init) / sizeof(s_gc9107_init[0]),
     };
     const esp_lcd_panel_dev_config_t config = {
-        .reset_gpio_num = GPIO_NUM_17,
+        .reset_gpio_num = s_lcd_reset,
         .rgb_ele_order = gc9107 ? LCD_RGB_ELEMENT_ORDER_RGB : LCD_RGB_ELEMENT_ORDER_BGR,
         .bits_per_pixel = 16,
         .vendor_config = gc9107 ? &gc9107_config : NULL,
@@ -64,7 +73,7 @@ board_lcd_t board_lcd_config(void)
         .host = SPI3_HOST,
         .sck = GPIO_NUM_15,
         .mosi = GPIO_NUM_16,
-        .cs = GPIO_NUM_14,
+        .cs = s_lcd_cs,
         .dc = GPIO_NUM_18,
         .backlight = GPIO_NUM_13,
         .backlight_inverted = true,
