@@ -6,6 +6,13 @@ The app lives in the top bar as a StatusNotifierItem. Frequent actions stay in
 that short menu. ASR keys, interaction options, per-device appearance, and
 debug settings live in an Adwaita preferences window.
 
+## Install the Debian package
+
+Download the Linux package for Debian 13 (x86-64) from the
+[VoiceStick homepage](https://78.github.io/voicestick/). From the directory
+containing the download, install it with `sudo apt install ./voicestick_<version>_amd64.deb`,
+substituting the downloaded filename. Launch **VoiceStick** from the applications menu.
+
 ## GNOME top-bar icon
 
 Stock GNOME does not host tray icons. Install and enable the AppIndicator
@@ -26,6 +33,7 @@ Debian 13 / Trixie:
 sudo apt install \
   cmake ninja-build g++ pkg-config \
   libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev \
+  libopus-dev libx11-dev libxext-dev libxtst-dev libpango1.0-dev \
   libglib2.0-dev libatspi2.0-dev libssl-dev \
   gnome-shell-extension-appindicator
 ```

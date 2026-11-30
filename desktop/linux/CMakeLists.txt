@@ -86,9 +86,29 @@ add_executable(voicestick_linux_tests
     tests/core_tests.cc
 )
 target_link_libraries(voicestick_linux_tests PRIVATE voicestick_core)
+# The core tests use assert(), including in release builds.
+target_compile_options(voicestick_linux_tests PRIVATE -UNDEBUG)
 
 enable_testing()
 add_test(NAME voicestick_linux_tests COMMAND voicestick_linux_tests)
 
 install(TARGETS VoiceStickApp RUNTIME DESTINATION bin)
 install(FILES resources/me.voicestick.VoiceStick.desktop DESTINATION share/applications)
+
+install(FILES ../../LICENSE DESTINATION share/doc/voicestick RENAME copyright)
+foreach(library cjson tomlplusplus)
+    install(FILES third_party/${library}/LICENSE DESTINATION share/doc/voicestick/${library})
+endforeach()
+
+set(CPACK_GENERATOR DEB)
+set(CPACK_PACKAGE_NAME voicestick)
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Push-to-talk Bluetooth voice input for Linux")
+set(CPACK_PACKAGE_CONTACT "VoiceStick maintainers <78@users.noreply.github.com>")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://78.github.io/voicestick/")
+set(CPACK_DEBIAN_PACKAGE_SECTION utils)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS bluez)
+set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
+set(CPACK_STRIP_FILES ON)
+include(CPack)

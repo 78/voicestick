@@ -76,6 +76,13 @@ Verify that each selected board's Pages manifest reports the new firmware and
 minimum app versions. Verify the OTA URL for each board, the merged URL for ESP
 boards, and the factory ZIP in the SF32 release assets.
 
+## Linux Desktop Release
+
+Set the desktop version in `VERSION` and push the matching `linux-v<version>` tag.
+The Linux release workflow builds and tests the app on Debian 13 amd64, creates
+a `.deb` and SHA-256 checksum, and publishes them as release assets. It then
+redeploys the homepage with a direct link to the newest published Linux package.
+
 ## macOS-Only Release
 
 Set `VERSION` to the macOS release version, commit and push the release commit,
