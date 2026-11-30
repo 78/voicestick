@@ -57,6 +57,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         let transferID: UInt32
         let image: Data
         let chunkSize: Int
+        let dataWriteType: CBCharacteristicWriteType
         var began = false
         var offset = 0
         var lastQueuedProgressOffset = 0
@@ -246,7 +247,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
 
         let writeType: CBCharacteristicWriteType = control.properties.contains(.write) ? .withResponse : .withoutResponse
-        let maxWrite = peripheral.maximumWriteValueLength(for: writeType)
+        // Each control frame occupies one ATT packet, including writes with response.
+        let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
         let frames = BleProtocol.encodeControlFrames(
             jsonData: jsonData,
             maximumWriteLength: maxWrite,
@@ -459,7 +461,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             completion(.failure(FirmwareUpdateError.noConnectedDevice))
             return
         }
-        guard otaCharacteristics[peripheralID] != nil else {
+        guard let characteristic = otaCharacteristics[peripheralID], characteristic.properties.contains(.write) else {
             completion(.failure(FirmwareUpdateError.otaCharacteristicUnavailable))
             return
         }
@@ -468,8 +470,13 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             return
         }
 
+        // Bonded hosts can retain the older SF32 characteristic properties across an update.
+        let sf32 = sessions[peripheralID]?.info?.hardware == "voicestick_sf32"
+        let dataWriteType: CBCharacteristicWriteType = sf32 || !characteristic.properties.contains(.writeWithoutResponse)
+            ? .withResponse : .withoutResponse
+        // Keep a request in a single ATT PDU even if long writes are available.
         let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        guard let chunkSize = BleProtocol.otaChunkSize(maximumWriteLength: maxWrite) else {
+        guard let chunkSize = BleProtocol.otaChunkSize(maximumWriteLength: sf32 ? min(maxWrite, 244) : maxWrite) else {
             completion(.failure(FirmwareUpdateError.otaWriteTooSmall))
             return
         }
@@ -484,6 +491,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             transferID: transferID,
             image: image,
             chunkSize: chunkSize,
+            dataWriteType: dataWriteType,
             progress: progress,
             completion: completion
         )
@@ -871,9 +879,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        guard firmwareUpdateSession?.peripheralID == peripheral.identifier else {
-            return
-        }
+        guard firmwareUpdateSession?.peripheralID == peripheral.identifier,
+              firmwareUpdateSession?.dataWriteType == .withoutResponse else { return }
         sendNextFirmwareUpdateFrame()
     }
 
@@ -917,7 +924,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             firmwareUpdateSession = session
             peripheral.writeValue(payload, for: characteristic, type: .withResponse)
         } else if session.offset < session.image.count {
-            while session.offset < session.image.count && peripheral.canSendWriteWithoutResponse {
+            while session.offset < session.image.count &&
+                    (session.dataWriteType == .withResponse || peripheral.canSendWriteWithoutResponse) {
                 let end = min(session.offset + session.chunkSize, session.image.count)
                 let chunk = session.image.subdata(in: session.offset..<end)
                 let payload = BleProtocol.otaDataPayload(
@@ -925,7 +933,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     offset: UInt32(session.offset),
                     chunk: chunk
                 )
-                peripheral.writeValue(payload, for: characteristic, type: .withoutResponse)
+                peripheral.writeValue(payload, for: characteristic, type: session.dataWriteType)
                 session.offset = end
                 if session.offset - session.lastQueuedProgressOffset >= 64 * 1024 ||
                     session.offset == session.image.count {
@@ -936,9 +944,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                         isDeviceConfirmed: false
                     ))
                 }
+                if session.dataWriteType == .withResponse { break }
             }
             firmwareUpdateSession = session
-            if session.offset == session.image.count {
+            if session.offset == session.image.count && session.dataWriteType == .withoutResponse {
                 sendNextFirmwareUpdateFrame()
             }
         } else if !session.ended {
@@ -988,7 +997,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         if let peripheral = peripherals[session.peripheralID],
            let characteristic = otaCharacteristics[session.peripheralID] {
             let payload = BleProtocol.otaAbortPayload(transferID: session.transferID)
-            peripheral.writeValue(payload, for: characteristic, type: .withoutResponse)
+            peripheral.writeValue(payload, for: characteristic, type: session.dataWriteType)
         }
         sessions[session.peripheralID]?.lastDisplayScene = nil
         sessions[session.peripheralID]?.lastDisplayText = nil

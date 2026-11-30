@@ -402,7 +402,8 @@ enum BleProtocol {
 
     static func encodeControlFrames(jsonData: Data, maximumWriteLength: Int, messageID: inout UInt8) -> [Data] {
         guard !jsonData.isEmpty, jsonData.count <= maxControlMessageBytes else { return [] }
-        let maxWrite = max(maximumWriteLength, 20)
+        // SF32 control_rx accepts up to 244 bytes even on a larger ATT link.
+        let maxWrite = min(max(maximumWriteLength, 20), 244)
         if 4 + jsonData.count <= maxWrite {
             var frame = Data([protocolVersion, typeControlJSON])
             frame.appendLittleEndian(UInt16(jsonData.count))

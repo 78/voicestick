@@ -353,7 +353,8 @@ std::vector<ByteVector> BleProtocol::EncodeControlFrames(
     std::string_view json, std::size_t max_write_len, std::uint8_t& next_msg_id) {
     std::vector<ByteVector> frames;
     if (json.empty() || json.size() > max_control_message_bytes) return frames;
-    const std::size_t effective_mtu = std::max<std::size_t>(max_write_len, 20);
+    // SF32 control_rx accepts up to 244 bytes even on a larger ATT link.
+    const std::size_t effective_mtu = std::clamp<std::size_t>(max_write_len, 20, 244);
 
     if (4 + json.size() <= effective_mtu) {
         ByteVector frame;

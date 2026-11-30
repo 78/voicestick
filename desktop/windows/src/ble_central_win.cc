@@ -633,7 +633,8 @@ void BleCentralWin::CancelFirmwareUpdate() {
         auto payload = BleProtocol::OtaAbortPayload(update_session->transfer_id);
         try {
             device_session->ota_rx_characteristic.WriteValueAsync(
-                BufferFromBytes(payload), GattWriteOption::WriteWithoutResponse);
+                BufferFromBytes(payload), HasWrite(device_session->ota_rx_characteristic)
+                    ? GattWriteOption::WriteWithResponse : GattWriteOption::WriteWithoutResponse);
         } catch (...) {}
     }
     FinishFirmwareUpdate(update_session, false, "Firmware update cancelled.");
@@ -1679,8 +1680,14 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
             FinishFirmwareUpdate(update_session, false, "The Bluetooth link cannot carry a firmware packet.");
             co_return;
         }
-        const auto chunk_size = std::min<std::size_t>(max_pdu - packet_overhead, 244);
 
+        // Bonded hosts may still cache the original SF32 write-command property.
+        bool sf32;
+        {
+            std::lock_guard lock(mutex_);
+            sf32 = session->info && session->info->hardware == "voicestick_sf32";
+        }
+        const auto chunk_size = std::min<std::size_t>(max_pdu - packet_overhead, sf32 ? 232 : 244);
         const auto ota_rx = session->ota_rx_characteristic;
         const auto ble_device = session->ble_device;
         const auto write_payload = [&ota_rx](const ByteVector& payload,
@@ -1728,7 +1735,7 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
         // Limit outstanding commands by ending each batch with a write request.
         // The firmware rejects that request unless it has written every earlier offset.
         constexpr int kPacketsPerBatch = 3;
-        const int packets_per_ack = HasWriteWithoutResponse(ota_rx) ? kPacketsPerBatch : 1;
+        const int packets_per_ack = !sf32 && HasWriteWithoutResponse(ota_rx) ? kPacketsPerBatch : 1;
         LogBleLine("OTA data VS-" + update_session->device_id +
                    " chunk_size=" + std::to_string(chunk_size) +
                    " max_pdu=" + std::to_string(max_pdu) +
@@ -1795,7 +1802,8 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
             co_return;
         }
 
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        // Allow time for SF32 to read back and verify the staged flash image.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(sf32 ? 90 : 10);
         while (!update_session->finished && !shutting_down_ &&
                std::chrono::steady_clock::now() < deadline) {
             co_await winrt::resume_after(std::chrono::milliseconds(100));
