@@ -113,6 +113,8 @@ struct StreamCapabilities: Decodable, Equatable {
 
 struct DisplayCapabilities: Decodable, Equatable {
     let scenes: [String]
+    var output: String?
+    var effects: [String]?
 }
 
 struct DeviceInfoResult: Decodable, Equatable {
@@ -125,6 +127,13 @@ struct DeviceInfoResult: Decodable, Equatable {
     let streams: StreamCapabilities?
     let display: DisplayCapabilities?
     let battery: DeviceBatteryStatus?
+    var nopWindow: [String: Int]?
+
+    var supportsVoiceWindow: Bool {
+        guard let caps = nopWindow, let min = caps["min_interval_ms"], let max = caps["max_interval_ms"],
+              let lease = caps["max_lease_ms"] else { return false }
+        return min <= 300 && max >= 300 && lease >= 5000
+    }
 
     var supportsProtocolV2: Bool {
         protocolVersion == Int(BleProtocol.protocolVersion)
@@ -135,6 +144,7 @@ struct DeviceInfoResult: Decodable, Equatable {
         case hardware
         case firmwareVersion = "firmware_version"
         case deviceUUID = "device_uuid"
+        case nopWindow = "nop_window"
         case maxMessageBytes = "max_message_bytes"
         case buttons
         case streams

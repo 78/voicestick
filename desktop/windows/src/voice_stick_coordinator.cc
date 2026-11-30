@@ -605,7 +605,6 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::uint32_t session_id, co
         HandleSubtitlePrimaryButtonDown(session_id, device_id, start_timestamp_ms);
         return;
     }
-    if (HandleFrontButtonDuringPendingPaste(device_id)) return;
     if (is_showing_asr_error_) RecoverFromAsrError();
     if (session_state_ == SessionState::kRecording && active_device_id_ == device_id) {
         // The device can only send a new START after ending its previous capture.
@@ -659,6 +658,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     const auto t0 = std::chrono::steady_clock::now();
 
     if (frame.IsStart()) {
+        if (!pending_paste_state_.IsIdle()) return;
         std::uint32_t utterance_id = next_utterance_id_++;
         if (next_utterance_id_ == 0) next_utterance_id_ = 1;
         active_capture_utterance_[device_id] = utterance_id;
@@ -1726,15 +1726,19 @@ void VoiceStickCoordinator::SendDisplayState(const std::string& state,
     if (state == "ready") {
         ble_->SetDisplay("idle", "", device_id);
     } else if (state == "recording") {
+        if (device_id) ble_->SetVoiceWindow(*device_id, true);
         ble_->SetDisplay("recording", "", device_id);
     } else if (state == "thinking") {
         ble_->SetDisplay("busy", text, device_id);
     } else if (state == "pending_confirmation") {
-        ble_->SetDisplay("busy", "Press to send", device_id);
+        ble_->SetDisplay("confirmation", "Press to send", device_id);
     } else if (state == "error") {
         ble_->SetDisplay("error", text, device_id);
     } else {
         ble_->SetDisplay("idle", text, device_id);
+    }
+    if (device_id && (state == "ready" || state == "error" || state == "pending_confirmation")) {
+        ble_->SetVoiceWindow(*device_id, false);
     }
 }
 

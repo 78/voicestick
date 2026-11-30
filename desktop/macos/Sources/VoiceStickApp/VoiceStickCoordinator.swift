@@ -627,15 +627,19 @@ final class VoiceStickCoordinator {
         case "ready":
             ble.setDisplay(scene: "idle", text: idleDisplayHint, to: peripheralID)
         case "recording":
+            if let peripheralID { ble.setVoiceWindow(true, to: peripheralID) }
             ble.setDisplay(scene: "recording", text: "", to: peripheralID)
         case "thinking":
             ble.setDisplay(scene: "busy", text: text, to: peripheralID)
         case "pending_confirmation":
-            ble.setDisplay(scene: "busy", text: "Confirm or cancel", to: peripheralID)
+            ble.setDisplay(scene: "confirmation", text: "Confirm or cancel", to: peripheralID)
         case "error":
             ble.setDisplay(scene: "error", text: text, to: peripheralID)
         default:
             break
+        }
+        if let peripheralID, ["ready", "error", "pending_confirmation"].contains(state) {
+            ble.setVoiceWindow(false, to: peripheralID)
         }
     }
 
@@ -769,9 +773,6 @@ final class VoiceStickCoordinator {
             )
             return
         }
-        if handleFrontButtonDuringPendingPaste(peripheralID: peripheralID) {
-            return
-        }
         if isShowingASRError {
             recoverFromASRError()
         }
@@ -827,6 +828,7 @@ final class VoiceStickCoordinator {
 
     func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
         if frame.isStart {
+            guard pendingPasteState.isIdle else { return }
             let utteranceID = nextUtteranceID
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }

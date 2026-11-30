@@ -386,6 +386,22 @@ void BleCentralWin::StartDirectConnect(const std::string& device_id,
                        name.empty() ? "VS-" + device_id : name, device_id, pairing);
 }
 
+void BleCentralWin::SetVoiceWindow(const std::string& device_id, bool active) {
+    std::shared_ptr<DeviceSession> session;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = sessions_by_device_id_.find(device_id);
+        if (it == sessions_by_device_id_.end()) return;
+        session = it->second;
+        if (!active) {
+            if (!session->nop_active) return;
+            session->nop_active = false;
+        }
+    }
+    if (active) RunVoiceWindow(device_id, session);
+    else SendNopWindow(device_id, session, false);
+}
+
 void BleCentralWin::SetDisplay(const std::string& scene,
                                const std::string& text,
                                const std::optional<std::string>& device_id) {
@@ -409,26 +425,43 @@ void BleCentralWin::SetDisplay(const std::string& scene,
         }
     }
     for (auto& [id, session] : targets) {
+        std::uint64_t request;
         {
             std::lock_guard lock(mutex_);
-            if (session->last_display_scene == scene && session->last_display_text == trimmed) {
-                continue;
-            }
+            if (session->last_display_scene == scene && session->last_display_text == trimmed) continue;
             session->last_display_scene = scene;
             session->last_display_text = trimmed;
+            request = ++session->display_request;
         }
-        SendRpc(id, session, [scene, trimmed](std::uint32_t rpc_id) {
-            return BleProtocol::RpcDisplaySet(rpc_id, scene, trimmed);
-        }, [this, session, scene, trimmed](std::optional<ControlRpcResponse> resp) {
-            if (!resp || resp->is_error) {
-                std::lock_guard lock(mutex_);
-                if (session->last_display_scene == scene && session->last_display_text == trimmed) {
-                    session->last_display_scene.reset();
-                    session->last_display_text.reset();
-                }
-            }
-        });
+        WriteDisplay(id, session, scene, trimmed, request, true);
     }
+}
+
+void BleCentralWin::WriteDisplay(const std::string& device_id, std::shared_ptr<DeviceSession> session,
+                                 const std::string& scene, const std::string& text, std::uint64_t request, bool retry) {
+    std::string output;
+    bool supports_breathe;
+    {
+        std::lock_guard lock(mutex_);
+        if (!session->ready || !session->info || session->display_request != request) return;
+        output = session->info->DisplayFormat();
+        supports_breathe = session->info->supports_breathe;
+    }
+    SendRpc(device_id, session, [scene, text, output, supports_breathe](std::uint32_t rpc_id) {
+        return BleProtocol::RpcDisplaySet(rpc_id, scene, text, output, supports_breathe);
+    }, [this, device_id, session, scene, text, request, retry](std::optional<ControlRpcResponse> resp) {
+        if (resp && !resp->is_error) return;
+        {
+            std::lock_guard lock(mutex_);
+            if (!session->ready || session->display_request != request) return;
+            if (resp || !retry) {
+                session->last_display_scene.reset();
+                session->last_display_text.reset();
+                return;
+            }
+        }
+        WriteDisplay(device_id, session, scene, text, request, false);
+    }, std::chrono::milliseconds(3000), ControlUpdate::kDisplay);
 }
 
 void BleCentralWin::StartAudioIn(const std::string& device_id, InteractionMode mode) {
@@ -439,14 +472,16 @@ void BleCentralWin::StartAudioIn(const std::string& device_id, InteractionMode m
         auto it = sessions_by_device_id_.find(device_id);
         if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
         session = it->second;
+        if (session->audio_in_stream_id && session->audio_in_mode == mode) return;
         previous_stream_id = session->audio_in_stream_id;
         session->audio_in_stream_id = 0;
     }
     const std::string trigger = mode == InteractionMode::kHoldToTalk ? "button_hold" : "button_toggle";
-    auto start_new = [this, device_id, session, trigger] {
-        SendRpc(device_id, session, [trigger](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger);
-        }, [this, device_id, session](std::optional<ControlRpcResponse> resp) {
+    auto start_new = [this, device_id, session, trigger, mode] {
+        const bool local_feedback = !session->info || session->info->output_kind.empty();
+        SendRpc(device_id, session, [trigger, local_feedback](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger, "primary", local_feedback);
+        }, [this, device_id, session, mode](std::optional<ControlRpcResponse> resp) {
             if (!resp || resp->is_error || !resp->stream_id) {
                 LogBleLine("stream.start(audio_in) failed VS-" + device_id +
                            (resp && resp->is_error ? " code=" + resp->error_code : " timeout"));
@@ -454,6 +489,7 @@ void BleCentralWin::StartAudioIn(const std::string& device_id, InteractionMode m
             }
             std::lock_guard lock(mutex_);
             session->audio_in_stream_id = *resp->stream_id;
+            session->audio_in_mode = mode;
         });
     };
     if (previous_stream_id != 0) {
@@ -1322,7 +1358,8 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                             if (current->audio_in_stream_id != 0 && current->audio_in_stream_id != f.stream_id) {
                                 return;
                             }
-                            if (f.IsStart()) {
+                            if (f.IsStart() && current->info && current->info->output_kind.empty()) {
+                                ++current->display_request;
                                 current->last_display_scene = "recording";
                                 current->last_display_text = "";
                             }
@@ -1364,7 +1401,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                     if (auto legacy = BleProtocol::ParseLegacyDeviceInfo(bytes)) {
                         if (const auto current = weak_session.lock();
                             current && current->ready && !current->legacy_ready_sent.exchange(true)) {
-                            WriteControlFramesAsync(current, {BleProtocol::LegacyUiStateReadyPayload()});
+                            QueueLegacyFrames(current, {BleProtocol::LegacyUiStateReadyPayload()});
                         }
                         DispatchToUiThread([this, device_id, info = std::move(*legacy)]() {
                             if (on_legacy_device_info) on_legacy_device_info(device_id, info);
@@ -1472,6 +1509,52 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
     }
 }
 
+void BleCentralWin::SendNopWindow(const std::string& device_id, std::shared_ptr<DeviceSession> session, bool active, bool retry) {
+    unsigned request;
+    {
+        std::lock_guard lock(mutex_);
+        request = ++session->nop_request;
+    }
+    SendRpc(device_id, session, [active](std::uint32_t id) {
+        return BleProtocol::RpcNopWindow(id, 300, active ? 5000 : 0);
+    }, [this, device_id, session, active, retry, request](std::optional<ControlRpcResponse> reply) {
+        if (reply || !retry) return;
+        {
+            std::lock_guard lock(mutex_);
+            if (!session->ready || session->nop_request != request) return;
+        }
+        SendNopWindow(device_id, session, active, false);
+    }, std::chrono::milliseconds(3000), active ? ControlUpdate::kWindowStart : ControlUpdate::kWindowStop);
+}
+
+winrt::fire_and_forget BleCentralWin::RunVoiceWindow(std::string device_id, std::shared_ptr<DeviceSession> session) {
+    auto lifetime = shared_from_this();
+    unsigned generation;
+    {
+        std::lock_guard lock(mutex_);
+        if (!session->info || !session->info->supports_voice_nop || session->nop_active) co_return;
+        session->nop_active = true;
+        generation = ++session->nop_generation;
+    }
+    SendNopWindow(device_id, session, true);
+    for (;;) {
+        co_await WaitMs(std::chrono::milliseconds(3000));
+        {
+            std::lock_guard lock(mutex_);
+            if (shutting_down_ || !session->ready || !session->nop_active ||
+                session->nop_generation != generation || !sessions_by_device_id_.contains(device_id) ||
+                sessions_by_device_id_.at(device_id) != session) co_return;
+        }
+        DispatchToUiThread([this, lifetime, device_id, session, generation] {
+            {
+                std::lock_guard lock(mutex_);
+                if (!session->ready || !session->nop_active || session->nop_generation != generation) return;
+            }
+            SendNopWindow(device_id, session, true);
+        });
+    }
+}
+
 void BleCentralWin::StartV2Handshake(const std::string& device_id, std::shared_ptr<DeviceSession> session) {
     SendRpc(device_id, session, [](std::uint32_t rpc_id) {
         return BleProtocol::RpcDeviceGetInfo(rpc_id);
@@ -1496,6 +1579,7 @@ void BleCentralWin::StartV2Handshake(const std::string& device_id, std::shared_p
                 LogBleLine("v2 device.reset failed VS-" + device_id);
                 return;
             }
+            if (info.supports_voice_nop) SendNopWindow(device_id, session, false);
             SendRpc(device_id, session, [](std::uint32_t rpc_id) {
                 return BleProtocol::RpcStreamStartInput(rpc_id);
             }, [this, device_id, session, info](std::optional<ControlRpcResponse> input_resp) {
@@ -1524,7 +1608,7 @@ void BleCentralWin::ProbeLegacyDeviceInfo(const std::string& device_id, std::sha
     if (!session->legacy_ready_sent.exchange(true)) {
         frames.push_back(BleProtocol::LegacyUiStateReadyPayload());
     }
-    WriteControlFramesAsync(std::move(session), std::move(frames));
+    QueueLegacyFrames(std::move(session), std::move(frames));
     LogBleLine("legacy get_device_info sent VS-" + device_id);
 }
 
@@ -1532,15 +1616,16 @@ void BleCentralWin::SendRpc(const std::string& device_id,
                             std::shared_ptr<DeviceSession> session,
                             std::function<std::string(std::uint32_t)> build_json,
                             RpcCallback completion,
-                            std::chrono::milliseconds timeout) {
-    if (!session || !session->ready || !session->control_rx_characteristic) {
-        if (completion) completion(std::nullopt);
-        return;
-    }
+                            std::chrono::milliseconds timeout, ControlUpdate update) {
     std::uint32_t rpc_id = 0;
     std::vector<ByteVector> frames;
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        if (!session || !session->ready || !session->control_rx_characteristic) {
+            lock.unlock();
+            if (completion) completion(std::nullopt);
+            return;
+        }
         rpc_id = session->next_rpc_id++;
         if (session->next_rpc_id == 0) session->next_rpc_id = 1;
         const std::size_t max_pdu = session->gatt_session ? session->gatt_session.MaxPduSize() : 23;
@@ -1548,6 +1633,7 @@ void BleCentralWin::SendRpc(const std::string& device_id,
         const std::string json = build_json(rpc_id);
         frames = BleProtocol::EncodeControlFrames(json, max_write, session->next_control_msg_id);
         if (frames.empty()) {
+            lock.unlock();
             LogBleLine("RPC encode failed VS-" + device_id + " len=" + std::to_string(json.size()));
             if (completion) completion(std::nullopt);
             return;
@@ -1555,27 +1641,56 @@ void BleCentralWin::SendRpc(const std::string& device_id,
         if (completion) {
             session->pending_rpcs[rpc_id] = std::move(completion);
         }
+        const auto replaced = session->control_writes.Enqueue(std::move(frames), update, rpc_id,
+                                                              static_cast<unsigned>(timeout.count()));
+        if (replaced) session->pending_rpcs.erase(replaced);
     }
-    WriteControlFramesAsync(session, std::move(frames));
-    if (timeout.count() > 0) {
+    PumpControlWrites(session);
+    if (update == ControlUpdate::kOrdered && timeout.count() > 0) {
         RpcTimeoutAsync(session, rpc_id, timeout);
     }
 }
 
-winrt::fire_and_forget BleCentralWin::WriteControlFramesAsync(
-    std::shared_ptr<DeviceSession> session,
-    std::vector<ByteVector> frames) {
-    try {
-        if (!session || !session->ready || !session->control_rx_characteristic) co_return;
-        const auto write_option = HasWrite(session->control_rx_characteristic)
-            ? GattWriteOption::WriteWithResponse
-            : GattWriteOption::WriteWithoutResponse;
-        for (const auto& frame : frames) {
-            if (!session->ready) co_return;
-            co_await session->control_rx_characteristic.WriteValueAsync(
-                BufferFromBytes(frame), write_option);
+void BleCentralWin::QueueLegacyFrames(std::shared_ptr<DeviceSession> session, std::vector<ByteVector> frames) {
+    {
+        std::lock_guard lock(mutex_);
+        if (!session || !session->ready) return;
+        session->control_writes.Enqueue(std::move(frames));
+    }
+    PumpControlWrites(session);
+}
+
+winrt::fire_and_forget BleCentralWin::PumpControlWrites(std::shared_ptr<DeviceSession> session) {
+    auto lifetime = shared_from_this();
+    {
+        std::lock_guard lock(mutex_);
+        if (session->control_writer_active || !session->ready) co_return;
+        session->control_writer_active = true;
+    }
+    for (;;) {
+        std::optional<ControlWriteQueue::Frame> frame;
+        GattCharacteristic control{nullptr};
+        {
+            std::lock_guard lock(mutex_);
+            if (session->ready) frame = session->control_writes.TakeFrame();
+            if (!frame) {
+                session->control_writer_active = false;
+                co_return;
+            }
+            control = session->control_rx_characteristic;
         }
-    } catch (...) {
+        if (frame->state_rpc_id) {
+            RpcTimeoutAsync(session, frame->state_rpc_id, std::chrono::milliseconds(frame->timeout_ms));
+        }
+        try {
+            const auto option = HasWrite(control) ? GattWriteOption::WriteWithResponse : GattWriteOption::WriteWithoutResponse;
+            const auto status = co_await control.WriteValueAsync(BufferFromBytes(frame->payload), option);
+            if (status == GattCommunicationStatus::Success) continue;
+        } catch (const winrt::hresult_error&) {
+            // The RPC timeout reports a failed write.
+        }
+        std::lock_guard lock(mutex_);
+        session->control_writes.DiscardPartialMessage();
     }
 }
 
@@ -1583,18 +1698,22 @@ winrt::fire_and_forget BleCentralWin::RpcTimeoutAsync(
     std::shared_ptr<DeviceSession> session,
     std::uint32_t rpc_id,
     std::chrono::milliseconds timeout) {
+    auto lifetime = shared_from_this();
     co_await WaitMs(timeout);
     if (shutting_down_) co_return;
     RpcCallback cb;
+    bool resume;
     {
         std::lock_guard lock(mutex_);
+        resume = session->control_writes.FinishStateRpc(rpc_id);
         auto it = session->pending_rpcs.find(rpc_id);
         if (it == session->pending_rpcs.end()) co_return;
         cb = std::move(it->second);
         session->pending_rpcs.erase(it);
     }
-    DispatchToUiThread([cb = std::move(cb)]() {
+    DispatchToUiThread([this, lifetime, session, resume, cb = std::move(cb)]() {
         if (cb) cb(std::nullopt);
+        if (resume) PumpControlWrites(session);
     });
 }
 
@@ -1603,8 +1722,10 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
                                          ControlMessage message) {
     if (message.kind == ControlMessage::Kind::kRpcResponse) {
         RpcCallback cb;
+        bool resume;
         {
             std::lock_guard lock(mutex_);
+            resume = session->control_writes.FinishStateRpc(message.rpc_response.id);
             auto it = session->pending_rpcs.find(message.rpc_response.id);
             if (it != session->pending_rpcs.end()) {
                 cb = std::move(it->second);
@@ -1612,6 +1733,7 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
             }
         }
         if (cb) cb(std::move(message.rpc_response));
+        if (resume) PumpControlWrites(session);
         return;
     }
 
@@ -1913,6 +2035,12 @@ void BleCentralWin::HandleDeviceDisconnected(const std::string& device_id,
 
 void BleCentralWin::CloseSession(std::shared_ptr<DeviceSession> session) {
     if (!session) return;
+    {
+        std::lock_guard lock(mutex_);
+        session->ready = false;
+        session->initialized = false;
+        session->pending_rpcs.clear();
+    }
     if (session->stream_tx_characteristic && session->stream_tx_value_changed_token.value != 0) {
         try { session->stream_tx_characteristic.ValueChanged(session->stream_tx_value_changed_token); } catch (...) {}
     }
@@ -1948,9 +2076,6 @@ void BleCentralWin::CloseSession(std::shared_ptr<DeviceSession> session) {
     session->control_rx_characteristic = nullptr;
     session->ota_rx_characteristic = nullptr;
     session->ota_state_characteristic = nullptr;
-    session->ready = false;
-    session->initialized = false;
-    session->pending_rpcs.clear();
 }
 
 void BleCentralWin::CloseSessions() {

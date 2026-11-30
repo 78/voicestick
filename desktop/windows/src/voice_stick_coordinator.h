@@ -59,6 +59,7 @@ public:
                             const std::string& name) {
         ConnectPairedDevice(device_id, bluetooth_address, address_kind, name);
     }
+    virtual void SetVoiceWindow(const std::string& device_id, bool active) {}
     virtual void SetDisplay(const std::string& scene,
                             const std::string& text,
                             const std::optional<std::string>& device_id) = 0;

@@ -66,6 +66,12 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         let completion: (Result<Void, Error>) -> Void
     }
 
+    private struct OutputRequest {
+        let method: String
+        let params: [String: Any]
+        let completion: (Result<([String: Any], Data), Error>) -> Void
+    }
+
     private struct PendingRPC {
         let timer: Timer
         let completion: (Result<([String: Any], Data), Error>) -> Void
@@ -99,10 +105,18 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         var imuRateHz = 0
         var imuInFlight = false
 
+        var outputQueue = OutputRequestQueue<OutputRequest>()
+        var windowRequest = 0
+        var windowTimer: Timer?
+        deinit { windowTimer?.invalidate() }
+        var displayRequest = 0
         var lastDisplayScene: String?
         var lastDisplayText: String?
 
         func cancelPendingRPCs() {
+            outputQueue = OutputRequestQueue()
+            windowTimer?.invalidate()
+            windowTimer = nil
             for (_, pending) in pendingRPCs {
                 pending.timer.invalidate()
                 pending.completion(.failure(RpcError(code: "disconnected", message: "device disconnected")))
@@ -295,6 +309,54 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
     }
 
+    private func queueOutput(_ kind: OutputRequestQueue<OutputRequest>.Kind, method: String,
+                             params: [String: Any], to id: UUID,
+                             completion: @escaping (Result<([String: Any], Data), Error>) -> Void) {
+        guard let session = sessions[id] else { return }
+        session.outputQueue.enqueue(OutputRequest(method: method, params: params, completion: completion), as: kind)
+        sendNextOutput(to: id, session: session)
+    }
+
+    private func sendNextOutput(to id: UUID, session: PeripheralSession) {
+        guard let request = session.outputQueue.takeNext() else { return }
+        sendRPC(method: request.method, params: request.params, to: id) { [weak self, weak session] result in
+            guard let self, let session, self.sessions[id] === session else { return }
+            request.completion(result)
+            session.outputQueue.finish()
+            self.sendNextOutput(to: id, session: session)
+        }
+    }
+
+    private func sendWindow(_ active: Bool, to id: UUID, retry: Bool = true) {
+        guard let session = sessions[id] else { return }
+        session.windowRequest &+= 1
+        let request = session.windowRequest
+        let params = active ? ["lease_ms": 5000, "interval_ms": 300] : ["lease_ms": 0]
+        queueOutput(active ? .windowStart : .windowStop, method: "link.set_nop_window", params: params, to: id) { [weak self, weak session] result in
+            guard retry, let self, let session, self.sessions[id] === session,
+                  session.windowRequest == request, case .failure(let error) = result,
+                  (error as? RpcError)?.code == "timeout" else { return }
+            self.sendWindow(active, to: id, retry: false)
+        }
+    }
+
+    func setVoiceWindow(_ active: Bool, to id: UUID) {
+        guard let session = sessions[id], session.info?.supportsVoiceWindow == true else { return }
+        if active {
+            guard session.windowTimer == nil else { return }
+            let renew = { [weak self, weak session] in
+                guard let self, let session, self.sessions[id] === session else { return }
+                self.sendWindow(true, to: id)
+            }
+            renew()
+            session.windowTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in renew() }
+        } else if let timer = session.windowTimer {
+            timer.invalidate()
+            session.windowTimer = nil
+            sendWindow(false, to: id)
+        }
+    }
+
     func setDisplay(scene: String, text: String = "", to peripheralID: UUID? = nil) {
         let targets: [UUID] = peripheralID.map { [$0] } ?? Array(sessions.keys)
         for id in targets {
@@ -304,13 +366,49 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             }
             session.lastDisplayScene = scene
             session.lastDisplayText = text
-            sendRPC(method: "display.set", params: ["scene": scene, "text": text], to: id) { [weak session] result in
-                if case .failure = result,
-                   session?.lastDisplayScene == scene,
-                   session?.lastDisplayText == text {
-                    session?.lastDisplayScene = nil
-                    session?.lastDisplayText = nil
+            let method: String
+            let params: [String: Any]
+            switch session.info?.display?.output {
+            case "rgb":
+                method = "output.set"
+                let colors = ["recording": 0xff0000, "error": 0x8000ff, "busy": 0x00ff00]
+                var rgbParams: [String: Any] = ["kind": "rgb", "rgb": colors[scene] ?? 0, "low_battery_hint": scene == "idle"]
+                if (scene == "recording" || scene == "busy"), session.info?.display?.effects?.contains("breathe") == true {
+                    rgbParams["effect"] = "breathe"
+                    rgbParams["period_ms"] = 2000
                 }
+                params = rgbParams
+            case "lcd":
+                method = "output.set"
+                let labels = ["recording": ("Listening", "mic"), "busy": ("Thinking", "thinking"),
+                              "error": ("Error", "error"), "confirmation": ("Confirm", "ready")]
+                let (title, icon) = labels[scene] ?? ("Ready", "ready")
+                var hint = ""
+                for character in text {
+                    guard hint.utf8.count + String(character).utf8.count <= 95 else { break }
+                    hint.append(character)
+                }
+                params = ["kind": "lcd", "title": title, "icon": icon, "text": hint]
+            default:
+                method = "display.set"
+                let legacyLCD = ["stick_s3", "m5stack_stick_s3", "magiclick_2p5"].contains(session.info?.hardware ?? "")
+                let legacyScene = scene == "confirmation" ? (legacyLCD ? "idle" : "busy") : scene
+                params = ["scene": legacyScene, "text": text]
+            }
+            session.displayRequest &+= 1
+            writeDisplay(method: method, params: params, to: id, request: session.displayRequest, retry: true)
+        }
+    }
+
+    private func writeDisplay(method: String, params: [String: Any], to id: UUID, request: Int, retry: Bool) {
+        guard let session = sessions[id], session.displayRequest == request else { return }
+        queueOutput(.display, method: method, params: params, to: id) { [weak self, weak session] result in
+            guard let self, let session, session.displayRequest == request, case .failure(let error) = result else { return }
+            if retry, (error as? RpcError)?.code == "timeout" {
+                self.writeDisplay(method: method, params: params, to: id, request: request, retry: false)
+            } else {
+                session.lastDisplayScene = nil
+                session.lastDisplayText = nil
             }
         }
     }
@@ -335,11 +433,12 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
         session.audioInInFlight = true
         let triggerMode = mode == .clickToTalk ? "button_toggle" : "button_hold"
+        let useLocalFeedback = localDisplayFeedback && session.info?.display?.output == nil
         let params: [String: Any] = [
             "kind": "audio_in",
             "format": ["codec": "opus", "sample_rate": 16000, "channels": 1, "frame_ms": 60],
             "trigger": ["mode": triggerMode, "button": "primary"],
-            "local_display_feedback": localDisplayFeedback
+            "local_display_feedback": useLocalFeedback
         ]
         sendRPC(method: "stream.start", params: params, to: peripheralID) { [weak self] result in
             guard let self, let session = self.sessions[peripheralID] else { return }
@@ -349,7 +448,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 if let sid = dict["stream_id"] as? Int, sid > 0, sid <= Int(UInt16.max) {
                     session.audioInStreamID = UInt16(sid)
                     session.audioInMode = mode
-                    session.audioInLocalDisplayFeedback = localDisplayFeedback
+                    session.audioInLocalDisplayFeedback = useLocalFeedback
                 }
             case .failure(let error):
                 NSLog("BLE startAudioIn failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown"): \(error.localizedDescription)")
@@ -703,6 +802,9 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                         NSLog("BLE device.reset failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
                         return
                     }
+                    if info.supportsVoiceWindow {
+                        self.sendWindow(false, to: peripheralID)
+                    }
                     self.sendRPC(method: "stream.start", params: ["kind": "input"], to: peripheralID) { [weak self] inputResult in
                         guard let self, let session = self.sessions[peripheralID] else { return }
                         guard case .success(let (dict, _)) = inputResult,
@@ -831,6 +933,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             guard let frame = BleProtocol.parseAudioStreamFrame(data),
                   session.audioInStreamID == frame.streamID || frame.isEnd else { return }
             if frame.isStart && session.audioInLocalDisplayFeedback {
+                session.displayRequest &+= 1
                 session.lastDisplayScene = "recording"
                 session.lastDisplayText = ""
             }
@@ -999,6 +1102,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             let payload = BleProtocol.otaAbortPayload(transferID: session.transferID)
             peripheral.writeValue(payload, for: characteristic, type: session.dataWriteType)
         }
+        sessions[session.peripheralID]?.displayRequest &+= 1
         sessions[session.peripheralID]?.lastDisplayScene = nil
         sessions[session.peripheralID]?.lastDisplayText = nil
         firmwareUpdateSession = nil

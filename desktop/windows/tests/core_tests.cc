@@ -1,3 +1,4 @@
+#include "../../shared/tests/control_write_queue_test.h"
 #include "asr_protocol.h"
 #include "ble_protocol.h"
 #include "byte_utils.h"
@@ -987,13 +988,16 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
 
     // Entering pending confirmation stops audio_in so primary button pauses instead of recording.
     assert(!ble_ptr->stopped_audio_in.empty() && ble_ptr->stopped_audio_in.back() == "5A74");
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
+    assert(ui.paused_finals.empty());
     ble_ptr->on_button_event("5A74", "primary", true, 2000);
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 4));
 
     assert(ui.final_countdowns.size() == 1);
     assert(ui.final_countdowns.back() == "hello");
     assert(ui.paused_finals.size() == 1);
     assert(ui.paused_finals.back() == "hello");
-    assert(ble_ptr->sent_displays.back().scene == "busy");
+    assert(ble_ptr->sent_displays.back().scene == "confirmation");
     assert(ui.countdown_duration_ms == 1000);
     assert(!ble_ptr->started_imu.empty());
 
@@ -1286,7 +1290,7 @@ void TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError() {
     ble_ptr->connected_device_ids.insert("5A74");
     ble_ptr->on_connection_change({ConnectedDevice{"5A74", "VoiceStick"}});
     ble_ptr->AnnounceV2("5A74");
-    assert(ble_ptr->sent_displays.back().scene == "busy");
+    assert(ble_ptr->sent_displays.back().scene == "confirmation");
     ble_ptr->on_button_event("5A74", "primary", true, 3000);
     assert(input.pasted_text == "already recognized");
 
@@ -1347,6 +1351,7 @@ int main() {
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
     TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();
+    TestRapidTapControlQueue();
     TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation();
     TestCoordinatorCloudOutputWithManualAndImmediateConfirmation();
     TestCoordinatorOtherDeviceDuringRecordingGetsReady();

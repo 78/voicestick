@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../shared/control_write_queue.h"
 #include "ble_advertisement_scan.h"
 #include "voice_stick_coordinator.h"
 
@@ -38,6 +39,7 @@ public:
                     std::uint64_t bluetooth_address,
                     BluetoothAddressKind address_kind,
                     const std::string& name) override;
+    void SetVoiceWindow(const std::string& device_id, bool active) override;
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
@@ -91,9 +93,16 @@ private:
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
         std::uint16_t audio_in_stream_id = 0;
+        std::optional<InteractionMode> audio_in_mode;
         std::uint16_t imu_stream_id = 0;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
+        ControlWriteQueue control_writes;
+        bool control_writer_active = false;
+        std::uint64_t display_request = 0;
+        unsigned nop_request = 0;
+        unsigned nop_generation = 0;
+        bool nop_active = false;
         std::optional<std::string> last_display_scene;
         std::optional<std::string> last_display_text;
     };
@@ -124,15 +133,20 @@ private:
                                               std::string local_name,
                                               std::string device_id,
                                               bool pairing);
+    void WriteDisplay(const std::string& device_id, std::shared_ptr<DeviceSession> session, const std::string& scene,
+                      const std::string& text, std::uint64_t request, bool retry);
+    void SendNopWindow(const std::string& device_id, std::shared_ptr<DeviceSession> session, bool active, bool retry = true);
+    winrt::fire_and_forget RunVoiceWindow(std::string device_id, std::shared_ptr<DeviceSession> session);
     void StartV2Handshake(const std::string& device_id, std::shared_ptr<DeviceSession> session);
     void ProbeLegacyDeviceInfo(const std::string& device_id, std::shared_ptr<DeviceSession> session);
     void SendRpc(const std::string& device_id,
                  std::shared_ptr<DeviceSession> session,
                  std::function<std::string(std::uint32_t)> build_json,
                  RpcCallback completion = {},
-                 std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
-    winrt::fire_and_forget WriteControlFramesAsync(std::shared_ptr<DeviceSession> session,
-                                                   std::vector<ByteVector> frames);
+                 std::chrono::milliseconds timeout = std::chrono::milliseconds(3000),
+                 ControlUpdate update = ControlUpdate::kOrdered);
+    void QueueLegacyFrames(std::shared_ptr<DeviceSession> session, std::vector<ByteVector> frames);
+    winrt::fire_and_forget PumpControlWrites(std::shared_ptr<DeviceSession> session);
     winrt::fire_and_forget RpcTimeoutAsync(std::shared_ptr<DeviceSession> session,
                                            std::uint32_t rpc_id,
                                            std::chrono::milliseconds timeout);

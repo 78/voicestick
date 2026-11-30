@@ -66,6 +66,15 @@ struct DeviceInfoResult {
     std::vector<std::string> buttons;
     bool has_audio_in = false;
     bool has_display = false;
+    std::string output_kind;
+    bool supports_breathe = false;
+    bool supports_voice_nop = false;
+
+    std::string DisplayFormat() const {
+        if (output_kind.empty() && (hardware == "stick_s3" || hardware == "m5stack_stick_s3" || hardware == "magiclick_2p5"))
+            return "legacy_lcd";
+        return output_kind;
+    }
     std::optional<DeviceImuCapabilities> imu;
     std::optional<DeviceBatteryStatus> battery;
 
@@ -177,12 +186,13 @@ public:
     static std::string RpcDeviceReset(std::uint32_t id);
     static std::string RpcStreamStartInput(std::uint32_t id);
     static std::string RpcStreamStartAudioIn(std::uint32_t id, std::string_view trigger,
-                                             std::string_view button = "primary");
+                                             std::string_view button = "primary", bool local_feedback = true);
     static std::string RpcStreamStartImu(std::uint32_t id, std::string_view axes,
                                          int rate_hz, int lease_ms);
     static std::string RpcStreamRenew(std::uint32_t id, std::uint16_t stream_id, int lease_ms);
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);
-    static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text);
+    static std::string RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms);
+    static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();
 
