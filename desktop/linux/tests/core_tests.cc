@@ -1,3 +1,4 @@
+#include "../../shared/tests/control_write_queue_test.h"
 #include "asr_protocol.h"
 #include "ble_protocol.h"
 #include "byte_utils.h"
@@ -83,6 +84,7 @@ public:
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override {
+        output_sequence.push_back(scene);
         sent_displays.push_back(SentDisplay{scene, text, device_id});
     }
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override {
@@ -119,6 +121,12 @@ public:
     std::vector<std::string> paired_device_ids;
     std::set<std::string> connected_device_ids;
     std::set<std::string> ready_device_ids;
+    void SetVoiceWindow(const std::string& device, bool active) override {
+        output_sequence.push_back(active ? "window_start" : "window_stop");
+        voice_windows.emplace_back(device, active);
+    }
+    std::vector<std::pair<std::string, bool>> voice_windows;
+    std::vector<std::string> output_sequence;
     std::vector<SentDisplay> sent_displays;
     std::vector<std::pair<std::string, InteractionMode>> started_audio_in;
     std::vector<std::string> stopped_audio_in;
@@ -390,6 +398,30 @@ void TestControlParsingAndChunkingV2() {
     assert(rpc && rpc->kind == ControlMessage::Kind::kRpcResponse && !rpc->rpc_response.is_error);
     assert(rpc->rpc_response.device_info && rpc->rpc_response.device_info->SupportsProtocolV2());
 
+    assert(!rpc->rpc_response.device_info->supports_voice_nop);
+    const auto capable = BleProtocol::ParseControlMessage(
+        R"({"id":1,"result":{"protocol_version":2,"display":{"output":"rgb","effects":["breathe"]},)"
+        R"("nop_window":{"min_interval_ms":100,"max_interval_ms":1000,"max_lease_ms":10000}}})");
+    assert(capable && capable->rpc_response.device_info->supports_voice_nop);
+    assert(capable->rpc_response.device_info->output_kind == "rgb");
+    assert(capable->rpc_response.device_info->supports_breathe);
+    assert(!rpc->rpc_response.device_info->supports_breathe);
+    assert(BleProtocol::RpcDisplaySet(7, "recording", "", "rgb", true) ==
+           R"({"id":7,"method":"output.set","params":{"kind":"rgb","rgb":16711680,"effect":"breathe","period_ms":2000}})");
+    assert(BleProtocol::RpcDisplaySet(9, "busy", "partial", "rgb", true) ==
+           R"({"id":9,"method":"output.set","params":{"kind":"rgb","rgb":65280,"effect":"breathe","period_ms":2000}})");
+    assert(BleProtocol::RpcDisplaySet(10, "error", "", "rgb", true) ==
+           R"({"id":10,"method":"output.set","params":{"kind":"rgb","rgb":8388863}})");
+    assert(BleProtocol::RpcDisplaySet(8, "recording", "", "rgb").find("effect") == std::string::npos);
+    assert(BleProtocol::RpcNopWindow(2, 300, 5000) ==
+           R"({"id":2,"method":"link.set_nop_window","params":{"lease_ms":5000,"interval_ms":300}})");
+    assert(BleProtocol::RpcNopWindow(3, 0, 0) ==
+           R"({"id":3,"method":"link.set_nop_window","params":{"lease_ms":0}})");
+    assert(BleProtocol::RpcDisplaySet(4, "confirmation", "", "rgb") ==
+           R"({"id":4,"method":"output.set","params":{"kind":"rgb","rgb":0}})");
+    assert(BleProtocol::RpcDisplaySet(5, "idle", "Player \"A\"", "lcd").find(R"("text":"Player \"A\"")") != std::string::npos);
+    assert(BleProtocol::RpcDisplaySet(6, "confirmation", "").find(R"("scene":"busy")") != std::string::npos);
+
     const auto closed = BleProtocol::ParseControlMessage(
         R"({"event":"stream.closed","data":{"stream_id":2,"reason":"ota"}})");
     assert(closed && closed->kind == ControlMessage::Kind::kEvent);
@@ -646,6 +678,7 @@ void TestCoordinatorCancelsShortPrimaryPress() {
     VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::move(asr), &ui, &input);
     coordinator.Start();
 
+    ble_ptr->output_sequence.clear();
     auto start = AudioStartFrame();
     auto data = AudioDataFrame(1, 1);
     data.timestamp_ms = start.timestamp_ms + 60;
@@ -656,6 +689,8 @@ void TestCoordinatorCancelsShortPrimaryPress() {
     ble_ptr->on_audio_frame("5A74", data);
     ble_ptr->on_audio_frame("5A74", end);
 
+    assert((ble_ptr->output_sequence == std::vector<std::string>{
+        "window_start", "recording", "idle", "window_stop"}));
     assert(!asr_ptr->started);
     assert(asr_ptr->cancelled);
     assert(ui.show_listening_count == 1);
@@ -807,19 +842,30 @@ void TestCoordinatorPrimaryPausesPendingConfirmation() {
     coordinator.Start();
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
+    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", true}));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
     asr_ptr->on_final(AsrFinalResult{"hello", false});
 
     assert(!ble_ptr->stopped_audio_in.empty() && ble_ptr->stopped_audio_in.back() == "5A74");
+    const auto previous_countdown = ui.final_countdown_completion;
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
+    assert(ui.paused_finals.empty());
     ble_ptr->on_button_event("5A74", "primary", true, 2000);
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 4));
+    previous_countdown();
+    assert(input.pasted_text.empty());
 
     assert(ui.final_countdowns.size() == 1);
     assert(ui.final_countdowns.back() == "hello");
+    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", false}));
     assert(ui.paused_finals.size() == 1);
     assert(ui.paused_finals.back() == "hello");
-    assert(ble_ptr->sent_displays.back().scene == "busy");
+    assert(ble_ptr->sent_displays.back().scene == "confirmation");
+    ble_ptr->on_button_event("5A74", "primary", false, 2100);
+    ble_ptr->on_button_event("5A74", "primary", true, 2400);
+    assert(input.pasted_text == "hello");
 }
 
 void TestCoordinatorZeroCountdownHidesOverlayAndPastes() {
@@ -1396,6 +1442,7 @@ int main() {
     TestFirmwareManifestParsingAndVersionCompare();
     TestFirmwareLinuxAppVersionRequirement();
     TestCoordinatorRequiresInputProtocolOnEachConnection();
+    TestRapidTapControlQueue();
     TestCoordinatorCancelsShortPrimaryPress();
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
     TestCoordinatorRecoversWhenAudioEndIsMissing();

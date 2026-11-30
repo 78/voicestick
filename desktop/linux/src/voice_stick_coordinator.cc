@@ -750,7 +750,6 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t>
         HandleSubtitlePrimaryButtonDown(session_id, device_id, start_ms);
         return;
     }
-    if (HandleFrontButtonDuringPendingPaste(device_id)) return;
     if (is_showing_asr_error_) RecoverFromAsrError();
     if (session_state_ == SessionState::kRecording && active_device_id_ == device_id) {
         // The device can only send a new START after ending its previous capture.
@@ -817,6 +816,9 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     const auto t0 = std::chrono::steady_clock::now();
 
     if (frame.IsStart()) {
+        // Only the input stream controls confirmation. An audio START from the
+        // same press can arrive while the device is processing stream.stop.
+        if (!pending_paste_state_.IsIdle()) return;
         std::uint32_t utterance_id = next_utterance_id_++;
         if (next_utterance_id_ == 0) next_utterance_id_ = 1;
         active_capture_utterance_[device_id] = utterance_id;
@@ -1944,7 +1946,13 @@ void VoiceStickCoordinator::EnterPendingConfirmation(const std::string& text, st
         ble_->StopAudioIn(*active_device_id_);
     }
     SendUiStateForActiveDevice("pending_confirmation");
-    ui_->ShowFinalCountdown(text, active_device_id_, [this, text] { CommitPendingPaste(text); });
+    const auto id = pending_paste_state_.confirmation_id;
+    ui_->ShowFinalCountdown(text, active_device_id_, [this, id, text] {
+        if (pending_paste_state_.kind == PendingPasteKind::kWaitingToPaste &&
+            pending_paste_state_.confirmation_id == id) {
+            CommitPendingPaste(text);
+        }
+    });
 }
 
 void VoiceStickCoordinator::EnterPausedConfirmation(const std::string& text, std::string_view reason) {
@@ -2003,15 +2011,19 @@ void VoiceStickCoordinator::SendDisplayState(const std::string& state,
             config_.interaction_mode == InteractionMode::kHoldToTalk ? "Hold to Talk" : "Click to Talk";
         ble_->SetDisplay("idle", idle_hint, device_id);
     } else if (state == "recording") {
+        if (device_id) ble_->SetVoiceWindow(*device_id, true);
         ble_->SetDisplay("recording", "", device_id);
     } else if (state == "thinking") {
         ble_->SetDisplay("busy", text, device_id);
     } else if (state == "pending_confirmation") {
-        ble_->SetDisplay("busy", "Confirm or cancel", device_id);
+        ble_->SetDisplay("confirmation", "Confirm or cancel", device_id);
     } else if (state == "error") {
         ble_->SetDisplay("error", text, device_id);
     } else {
         ble_->SetDisplay("idle", text, device_id);
+    }
+    if (device_id && (state == "ready" || state == "error" || state == "pending_confirmation")) {
+        ble_->SetVoiceWindow(*device_id, false);
     }
 }
 

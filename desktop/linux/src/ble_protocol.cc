@@ -130,6 +130,21 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
             }
         }
     }
+    if (const auto* display = ble_json::ChildObject(result, "display")) {
+        info.output_kind = ble_json::String(display, "output");
+        const auto* effects = ble_json::ChildArray(display, "effects");
+        const cJSON* effect;
+        cJSON_ArrayForEach(effect, effects) {
+            const char* name = cJSON_GetStringValue(effect);
+            if (name && std::string_view(name) == "breathe") info.supports_breathe = true;
+        }
+    }
+    if (const auto* window = ble_json::ChildObject(result, "nop_window")) {
+        const auto min = ble_json::Unsigned<unsigned>(window, "min_interval_ms");
+        const auto max = ble_json::Unsigned<unsigned>(window, "max_interval_ms");
+        const auto lease = ble_json::Unsigned<unsigned>(window, "max_lease_ms");
+        info.supports_voice_nop = min && max && lease && *min <= 300 && *max >= 300 && *lease >= 5000;
+    }
     info.has_display = ble_json::ChildObject(result, "display") != nullptr;
     if (const auto* battery = ble_json::ChildObject(result, "battery")) {
         info.battery = ParseBatteryObject(battery);
@@ -403,7 +418,7 @@ std::string BleProtocol::RpcStreamStartInput(std::uint32_t id) {
 }
 
 std::string BleProtocol::RpcStreamStartAudioIn(std::uint32_t id, std::string_view trigger,
-                                               std::string_view button) {
+                                               std::string_view button, bool local_feedback) {
     std::string_view mode = trigger;
     if (mode == "hold") mode = "button_hold";
     else if (mode == "toggle") mode = "button_toggle";
@@ -411,7 +426,7 @@ std::string BleProtocol::RpcStreamStartAudioIn(std::uint32_t id, std::string_vie
            ",\"method\":\"stream.start\",\"params\":{\"kind\":\"audio_in\","
            "\"format\":{\"codec\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_ms\":60},"
            "\"trigger\":{\"mode\":\"" + JsonEscape(mode) + "\",\"button\":\"" +
-           JsonEscape(button) + "\"},\"local_display_feedback\":true}}";
+           JsonEscape(button) + "\"},\"local_display_feedback\":" + (local_feedback ? "true}}" : "false}}");
 }
 
 std::string BleProtocol::RpcStreamStartImu(std::uint32_t id, std::string_view axes,
@@ -442,7 +457,36 @@ std::string BleProtocol::RpcStreamStop(std::uint32_t id, std::uint16_t stream_id
            std::to_string(stream_id) + "}}";
 }
 
-std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text) {
+std::string BleProtocol::RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms) {
+    std::string params = "\"lease_ms\":" + std::to_string(lease_ms);
+    if (lease_ms) params += ",\"interval_ms\":" + std::to_string(interval_ms);
+    return "{\"id\":" + std::to_string(id) + ",\"method\":\"link.set_nop_window\",\"params\":{" + params + "}}";
+}
+
+std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text,
+                                       std::string_view output, bool supports_breathe) {
+    if (output == "rgb" || output == "lcd") {
+        const std::string prefix = "{\"id\":" + std::to_string(id) + ",\"method\":\"output.set\",\"params\":{";
+        if (output == "rgb") {
+            unsigned rgb = 0;
+            if (scene == "recording") rgb = 0xff0000;
+            if (scene == "busy") rgb = 0x00ff00;
+            if (scene == "error") rgb = 0x8000ff;
+            std::string effect;
+            if (supports_breathe && (scene == "recording" || scene == "busy"))
+                effect = ",\"effect\":\"breathe\",\"period_ms\":2000";
+            return prefix + "\"kind\":\"rgb\",\"rgb\":" + std::to_string(rgb) + effect +
+                   (scene == "idle" ? ",\"low_battery_hint\":true}}" : "}}");
+        }
+        std::string_view title = "Ready", icon = "ready";
+        if (scene == "recording") { title = "Listening"; icon = "mic"; }
+        if (scene == "busy") { title = "Thinking"; icon = "thinking"; }
+        if (scene == "error") { title = "Error"; icon = "error"; }
+        if (scene == "confirmation") title = "Confirm";
+        return prefix + "\"kind\":\"lcd\",\"icon\":\"" + std::string(icon) +
+               "\",\"title\":\"" + std::string(title) + "\",\"text\":\"" + JsonEscape(text) + "\"}}";
+    }
+    if (scene == "confirmation") scene = output == "legacy_lcd" ? "idle" : "busy";
     return "{\"id\":" + std::to_string(id) +
            ",\"method\":\"display.set\",\"params\":{\"scene\":\"" +
            JsonEscape(scene) + "\",\"text\":\"" + JsonEscape(text) + "\"}}";

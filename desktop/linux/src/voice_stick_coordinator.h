@@ -53,6 +53,7 @@ public:
                                      std::uint64_t bluetooth_address,
                                      BluetoothAddressKind address_kind,
                                      const std::string& name) = 0;
+    virtual void SetVoiceWindow(const std::string& device_id, bool active) {}
     virtual void SetDisplay(const std::string& scene,
                             const std::string& text,
                             const std::optional<std::string>& device_id) = 0;

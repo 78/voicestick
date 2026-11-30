@@ -1,5 +1,6 @@
 #include "ble_central_bluez.h"
 
+#include "../../shared/control_write_queue.h"
 #include "log.h"
 #include "ui_dispatch.h"
 
@@ -309,7 +310,7 @@ struct BleCentralBluez::Impl {
         ControlReassembler control_reassembler;
         std::uint8_t next_control_msg_id = 1;
         std::map<std::uint32_t, RpcCallback> pending_rpcs;
-        std::deque<ByteVector> control_write_queue;
+        ControlWriteQueue control_write_queue;
         bool control_write_in_flight = false;
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
@@ -323,6 +324,8 @@ struct BleCentralBluez::Impl {
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
         bool initialized = false;
+        guint nop_timer = 0;
+        std::uint64_t nop_request = 0;
         std::optional<std::string> last_display_scene;
         std::optional<std::string> last_display_text;
         std::uint64_t display_request = 0;
@@ -331,6 +334,7 @@ struct BleCentralBluez::Impl {
 
     // Keep late replies and timeouts from matching a new session after reconnect.
     std::uint32_t next_rpc_id = 1;
+    std::uint64_t next_window_request = 0;
     std::uint64_t next_display_request = 0;
     BleCentralBluez* owner = nullptr;
     GDBusConnection* connection = nullptr;
@@ -677,28 +681,29 @@ struct BleCentralBluez::Impl {
 
     void PumpControlWriteQueue(const std::string& device_id) {
         if (!alive || !connection) return;
-        ByteVector frame;
+        std::optional<ControlWriteQueue::Frame> frame;
         GDBusProxy* proxy = nullptr;
         {
             std::lock_guard lock(mutex);
             auto state_it = proto_states.find(device_id);
             if (state_it == proto_states.end()) return;
             auto& state = state_it->second;
-            if (state.control_write_in_flight || state.control_write_queue.empty()) return;
+            if (state.control_write_in_flight) return;
             auto proxy_it = control_proxies.find(device_id);
             if (proxy_it == control_proxies.end() || !proxy_it->second) return;
-            frame = std::move(state.control_write_queue.front());
-            state.control_write_queue.pop_front();
+            frame = state.control_write_queue.TakeFrame();
+            if (!frame) return;
             state.control_write_in_flight = true;
             proxy = G_DBUS_PROXY(g_object_ref(proxy_it->second));
         }
+        if (frame->state_rpc_id) ScheduleRpcTimeout(device_id, frame->state_rpc_id, frame->timeout_ms);
         struct ControlWriteCtx {
             Impl* impl;
             std::shared_ptr<std::atomic<bool>> alive_token;
             std::string device_id;
         };
         auto* ctx = new ControlWriteCtx{this, alive_token, device_id};
-        g_dbus_proxy_call(proxy, "WriteValue", WriteValueArgs(frame), G_DBUS_CALL_FLAGS_NONE, 6500, nullptr,
+        g_dbus_proxy_call(proxy, "WriteValue", WriteValueArgs(frame->payload), G_DBUS_CALL_FLAGS_NONE, 6500, nullptr,
             [](GObject* source, GAsyncResult* result, gpointer user_data) {
                 std::unique_ptr<ControlWriteCtx> ctx(static_cast<ControlWriteCtx*>(user_data));
                 GError* error = nullptr;
@@ -732,7 +737,8 @@ struct BleCentralBluez::Impl {
     void SendRpc(const std::string& device_id,
                  std::function<std::string(std::uint32_t)> build_json,
                  RpcCallback completion = {},
-                 guint timeout_ms = 8000) {
+                 guint timeout_ms = 8000,
+                 ControlUpdate update = ControlUpdate::kOrdered) {
         std::uint32_t rpc_id = 0;
         {
             std::unique_lock lock(mutex);
@@ -754,37 +760,98 @@ struct BleCentralBluez::Impl {
             if (completion) {
                 state.pending_rpcs[rpc_id] = std::move(completion);
             }
-            for (auto& frame : frames) {
-                state.control_write_queue.push_back(std::move(frame));
-            }
+            const auto replaced = state.control_write_queue.Enqueue(std::move(frames), update, rpc_id, timeout_ms);
+            if (replaced) state.pending_rpcs.erase(replaced);
         }
         ScheduleControlPump(device_id);
-        if (timeout_ms > 0) {
-            auto* ctx = new RpcTimeoutCtx{this, alive_token, device_id, rpc_id};
-            g_timeout_add(timeout_ms, [](gpointer user_data) -> gboolean {
-                std::unique_ptr<RpcTimeoutCtx> ctx(static_cast<RpcTimeoutCtx*>(user_data));
-                RpcCallback cb;
-                if (ctx->alive_token->load()) {
-                    std::lock_guard lock(ctx->impl->mutex);
-                    auto state_it = ctx->impl->proto_states.find(ctx->device_id);
-                    if (state_it != ctx->impl->proto_states.end()) {
-                        auto rpc_it = state_it->second.pending_rpcs.find(ctx->rpc_id);
-                        if (rpc_it != state_it->second.pending_rpcs.end()) {
-                            cb = std::move(rpc_it->second);
-                            state_it->second.pending_rpcs.erase(rpc_it);
-                        }
+        if (update == ControlUpdate::kOrdered && timeout_ms) ScheduleRpcTimeout(device_id, rpc_id, timeout_ms);
+    }
+
+    void ScheduleRpcTimeout(const std::string& device_id, std::uint32_t rpc_id, guint timeout_ms) {
+        auto* ctx = new RpcTimeoutCtx{this, alive_token, device_id, rpc_id};
+        g_timeout_add(timeout_ms, [](gpointer user_data) -> gboolean {
+            std::unique_ptr<RpcTimeoutCtx> ctx(static_cast<RpcTimeoutCtx*>(user_data));
+            RpcCallback cb;
+            bool resume = false;
+            if (ctx->alive_token->load()) {
+                std::lock_guard lock(ctx->impl->mutex);
+                auto state_it = ctx->impl->proto_states.find(ctx->device_id);
+                if (state_it != ctx->impl->proto_states.end()) {
+                    resume = state_it->second.control_write_queue.FinishStateRpc(ctx->rpc_id);
+                    auto rpc_it = state_it->second.pending_rpcs.find(ctx->rpc_id);
+                    if (rpc_it != state_it->second.pending_rpcs.end()) {
+                        cb = std::move(rpc_it->second);
+                        state_it->second.pending_rpcs.erase(rpc_it);
                     }
                 }
-                if (cb) cb(std::nullopt);
-                return G_SOURCE_REMOVE;
-            }, ctx);
+            }
+            if (cb) cb(std::nullopt);
+            if (resume && ctx->alive_token->load()) ctx->impl->ScheduleControlPump(ctx->device_id);
+            return G_SOURCE_REMOVE;
+        }, ctx);
+    }
+
+    void SendNopWindow(const std::string& device_id, bool active, bool retry = true) {
+        std::uint64_t request;
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(device_id);
+            if (it == proto_states.end()) return;
+            it->second.nop_request = request = ++next_window_request;
         }
+        SendRpc(device_id, [active](std::uint32_t id) {
+            return BleProtocol::RpcNopWindow(id, 300, active ? 5000 : 0);
+        }, [this, device_id, active, retry, request](std::optional<ControlRpcResponse> reply) {
+            if (reply || !retry) return;
+            {
+                std::lock_guard lock(mutex);
+                auto it = proto_states.find(device_id);
+                if (it == proto_states.end() || it->second.nop_request != request) return;
+            }
+            SendNopWindow(device_id, active, false);
+        }, 3000, active ? ControlUpdate::kWindowStart : ControlUpdate::kWindowStop);
+    }
+
+    void StartVoiceWindow(const std::string& device_id) {
+        struct Renewal {
+            Impl* impl;
+            std::shared_ptr<std::atomic<bool>> alive;
+            std::string device;
+        };
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(device_id);
+            if (it == proto_states.end() || !it->second.info || !it->second.info->supports_voice_nop ||
+                it->second.nop_timer) return;
+            it->second.nop_timer = g_timeout_add_full(G_PRIORITY_DEFAULT, 3000, [](gpointer data) -> gboolean {
+                auto* ctx = static_cast<Renewal*>(data);
+                if (!ctx->alive->load()) return G_SOURCE_REMOVE;
+                {
+                    std::lock_guard lock(ctx->impl->mutex);
+                    auto it = ctx->impl->proto_states.find(ctx->device);
+                    if (it == ctx->impl->proto_states.end() ||
+                        it->second.nop_timer != g_source_get_id(g_main_current_source())) return G_SOURCE_REMOVE;
+                }
+                ctx->impl->SendNopWindow(ctx->device, true);
+                return G_SOURCE_CONTINUE;
+            }, new Renewal{this, alive_token, device_id}, [](gpointer data) { delete static_cast<Renewal*>(data); });
+        }
+        SendNopWindow(device_id, true);
     }
 
     void WriteDisplay(const std::string& device_id, const std::string& scene, const std::string& text,
                       std::uint64_t request, bool retry) {
-        SendRpc(device_id, [scene, text](std::uint32_t id) {
-            return BleProtocol::RpcDisplaySet(id, scene, text);
+        std::string output;
+        bool supports_breathe;
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(device_id);
+            if (it == proto_states.end() || !it->second.info) return;
+            output = it->second.info->DisplayFormat();
+            supports_breathe = it->second.info->supports_breathe;
+        }
+        SendRpc(device_id, [scene, text, output, supports_breathe](std::uint32_t id) {
+            return BleProtocol::RpcDisplaySet(id, scene, text, output, supports_breathe);
         }, [this, device_id, scene, text, request, retry](std::optional<ControlRpcResponse> reply) {
             if (reply && !reply->is_error) return;
             {
@@ -799,7 +866,7 @@ struct BleCentralBluez::Impl {
             }
             // display.set is idempotent. Only repeat the latest desired scene.
             WriteDisplay(device_id, scene, text, request, false);
-        }, 8000);
+        }, 8000, ControlUpdate::kDisplay);
     }
 
     void SendControlNotification(const std::string& device_id, std::string_view json) {
@@ -809,10 +876,8 @@ struct BleCentralBluez::Impl {
             if (!alive || !control_paths.contains(device_id)) return;
             auto& state = proto_states[device_id];
             auto frames = BleProtocol::EncodeControlFrames(json, state.max_write_len, state.next_control_msg_id);
-            for (auto& frame : frames) {
-                state.control_write_queue.push_back(std::move(frame));
-                queued = true;
-            }
+            queued = !frames.empty();
+            state.control_write_queue.Enqueue(std::move(frames));
         }
         if (queued) ScheduleControlPump(device_id);
     }
@@ -825,7 +890,7 @@ struct BleCentralBluez::Impl {
             if (state_it == proto_states.end()) return false;
             if (state_it->second.legacy_ready_sent_at_us != 0) return false;
             state_it->second.legacy_ready_sent_at_us = g_get_monotonic_time();
-            state_it->second.control_write_queue.push_back(BleProtocol::LegacyUiStateReadyPayload());
+            state_it->second.control_write_queue.Enqueue({BleProtocol::LegacyUiStateReadyPayload()});
         }
         ScheduleControlPump(device_id);
         return true;
@@ -837,10 +902,10 @@ struct BleCentralBluez::Impl {
             if (!alive || !control_paths.contains(device_id)) return;
             auto state_it = proto_states.find(device_id);
             if (state_it == proto_states.end()) return;
-            state_it->second.control_write_queue.push_back(BleProtocol::LegacyGetDeviceInfoPayload());
+            state_it->second.control_write_queue.Enqueue({BleProtocol::LegacyGetDeviceInfoPayload()});
             if (state_it->second.legacy_ready_sent_at_us == 0) {
                 state_it->second.legacy_ready_sent_at_us = g_get_monotonic_time();
-                state_it->second.control_write_queue.push_back(BleProtocol::LegacyUiStateReadyPayload());
+                state_it->second.control_write_queue.Enqueue({BleProtocol::LegacyUiStateReadyPayload()});
             }
         }
         ScheduleControlPump(device_id);
@@ -875,6 +940,7 @@ struct BleCentralBluez::Impl {
                     LogBle("v2 device.reset failed for " + device_id);
                     return;
                 }
+                if (info.supports_voice_nop) SendNopWindow(device_id, false);
                 SendRpc(device_id, [](std::uint32_t rpc_id) {
                     return BleProtocol::RpcStreamStartInput(rpc_id);
                 }, [this, device_id, info](std::optional<ControlRpcResponse> input_resp) {
@@ -901,10 +967,12 @@ struct BleCentralBluez::Impl {
     void HandleControlMessage(const std::string& device_id, ControlMessage message) {
         if (message.kind == ControlMessage::Kind::kRpcResponse) {
             RpcCallback cb;
+            bool resume = false;
             {
                 std::lock_guard lock(mutex);
                 auto state_it = proto_states.find(device_id);
                 if (state_it != proto_states.end()) {
+                    resume = state_it->second.control_write_queue.FinishStateRpc(message.rpc_response.id);
                     auto rpc_it = state_it->second.pending_rpcs.find(message.rpc_response.id);
                     if (rpc_it != state_it->second.pending_rpcs.end()) {
                         cb = std::move(rpc_it->second);
@@ -913,6 +981,7 @@ struct BleCentralBluez::Impl {
                 }
             }
             if (cb) cb(std::move(message.rpc_response));
+            if (resume) ScheduleControlPump(device_id);
             return;
         }
         const auto& ev = message.control_event;
@@ -1111,7 +1180,8 @@ struct BleCentralBluez::Impl {
                                     it->second.audio_in_stream_id != 0 &&
                                     it->second.audio_in_stream_id != frame->stream_id) {
                                     accept = false;
-                                } else if (it != impl->proto_states.end() && frame->IsStart()) {
+                                } else if (it != impl->proto_states.end() && frame->IsStart() &&
+                                           it->second.info && it->second.info->output_kind.empty()) {
                                     it->second.display_request = 0;
                                     it->second.last_display_scene = "recording";
                                     it->second.last_display_text = "";
@@ -1547,6 +1617,21 @@ void BleCentralBluez::ConnectPairedDevice(const std::string& device_id,
     impl_->EnsureDiscovery();
 }
 
+void BleCentralBluez::SetVoiceWindow(const std::string& device_id, bool active) {
+    if (active) {
+        impl_->StartVoiceWindow(device_id);
+        return;
+    }
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto it = impl_->proto_states.find(device_id);
+        if (it == impl_->proto_states.end() || !it->second.nop_timer) return;
+        g_source_remove(it->second.nop_timer);
+        it->second.nop_timer = 0;
+    }
+    impl_->SendNopWindow(device_id, false);
+}
+
 void BleCentralBluez::SetDisplay(const std::string& scene,
                                  const std::string& text,
                                  const std::optional<std::string>& device_id) {
@@ -1585,6 +1670,7 @@ void BleCentralBluez::SetDisplay(const std::string& scene,
 }
 
 void BleCentralBluez::StartAudioIn(const std::string& device_id, InteractionMode mode) {
+    bool local_feedback;
     std::uint16_t previous_stream_id = 0;
     {
         std::lock_guard lock(impl_->mutex);
@@ -1594,13 +1680,14 @@ void BleCentralBluez::StartAudioIn(const std::string& device_id, InteractionMode
         if (it->second.audio_in_stream_id != 0 && it->second.audio_in_mode == mode) return;
         previous_stream_id = it->second.audio_in_stream_id;
         it->second.audio_in_stream_id = 0;
+        local_feedback = !it->second.info || it->second.info->output_kind.empty();
         it->second.audio_in_mode = mode;
         it->second.audio_in_in_flight = true;
     }
     const std::string trigger = mode == InteractionMode::kHoldToTalk ? "button_hold" : "button_toggle";
-    auto start_new = [this, device_id, trigger, mode] {
-        impl_->SendRpc(device_id, [trigger](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger);
+    auto start_new = [this, device_id, trigger, mode, local_feedback] {
+        impl_->SendRpc(device_id, [trigger, local_feedback](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger, "primary", local_feedback);
         }, [this, device_id, mode](std::optional<ControlRpcResponse> resp) {
             if (!impl_->alive) return;
             std::uint16_t stale_id = 0;
