@@ -1,0 +1,173 @@
+--- a/ble_connection_manager.c
++++ b/ble_connection_manager.c
+@@ -184,93 +184,23 @@
+ INIT_ENV_EXPORT(cm_env_init);
+ 
+ #ifndef BLE_CM_BOND_DISABLE
+-uint8_t read_bond_infor_from_flash_start_up()
+-{
+-    uint8_t ret;
+-    uint8_t *data;
+-    connection_manager_env_t *env = cm_get_env();
+-    env->update_after_read = false;
+-    data = bt_mem_alloc(sizeof(conn_manager_pair_dev_t));
+-    if (data)
+-    {
+-        rt_memset(data, 0, sizeof(conn_manager_pair_dev_t));
+-
+-        uint16_t len = SIFLI_NVDS_KEY_LEN_CM;
+-        ret = sifli_nvds_read(SIFLI_NVDS_TYPE_CM, &len, data);
+-
+-        if (ret == NVDS_OK)
+-        {
+-            rt_memcpy(&g_bond_info, data, sizeof(conn_manager_pair_dev_t));
+-        }
+-        bt_mem_free(data);
+-        LOG_I("read_bond_infor_from_flash: %d", ret);
+-    }
+-    else
+-    {
+-
+-        LOG_E("read bond infor from flash start out of memory");
+-        ret = NVDS_NO_SPACE_AVAILABLE;
+-    }
+-
+-
+-    return ret;
+-}
+-
+-
+-static uint8_t read_bond_infor_from_flash()
+-{
+-    uint8_t ret;
+-    uint8_t *data;
+-    connection_manager_env_t *env = cm_get_env();
+-    env->update_after_read = true;
+-
+-    data = bt_mem_alloc(sizeof(conn_manager_pair_dev_t));
+-    if (data)
+-    {
+-        rt_memset(data, 0, sizeof(conn_manager_pair_dev_t));
+-
+-
+-        uint16_t len = SIFLI_NVDS_KEY_LEN_CM;
+-        ret = sifli_nvds_read(SIFLI_NVDS_TYPE_CM, &len, data);
+-
+-
+-        if (ret == NVDS_OK)
+-        {
+-            rt_memcpy(&g_bond_info, data, sizeof(conn_manager_pair_dev_t));
+-        }
+-        bt_mem_free(data);
+-        LOG_I("read_bond_infor_from_flash: %d", ret);
+-    }
+-    else
+-    {
+-
+-        LOG_E("read bond infor from flash out of memory");
+-        ret = NVDS_NO_SPACE_AVAILABLE;
+-    }
+-
+-
+-    return ret;
+-}
+-
+-uint8_t set_bond_infor_to_flash()
+-{
+-    uint8_t ret;
+-    uint8_t *data;
+-
+-    data = bt_mem_alloc(sizeof(conn_manager_pair_dev_t));
+-    if (data)
+-    {
+-        rt_memcpy(data, &g_bond_info, sizeof(conn_manager_pair_dev_t));
+-        ret = sifli_nvds_write(SIFLI_NVDS_TYPE_CM, sizeof(conn_manager_pair_dev_t), data);
+-        bt_mem_free(data);
+-        LOG_I("set_bond_infor_to_flash: %d", ret);
+-    }
+-    else
+-    {
+-        LOG_E("set_bond_infor no memory");
+-        ret = NVDS_NO_SPACE_AVAILABLE;
+-    }
+-    return ret;
++#include "bond_store.h"
++
++uint8_t read_bond_infor_from_flash_start_up(void)
++{
++    cm_get_env()->update_after_read = false;
++    return load_voicestick_bonds();
++}
++
++static uint8_t read_bond_infor_from_flash(void)
++{
++    cm_get_env()->update_after_read = true;
++    return load_voicestick_bonds();
++}
++
++uint8_t set_bond_infor_to_flash(void)
++{
++    return sifli_nvds_flash_write(VS_BONDS_KEY, &g_bond_info, sizeof(g_bond_info));
+ }
+ #endif // BLE_CM_BOND_DISABLE
+ 
+@@ -1088,15 +1018,16 @@
+             break;
+         }
+ 
++        int oldest = oldest_other_bond();
+         for (i = 0; i < MAX_PAIR_DEV; i++)
+         {
+-            if (g_bond_info.priority[i] >= MAX_PAIR_DEV)
++            if (i == oldest)
+             {
+                 LOG_I("update_pair_infor flash replace");
+                 // update priority
+                 for (int j = 0; j < MAX_PAIR_DEV; j++)
+                 {
+-                    if (g_bond_info.priority[j] != 0 && g_bond_info.priority[j] < MAX_PAIR_DEV)
++                    if (g_bond_info.priority[j] != 0 && g_bond_info.priority[j] < g_bond_info.priority[i])
+                     {
+                         g_bond_info.priority[j]++;
+                     }
+--- a/ble_connection_manager.h
++++ b/ble_connection_manager.h
+@@ -9,7 +9,7 @@
+ #include "bf0_ble_gap.h"
+ 
+ #define MAX_CONNECTION_LINK_NUM 8
+-#define MAX_PAIR_DEV 3
++#define MAX_PAIR_DEV 4
+ 
+ #define LE_DATA_LENGTH_EXTENSION_OFFSET 5
+ #define LE_DATA_LENGTH_EXTENSION_FLAG (1 << LE_DATA_LENGTH_EXTENSION_OFFSET)
+@@ -41,6 +41,29 @@
+     uint8_t update_state;
+ } conn_manager_t;
+ 
++typedef struct
++{
++    // set priority to 0 as available
++    // new dev will be set priority 1
++    // other paired dev's priority will +1
++    // set priority to 3 as oldest
++    // oldest dev will be replaced by new pari dev
++    uint8_t priority[3];
++    // use to fill a fake device in resolve list when rpa enable
++    uint8_t fixed[3];
++    ble_gap_addr_t peer_addr[3];
++    ble_gap_ltk_t ltk[3];
++    ble_gap_sec_key_t local_irk[3];
++    ble_gap_sec_key_t peer_irk[3];
++    uint8_t auth[3];
++    bool ltk_present[3];
++#ifdef BLE_CSRK_ENABLE
++    ble_gap_sec_key_t local_csrk[3];
++    ble_gap_sec_key_t peer_csrk[3];
++    uint32_t local_sign_counter[3];
++    uint32_t peer_sign_counter[3];
++#endif
++} vs_legacy_pair_dev_t;
+ typedef struct
+ {
+     // set priority to 0 as available

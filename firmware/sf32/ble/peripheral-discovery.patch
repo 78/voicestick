@@ -1,0 +1,40 @@
+--- a/bf0_sibles_svc_change.c
++++ b/bf0_sibles_svc_change.c
+@@ -189,7 +189,7 @@
+     case BLE_GAP_DISCONNECTED_IND:
+     {
+         ble_gap_disconnected_ind_t *ind = (ble_gap_disconnected_ind_t *)data;
+-        if (env->remote_index == ind->conn_idx)
++        if (env->state != SVC_CHANGE_STATE_IDLE && env->remote_index == ind->conn_idx)
+         {
+             LOG_I("svc changed ind unregister");
+             env->state = SVC_CHANGE_STATE_IDLE;
+@@ -206,27 +206,12 @@
+         send_svc_changed_indication(rsp->conn_idx);
+         break;
+     }
+-    case BLE_GAP_BOND_IND:
+-    {
+-        ble_gap_bond_ind_t *ind = (ble_gap_bond_ind_t *)data;
+-        switch (ind->info)
+-        {
+-        case GAPC_LTK_EXCH:
+-        {
+-            ble_svc_change_enable(ind->conn_idx);
+-            break;
+-        }
+-        default:
+-            break;
+-        }
+-        break;
+-    }
+     case BLE_GAP_ENCRYPT_IND:
+     {
+         ble_gap_encrypt_ind_t *ind = (ble_gap_encrypt_ind_t *)data;
+ 
+         send_svc_changed_indication(ind->conn_idx);
+-        ble_svc_change_enable(ind->conn_idx);
++        /* VoiceStick serves GATT. Discovering the central here stalls its service discovery. */
+         break;
+     }
+     case SIBLES_SEARCH_SVC_RSP:

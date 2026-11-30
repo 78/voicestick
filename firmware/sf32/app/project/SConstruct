@@ -1,0 +1,81 @@
+import os
+import rtconfig
+import shutil
+import subprocess
+from pathlib import Path
+
+SIFLI_SDK = os.getenv('SIFLI_SDK')
+if not SIFLI_SDK:
+    print("Please run set_env.bat in root folder of SIFLI SDK to set environment.")
+    exit()
+from building import *
+
+PrepareEnv()
+
+AddOption('--lcpu',
+  dest='lcpu',
+  nargs=1, type='string',
+  action='store',
+  metavar='DIR',
+  help='lcpu image path')
+
+lcpu_path = GetOption('lcpu')
+
+# Apply the A0 recovery-key change to a private copy of the SDK bootloader.
+if not GetDepend("BOARD_RAMRUN_ENABLED"):
+    sdk_boot = Path(SIFLI_SDK) / "example/boot_loader/project/butterflmicro"
+    local_boot = Path(rtconfig.OUTPUT_DIR).resolve() / "a0_boot_sources"
+    for directory in ("board", "ram_v2"):
+        shutil.copytree(sdk_boot / directory, local_boot / directory, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    recovery_patch = Path("../../bootloader/a0-recovery.patch").resolve()
+    subprocess.run(["git", "apply", "--no-index", str(recovery_patch)],
+                   cwd=local_boot, check=True)
+    AddChildProj("bootloader", str(local_boot / "ram_v2"), False)
+
+# Add LCPU project
+if lcpu_path is not None:
+    shutil.copyfile(lcpu_path, "../src/lcpu_img.c")
+else:
+    AddLCPU(SIFLI_SDK, rtconfig.CHIP, "../src/lcpu_img.c")
+
+SifliEnv()
+
+TARGET = rtconfig.OUTPUT_DIR + rtconfig.TARGET_NAME + '.' + rtconfig.TARGET_EXT
+
+objs = PrepareBuilding(None)
+env = GetCurrentEnv()
+# Apply the Bluetooth and ADC fixes to private copies of the SDK sources.
+# The stock CDC loader continues to use its own three-slot on-flash ABI.
+sdk_overlay = Path(rtconfig.OUTPUT_DIR).resolve() / "voicestick_sdk"
+sdk_overlay.mkdir(exist_ok=True)
+sdk = Path(SIFLI_SDK)
+sdk_ble = sdk / "middleware/bluetooth"
+ble_sources = ("service/ble/ble_connection_manager.c", "service/ble/gatt_service/bf0_sibles_svc_change.c",
+               "service/ble/bf0_sibles_advertising.c")
+overlay_sources = [sdk_ble / relative for relative in ble_sources]
+overlay_sources.extend([sdk / "drivers/cmsis/sf32lb52x/lcpu_patch.c", sdk / "drivers/hal/bf0_hal_adc.c"])
+for source in (*overlay_sources, sdk_ble / "include/ble_connection_manager.h"):
+    shutil.copyfile(source, sdk_overlay / source.name)
+ble_custom = Path("../../ble").resolve()
+subprocess.run(["git", "apply", "--no-index", str(ble_custom / "four-bonds.patch"),
+                str(ble_custom / "peripheral-discovery.patch"),
+                str(ble_custom / "a3-tx-latency.patch"), str(ble_custom / "connectable-adv-range.patch"),
+                str(Path("sf32lb52-adc-stop.patch").resolve())],
+               cwd=sdk_overlay, check=True)
+env.Prepend(CPPPATH=[str(sdk_overlay), str(ble_custom)])
+objs = list(Flatten(objs))
+for source in overlay_sources:
+    original, = [node for node in objs if Path(str(node)).stem == source.stem]
+    objs.remove(original)
+    objs.extend(env.Object(str(sdk_overlay / source.name)))
+DoBuilding(TARGET, objs)
+
+# Add DFU_CDC OTA
+AddChildProj("dfu", os.path.abspath("../../loader/project"), False)
+
+
+# Add flash table
+AddFTAB(SIFLI_SDK, rtconfig.CHIP)
+
+GenDownloadScript(env)

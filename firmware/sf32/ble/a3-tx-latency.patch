@@ -1,0 +1,39 @@
+--- a/lcpu_patch.c
++++ b/lcpu_patch.c
+@@ -544,6 +544,16 @@
+     0x42363142, 0x00424200, 0x48484242, 0x00004848,
+     0x004071C9, 0x00407FC6, 0x00000041, 0x40082790,
+ };
++/* SDK v2.5.2, SF32LB52 A3. The ROM scheduler stores latency_applied
++ * at offset 0xba. The SDK TX patch reads 0xb6 instead and leaves the
++ * previously scheduled long interval in place when the first ACL arrives. */
++static int voice_a3_fast_tx_installed;
++
++int voice_controller_fast_tx_installed(void)
++{
++    return voice_a3_fast_tx_installed;
++}
++
+ void lcpu_patch_install()
+ {
+     memcpy((void *)(LCPU_PATCH_RECORD_ADDR), g_lcpu_patch_list, sizeof(g_lcpu_patch_list));
+@@ -551,6 +561,19 @@
+ #ifdef SOC_BF0_HCPU
+     memset((void *)(LCPU_PATCH_START_ADDR_S), 0, LCPU_PATCH_TOTAL_SIZE);
+     memcpy((void *)(LCPU_PATCH_START_ADDR_S), g_lcpu_patch_bin, sizeof(g_lcpu_patch_bin));
++    /* Change only the field displacement while installing the vendor image,
++     * before LCPU release. Match the A3 instruction and its neighbours. */
++    const unsigned int field_offset = 0xef0;
++    const unsigned int word = field_offset / sizeof(g_lcpu_patch_bin[0]);
++    if (__HAL_SYSCFG_GET_REVID() == HAL_CHIP_REV_ID_A3 &&
++            sizeof(g_lcpu_patch_bin) >= field_offset + 8 &&
++            g_lcpu_patch_bin[word - 1] == 0xF896D036 &&
++            g_lcpu_patch_bin[word] == 0xB39800B6 &&
++            g_lcpu_patch_bin[word + 1] == 0x4614481A)
++    {
++        ((uint8_t *)LCPU_PATCH_START_ADDR_S)[field_offset] = 0xba;
++        voice_a3_fast_tx_installed = 1;
++    }
+ #else
+     memset((void *)(LCPU_PATCH_START_ADDR), 0, LCPU_PATCH_TOTAL_SIZE);
+     memcpy((void *)(LCPU_PATCH_START_ADDR), g_lcpu_patch_bin, sizeof(g_lcpu_patch_bin));

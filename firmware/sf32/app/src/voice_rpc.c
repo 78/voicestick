@@ -1,0 +1,487 @@
+#include <rtthread.h>
+#include <string.h>
+#include <stdio.h>
+#include "cJSON.h"
+#include "voice_ble.h"
+#include "voice_rpc.h"
+#include "voice_audio.h"
+#include "voice_ota.h"
+#include "board_sensor.h"
+#include "board_power.h"
+#include "board_a0.h"
+
+#define MAX_JSON 1024
+struct request
+{
+    uint32_t session;
+    char text[MAX_JSON + 1];
+};
+
+static rt_mq_t requests;
+static struct request incoming;
+static size_t assembled;
+static uint8_t rx_message, next_index, rx_count;
+static rt_tick_t last_slice;
+static char response[MAX_JSON + 1];
+static size_t response_size, sent;
+static uint8_t message_id, tx_index;
+static uint16_t tx_mtu, input_id, next_id, input_seq;
+static uint32_t current_session, buttons_mask, event_seq;
+static uint16_t imu_id, imu_seq;
+static bool imu_gyro;
+static rt_tick_t imu_sample_at;
+static uint32_t audio_lease_ms, audio_renewed;
+enum { INPUT_SNAPSHOTS = 16 };
+static uint8_t input_frames[INPUT_SNAPSHOTS][16];
+static unsigned input_head, input_count;
+static rt_tick_t imu_last, imu_interval, imu_renewed, imu_lease;
+static char event_pending[256];
+struct stream_closure { uint16_t id; const char *reason; };
+static struct stream_closure closures[3];
+static unsigned closure_count;
+static bool battery_reported;
+static struct battery_state previous_battery;
+
+static void battery_json(char *out, size_t size, struct battery_state battery)
+{
+    if (!battery.valid)
+        snprintf(out, size, "null");
+    else
+        snprintf(out, size, "{\"percent\":%u,\"charging\":%s,\"usb_powered\":%s}",
+                 battery.percent, battery.charging ? "true" : "false", battery.usb ? "true" : "false");
+}
+
+
+static uint32_t now_ms(void)
+{
+    return (uint64_t)rt_tick_get() * 1000 / RT_TICK_PER_SECOND;
+}
+
+static void close_imu(void)
+{
+    if (imu_id)
+        board_imu_stop();
+    imu_id = 0;
+}
+
+bool voice_rpc_imu_active(void)
+{
+    return imu_id != 0;
+}
+
+/* Each hardware resource has at most one live stream. New opens wait for
+ * pending closure events so the three slots also cover overlapping causes. */
+static void closed(uint16_t id, const char *reason)
+{
+    if (!id)
+        return;
+    for (unsigned i = 0; i < closure_count; ++i)
+        if (closures[i].id == id)
+            return;
+    RT_ASSERT(closure_count < sizeof(closures) / sizeof(closures[0]));
+    closures[closure_count++] = (struct stream_closure){id, reason};
+}
+
+void voice_rpc_close_for(const char *reason)
+{
+    closed(input_id, reason);
+    closed(imu_id, reason);
+    closed(voice_audio_id(), reason);
+    input_id = 0;
+    close_imu();
+    audio_lease_ms = 0;
+    voice_audio_close(true);
+}
+
+static const char *open_imu(uint16_t id, const cJSON *params)
+{
+    if (!board_imu_ready())
+        return "unsupported";
+    if (imu_id)
+        return "busy";
+    const cJSON *fmt = cJSON_GetObjectItemCaseSensitive(params, "format");
+    const cJSON *channels = cJSON_GetObjectItemCaseSensitive(fmt, "channels");
+    const char *accel = cJSON_GetStringValue(cJSON_GetArrayItem(channels, 0));
+    const char *gyro = cJSON_GetStringValue(cJSON_GetArrayItem(channels, 1));
+    int count = cJSON_GetArraySize(channels);
+    double hz = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(fmt, "rate_hz"));
+    double lease = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(params, "lease_ms"));
+    if (!cJSON_IsArray(channels) || !(lease >= 500 && lease <= 5000) || lease != (uint32_t)lease)
+        return "invalid_params";
+    if ((hz != 50 && hz != 100) || !accel || strcmp(accel, "accel") ||
+        (count != 1 && !(count == 2 && gyro && strcmp(gyro, "gyro") == 0)))
+        return "unsupported";
+    imu_gyro = count == 2;
+    if (!voice_ble_stream_ready(imu_gyro ? 24 : 18))
+        return "busy";
+    if (!board_imu_start(hz, imu_gyro))
+        return "internal";
+    voice_ble_wake_window(false);
+    imu_id = id;
+    imu_seq = 0;
+    imu_sample_at = imu_last = imu_renewed = rt_tick_get();
+    imu_interval = rt_tick_from_millisecond(1000 / (unsigned)hz);
+    imu_lease = rt_tick_from_millisecond(lease);
+    return NULL;
+}
+
+static void poll_imu(void)
+{
+    if (!imu_id)
+        return;
+    rt_tick_t tick = rt_tick_get();
+    if (tick - imu_renewed >= imu_lease)
+    {
+        closed(imu_id, "lease_expired");
+        close_imu();
+        return;
+    }
+    if (tick - imu_last < imu_interval)
+        return;
+    imu_last = tick;
+    int16_t axes[6];
+    if (!board_imu_sample(axes))
+    {
+        if (tick - imu_sample_at >= RT_TICK_PER_SECOND)
+        {
+            closed(imu_id, "error");
+            close_imu();
+        }
+        return;
+    }
+    imu_sample_at = tick;
+    uint8_t frame[24] = {2, 3, imu_gyro ? 20 : 14};
+    uint32_t timestamp = now_ms();
+    memcpy(frame + 4, &imu_id, 2);
+    memcpy(frame + 6, &imu_seq, 2);
+    memcpy(frame + 8, &timestamp, 4);
+    memcpy(frame + 12, axes, imu_gyro ? 12 : 6);
+    ++imu_seq;
+    voice_ble_notify(false, frame, 4 + frame[2]);
+}
+
+bool voice_rpc_init(void)
+{
+    requests = rt_mq_create("vs_rpc", sizeof(struct request), 4, RT_IPC_FLAG_FIFO);
+    return requests != RT_NULL;
+}
+
+/* Called serially by the BLE stack. Queue complete requests to the app thread. */
+bool voice_rpc_receive(uint32_t session, const uint8_t *frame, uint16_t length)
+{
+    if (length < 4 || frame[0] != 2 || (frame[2] | (frame[3] << 8)) != length - 4)
+        return false;
+    if (frame[1] == 0x10)
+    {
+        assembled = 0;
+        if (length - 4 > MAX_JSON)
+            return false;
+        memcpy(incoming.text, frame + 4, length - 4);
+        incoming.text[length - 4] = 0;
+    }
+    else if (frame[1] == 0x1f && length > 7)
+    {
+        uint8_t index = frame[5], count = frame[6];
+        if (index == 0)
+        {
+            rx_message = frame[4];
+            rx_count = count;
+            next_index = 0;
+            assembled = 0;
+            incoming.session = session;
+        }
+        if (count < 2 || index >= count || count != rx_count || index != next_index ||
+            frame[4] != rx_message || incoming.session != session ||
+            (index && (!assembled || rt_tick_get() - last_slice >= 2 * RT_TICK_PER_SECOND)) ||
+            assembled + length - 7 > MAX_JSON)
+        {
+            assembled = 0;
+            return false;
+        }
+        memcpy(incoming.text + assembled, frame + 7, length - 7);
+        assembled += length - 7;
+        last_slice = rt_tick_get();
+        if (++next_index < count)
+            return true;
+        incoming.text[assembled] = 0;
+        assembled = 0;
+    }
+    else
+        return false;
+    incoming.session = session;
+    return requests && rt_mq_send(requests, &incoming, sizeof(incoming)) == RT_EOK;
+}
+
+static const char *string_field(const cJSON *obj, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsString(item) ? item->valuestring : "";
+}
+
+static void dispatch(const char *text)
+{
+    cJSON *req = cJSON_ParseWithOpts(text, NULL, 1);
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(req, "id");
+    bool notification = id == NULL;
+    const char *method = string_field(req, "method");
+    const cJSON *params = cJSON_GetObjectItemCaseSensitive(req, "params");
+    if (notification && strcmp(method, "display.set") && strcmp(method, "stream.renew"))
+    {
+        cJSON_Delete(req);
+        return;
+    }
+    if (!notification && (!cJSON_IsNumber(id) || id->valuedouble < 1 || id->valuedouble > UINT32_MAX ||
+        id->valuedouble != (uint32_t)id->valuedouble))
+    {
+        cJSON_Delete(req);
+        return;
+    }
+    board_note_activity();
+    char result[680] = "{}";
+    const char *error = NULL;
+    if (strcmp(method, "device.get_info") == 0)
+    {
+        char battery[64];
+        previous_battery = board_battery();
+        battery_reported = true;
+        battery_json(battery, sizeof(battery), previous_battery);
+        snprintf(result, sizeof(result), "{\"protocol_version\":2,\"hardware\":\"voicestick_sf32\","
+               "\"firmware_version\":\"" VOICESTICK_VERSION "\",\"device_uuid\":\"%s\",\"max_message_bytes\":1024,"
+               "\"buttons\":[\"primary\",\"secondary\"%s],"
+               "\"streams\":{\"input\":{},\"audio_in\":{\"codecs\":[\"opus\"],\"sample_rates\":[16000],"
+               "\"channels\":[1],\"frame_ms\":[60],\"triggers\":[\"button_hold\",\"button_toggle\",\"immediate\"]}%s},"
+               "\"display\":%s,\"battery\":%s}", voice_ble_uuid(),
+               board_revision() == BOARD_A0 ? ",\"prev\",\"next\"" : "",
+               board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
+                   "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
+                   "\"max_lease_ms\":5000}" : "",
+               board_has_display() ? "{\"scenes\":[\"idle\",\"recording\",\"busy\",\"error\"]}" : "null",
+               battery);
+    }
+    else if (strcmp(method, "display.set") == 0)
+    {
+        const cJSON *label = cJSON_GetObjectItemCaseSensitive(params, "text");
+        if (!board_has_display())
+            error = "unsupported";
+        else if ((label && !cJSON_IsString(label)) ||
+                 !board_display_scene(string_field(params, "scene"), string_field(params, "text")))
+            error = "invalid_params";
+    }
+    else if (strcmp(method, "device.reset") == 0)
+    {
+        input_id = audio_lease_ms = 0;
+        board_display_scene("idle", NULL);
+        voice_audio_close(true);
+        close_imu();
+    }
+    else if (strcmp(method, "stream.start") == 0 && (board_low_battery() || voice_ota_active() || closure_count))
+        error = "busy";
+    else if (strcmp(method, "stream.start") == 0)
+    {
+        bool audio = strcmp(string_field(params, "kind"), "audio_in") == 0;
+        bool imu = strcmp(string_field(params, "kind"), "imu") == 0;
+        if (!imu && !audio && strcmp(string_field(params, "kind"), "input") != 0)
+            error = "unsupported";
+        else if (!imu && !audio && (input_id || !voice_ble_stream_ready(16)))
+            error = "busy";
+        else
+        {
+            if (++next_id == 0)
+                ++next_id;
+            if (audio || imu)
+            {
+                if (audio)
+                {
+                    const cJSON *lease = cJSON_GetObjectItemCaseSensitive(params, "lease_ms");
+                    double ms = cJSON_GetNumberValue(lease);
+                    if (lease && (!(ms >= 1 && ms <= INT32_MAX) || ms != (uint32_t)ms ||
+                        strcmp(string_field(cJSON_GetObjectItemCaseSensitive(params, "trigger"), "mode"), "immediate")))
+                        error = "invalid_params";
+                    else
+                        error = voice_audio_open(next_id, params, buttons_mask);
+                    if (!error)
+                    {
+                        audio_lease_ms = lease ? (uint32_t)ms : 0;
+                        audio_renewed = now_ms();
+                    }
+                }
+                else
+                    error = open_imu(next_id, params);
+                snprintf(result, sizeof(result), "{\"stream_id\":%u}", next_id);
+            }
+            else
+            {
+                input_id = next_id;
+                input_seq = input_head = input_count = 0;
+                snprintf(result, sizeof(result), "{\"stream_id\":%u,\"buttons_mask\":%lu}",
+                         input_id, (unsigned long)buttons_mask);
+            }
+        }
+    }
+    else if (strcmp(method, "stream.stop") == 0 || strcmp(method, "stream.renew") == 0)
+    {
+        const cJSON *stream = cJSON_GetObjectItemCaseSensitive(params, "stream_id");
+        if (!cJSON_IsNumber(stream) || stream->valuedouble < 1 || stream->valuedouble > 65535 || stream->valuedouble != stream->valueint)
+            error = "invalid_params";
+        else if (stream->valueint == imu_id)
+        {
+            if (strcmp(method, "stream.renew") == 0)
+                imu_renewed = rt_tick_get();
+            else
+                close_imu();
+        }
+        else if (stream->valueint == voice_audio_id())
+        {
+            if (strcmp(method, "stream.stop") == 0)
+            {
+                audio_lease_ms = 0;
+                voice_audio_close(true);
+            }
+            else if (audio_lease_ms)
+                audio_renewed = now_ms();
+            else
+                error = "not_found";
+        }
+        else if (stream->valueint != input_id || !strcmp(method, "stream.renew"))
+            error = "not_found";
+        else if (strcmp(method, "stream.stop") == 0)
+            input_id = 0;
+    }
+    else
+        error = "unsupported";
+    if (notification)
+    {
+        cJSON_Delete(req);
+        return;
+    }
+    unsigned long request_id = (uint32_t)id->valuedouble;
+    if (error)
+        snprintf(response, sizeof(response), "{\"id\":%lu,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}", request_id, error, error);
+    else
+        snprintf(response, sizeof(response), "{\"id\":%lu,\"result\":%s}", request_id, result);
+    cJSON_Delete(req);
+    response_size = strlen(response);
+    sent = tx_index = 0;
+    ++message_id;
+}
+
+bool voice_rpc_pending(void)
+{
+    return response_size || input_count || closure_count || event_pending[0] ||
+           (requests && requests->entry);
+}
+
+void voice_rpc_poll(uint32_t session, uint16_t mtu)
+{
+    if (session != current_session)
+    {
+        current_session = session;
+        board_display_scene("idle", NULL);
+        response_size = input_id = next_id = 0;
+        voice_audio_close(false);
+        close_imu();
+        closure_count = audio_lease_ms = event_seq = 0;
+        battery_reported = false;
+        event_pending[0] = 0;
+    }
+    bool expired = audio_lease_ms && now_ms() - audio_renewed >= audio_lease_ms;
+    if (voice_audio_failed() || expired)
+    {
+        closed(voice_audio_id(), expired ? "lease_expired" : "error");
+        audio_lease_ms = 0;
+        voice_audio_close(true);
+    }
+    if (input_id && input_count && voice_ble_notify(false, input_frames[input_head], 16))
+    {
+        input_head = (input_head + 1) % INPUT_SNAPSHOTS;
+        --input_count;
+    }
+    voice_audio_poll();
+    poll_imu();
+    if (closure_count && !event_pending[0] && !voice_audio_closing())
+    {
+        struct stream_closure event = closures[--closure_count];
+        snprintf(event_pending, sizeof(event_pending),
+                 "{\"event\":\"stream.closed\",\"seq\":%lu,\"timestamp_ms\":%lu,"
+                 "\"data\":{\"stream_id\":%u,\"reason\":\"%s\"}}",
+                 (unsigned long)++event_seq, (unsigned long)now_ms(), event.id, event.reason);
+    }
+    struct battery_state battery = board_battery();
+    if (!event_pending[0] && battery_reported && battery.valid &&
+        (!previous_battery.valid || battery.usb != previous_battery.usb || battery.charging != previous_battery.charging ||
+         battery.percent != previous_battery.percent))
+    {
+        char fields[64];
+        battery_json(fields, sizeof(fields), battery);
+        snprintf(event_pending, sizeof(event_pending), "{\"event\":\"battery.changed\","
+                 "\"seq\":%lu,\"timestamp_ms\":%lu,\"data\":%s}",
+                 (unsigned long)++event_seq, (unsigned long)now_ms(), fields);
+        previous_battery = battery;
+    }
+    if (!response_size && event_pending[0])
+    {
+        strcpy(response, event_pending);
+        response_size = strlen(response);
+        event_pending[0] = 0;
+        sent = tx_index = 0;
+        ++message_id;
+        tx_mtu = mtu > 247 ? 247 : mtu;
+    }
+    if (!response_size)
+    {
+        static struct request pending;
+        if (rt_mq_recv(requests, &pending, sizeof(pending), 0) != RT_EOK || pending.session != session)
+            return;
+        dispatch(pending.text);
+        tx_mtu = mtu > 247 ? 247 : mtu;
+    }
+    if (!response_size)
+        return;
+    uint8_t frame[244] = {2, 0x10};
+    unsigned header = 4;
+    size_t chunk = response_size;
+    if (response_size > tx_mtu - 7)
+    {
+        header = 7;
+        size_t capacity = tx_mtu - 10;
+        frame[1] = 0x1f;
+        frame[4] = message_id;
+        frame[5] = tx_index;
+        frame[6] = (response_size + capacity - 1) / capacity;
+        chunk = response_size - sent;
+        if (chunk > capacity)
+            chunk = capacity;
+    }
+    frame[2] = chunk + header - 4;
+    memcpy(frame + header, response + sent, chunk);
+    if (voice_ble_notify(true, frame, header + chunk))
+    {
+        sent += chunk;
+        ++tx_index;
+        if (sent == response_size)
+            response_size = 0;
+    }
+}
+
+void voice_rpc_buttons(uint32_t mask)
+{
+    buttons_mask = mask;
+    voice_audio_buttons(mask);
+    if (!input_id)
+        return;
+    /* Preserve debounced edges through temporary controller congestion.
+     * A sustained outage discards the oldest snapshot, with a sequence gap. */
+    if (input_count == INPUT_SNAPSHOTS)
+    {
+        input_head = (input_head + 1) % INPUT_SNAPSHOTS;
+        --input_count;
+    }
+    uint8_t *frame = input_frames[(input_head + input_count++) % INPUT_SNAPSHOTS];
+    uint32_t ms = now_ms();
+    memcpy(frame, (const uint8_t[]){2, 4, 12, 0}, 4);
+    memcpy(frame + 4, &input_id, 2);
+    memcpy(frame + 6, &input_seq, 2);
+    memcpy(frame + 8, &ms, 4);
+    memcpy(frame + 12, &mask, 4);
+    ++input_seq;
+}

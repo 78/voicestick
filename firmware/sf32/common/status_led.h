@@ -1,0 +1,64 @@
+#pragma once
+
+#include <rtthread.h>
+#include <rtdevice.h>
+#include <board.h>
+#include "drivers/rt_drv_pwm.h"
+
+enum led_scene {
+    LED_OFF, LED_PAIRING, LED_READY, LED_RECORDING, LED_THINKING, LED_PENDING,
+    LED_UPDATE, LED_REBOOT, LED_ERROR, LED_LOW_BATTERY, LED_FACTORY_PASS, LED_BOOT
+};
+
+enum { LED_BOOT_MS = 100, LED_PAIR_ON_MS = 80, LED_PAIR_PERIOD_MS = 1600 };
+
+struct status_led {
+    rt_device_t device;
+    enum led_scene scene;
+    rt_tick_t started;
+    uint32_t shown;
+};
+
+static inline uint32_t status_led_color(enum led_scene scene, uint32_t ms)
+{
+    switch (scene) {
+    case LED_BOOT:         return ms < LED_BOOT_MS ? 0x050505 : 0;
+    case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? 0x00000c : 0;
+    case LED_READY:        return ms < 250 ? 0x000c01 : 0;
+    case LED_RECORDING:    return 0x0c0000;
+    case LED_THINKING:     return ms % 1000 < 500 ? 0x07000c : 0;
+    case LED_PENDING:      return 0x0c0700;
+    case LED_UPDATE:       return ms % 500 < 250 ? 0x000c00 : 0;
+    case LED_REBOOT:       return 0x050505;
+    case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? 0x0c0000 : 0;
+    case LED_LOW_BATTERY:  return 0x0c0400;
+    case LED_FACTORY_PASS: return 0x000300;
+    default:               return 0;
+    }
+}
+
+static inline void status_led_render(struct status_led *led, enum led_scene scene, rt_tick_t now)
+{
+    if (!led->device)
+        return;
+    if (scene != led->scene) {
+        led->scene = scene;
+        led->started = now;
+    }
+    rt_tick_t elapsed = now - led->started;
+    uint32_t ms = (uint64_t)elapsed * 1000 / RT_TICK_PER_SECOND;
+    uint32_t color = status_led_color(scene, ms);
+    if (led->shown == color)
+        return;
+    struct rt_rgbled_configuration config = {.color_rgb = color};
+    if (rt_device_control(led->device, PWM_CMD_SET_COLOR, &config) == RT_EOK)
+        led->shown = color;
+}
+
+static inline void status_led_init(struct status_led *led)
+{
+    HAL_PIN_Set(PAD_PA32, GPTIM2_CH1, PIN_NOPULL, 1);
+    led->device = rt_device_find("rgbled");
+    led->shown = UINT32_MAX;
+    status_led_render(led, LED_OFF, rt_tick_get());
+}

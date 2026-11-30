@@ -1,0 +1,5 @@
+from building import *
+
+# Bosch BMI270 SensorAPI, upstream commit 41129fcfe39c583ee5462d79195741945d51c1fe.
+group = DefineGroup('bmi270', Glob('*.c'), depend=[''], CPPPATH=[GetCurrentDir()])
+Return('group')

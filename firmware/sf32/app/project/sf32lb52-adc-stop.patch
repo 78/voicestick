@@ -1,0 +1,12 @@
+--- a/bf0_hal_adc.c
++++ b/bf0_hal_adc.c
+@@ -473,6 +473,9 @@
+     hwp_hpsys_cfg->ANAU_CR &= (~HPSYS_CFG_ANAU_CR_EN_VBAT_MON);
+ #endif /* (GPADC_CALIB_FLOW_VERSION == 3) */
+     ADC_SET_MUTE(hadc);
++#if defined(SF32LB52X)
++    ADC_CLR_FRC_EN(hadc);
++#endif
+ 
+ #else   /* (GPADC_CALIB_FLOW_VERSION == 1) */
+     hadc->Instance->ADC_CFG_REG1 &= (~(GPADC_ADC_CFG_REG1_ANAU_GPADC_LDOCORE_EN | GPADC_ADC_CFG_REG1_ANAU_GPADC_LDOREF_EN));

@@ -1,0 +1,17 @@
+--- a/bf0_sibles_advertising.c
++++ b/bf0_sibles_advertising.c
+@@ -330,8 +330,12 @@
+         }
+         else
+         {
+-            context->adv_para.prim_cfg.adv_intv_min = context->config.mode_config.conn_config.interval;
+-            context->adv_para.prim_cfg.adv_intv_max = context->config.mode_config.conn_config.interval;
++            /* Without a background phase, keep the range prepared before start. */
++            if (context->config.mode_config.conn_config.backgroud_mode_enabled)
++            {
++                context->adv_para.prim_cfg.adv_intv_min = context->config.mode_config.conn_config.interval;
++                context->adv_para.prim_cfg.adv_intv_max = context->config.mode_config.conn_config.interval;
++            }
+             context->adv_running_mode = SIBLES_ADV_MODE_FAST_CONNECT;
+         }
+     }

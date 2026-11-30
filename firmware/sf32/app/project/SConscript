@@ -1,0 +1,19 @@
+import os
+from building import *
+
+cwd = GetCurrentDir()
+objs = []
+list = os.listdir(cwd)
+
+
+#Add source code
+objs.extend(SConscript(os.path.join(cwd, '../src/SConscript'), variant_dir="dfu_cdc", duplicate=0))
+
+objs.extend(SConscript(os.path.join(cwd, '../third_party/bmi270/SConscript'),
+                       variant_dir="bmi270", duplicate=0))
+
+# Add SDK
+Import('SIFLI_SDK')
+objs.extend(SConscript(os.path.join(SIFLI_SDK, 'SConscript'), variant_dir="sifli_sdk", duplicate=0))
+
+Return('objs')
