@@ -35,9 +35,7 @@ def package(build, out, public_base):
             for name in ("download.jlink", "ptab.h"):
                 bundle.write(build / name, f"images/{name}")
             bundle.write(Path(__file__).with_name("provision.py"), "provision.py")
-            bundle.writestr("README.txt", "激活 SiFli SDK v2.5.2 后运行\n"
-                            "python provision.py --build images --port /dev/ttyUSB0\n"
-                            "串口 RX 接 TP1、TX 接 TP2、GND 接 TP3，目标板单独供电。\n")
+            bundle.write(Path(__file__).with_name("factory-README.txt"), "README.txt")
     for path in (ota, kit):
         path.with_suffix(path.suffix + ".sha256").write_text(
             f"{sha256(path.read_bytes()).hexdigest()}  {path.name}\n")

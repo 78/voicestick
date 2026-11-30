@@ -1,0 +1,59 @@
+# VoiceStick 网站
+
+[English](README.md) · 简体中文
+
+官网基于 Vue 和 Vite，也提供 Sparkle/WinSparkle 更新源。网站通过 vue-i18n 提供英文和简体中文，优先使用用户在网站上选过的语言。首次访问时，浏览器首选语言为中文就显示中文，其余情况默认英文。
+
+- [官网](https://78.github.io/voicestick/)
+- [macOS 和 Windows 客户端更新源](https://78.github.io/voicestick/appcast.xml)
+
+## 发布流程
+
+1. 首次发布时生成 Sparkle 密钥，私钥须保存在 Git 仓库外。
+
+   ```bash
+   cd desktop/macos
+   swift package resolve
+   find .build -name generate_keys -type f -perm -111 -print -quit
+   .build/artifacts/sparkle/Sparkle/bin/generate_keys --account voicestick
+   ```
+
+2. 构建发布版时传入公钥。
+
+   ```bash
+   SPARKLE_PUBLIC_ED_KEY="..." scripts/build-macos.sh --release
+   ```
+
+3. 运行 `scripts/make-dmg.sh` 生成 DMG。
+4. 将 `build/VoiceStick-<version>.dmg` 和 `build/VoiceStick-<version>.zip` 上传到对应的 GitHub Release（`v<version>`）。
+5. 更新 `website/public/appcast.xml`。将 `url` 设为 ZIP 的发布地址，`sparkle:edSignature` 取自 `build/VoiceStick-<version>.signature`，`length` 使用 `wc -c build/VoiceStick-<version>.zip` 得到的字节数。
+
+官网分别从已发布的 GitHub Releases 中选择最新的 macOS DMG、Windows MSI 和 Linux amd64 Debian 包。网页烧录工具读取所选板子的 manifest，通过其 `merged_url` 下载固件。线上使用 Pages 上的 manifest，本地构建默认使用 OSS 上的 manifest。
+
+## 本地开发和构建
+
+```bash
+cd website
+npm install
+npm run dev
+```
+
+在同一目录运行 `npm run build` 生成 `dist/`，供 GitHub Pages 部署。其中包含 `appcast.xml` 和各板子的 `firmwares/<board>/latest/manifest.json`。部署流程从 OSS 复制 manifest，固件镜像 URL 指向 OSS。
+
+## GitHub Actions
+
+- `.github/workflows/release.yml` 可通过发布标签或手动触发，将带版本号的固件和 manifest 发布到 OSS 和 GitHub Releases。联合发布也会发布已签名的 macOS 应用，随后触发 Pages 部署。
+- 在已插入 USB 签名密钥的本地 Windows 工位运行 `scripts/build-msi.bat`，把生成的 `VoiceStick_<version>.msi` 上传到对应 Release。
+- `.github/workflows/deploy-website.yml` 在 main 的网站文件变更或发布后运行，也可在上传 Windows MSI 后手动触发。它根据最新 ZIP、签名和 MSI 生成更新源，复制 OTA manifest 后部署官网。macOS 和 Windows 安装包可来自不同版本。
+
+发布构建需要以下仓库 secrets：
+
+```text
+SPARKLE_PUBLIC_ED_KEY
+SPARKLE_PRIVATE_ED_KEY
+MACOS_CERTIFICATE_P12
+MACOS_CERTIFICATE_PASSWORD
+APPLE_ID
+APPLE_TEAM_ID
+APPLE_APP_SPECIFIC_PASSWORD
+```

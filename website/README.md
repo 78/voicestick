@@ -1,8 +1,9 @@
 # VoiceStick Website
 
+English · [简体中文](README_ZH.md)
+
 Vue + Vite source for the VoiceStick homepage and Sparkle/WinSparkle appcast. The site uses
-`vue-i18n` for Simplified Chinese and English, and picks Chinese automatically
-when the browser language starts with `zh`.
+`vue-i18n` for Simplified Chinese and English, and honors the language selected on the site. On a first visit, a Chinese primary browser language selects Chinese. All other or unknown preferences default to English.
 
 Suggested GitHub Pages URL for this repository:
 

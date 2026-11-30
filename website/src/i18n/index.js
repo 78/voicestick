@@ -5,19 +5,26 @@ import enUS from './en-US.json'
 const supportedLocales = ['zh-CN', 'en-US']
 
 function getDefaultLocale() {
-  const saved = localStorage.getItem('voicestick-locale')
-  if (supportedLocales.includes(saved)) return saved
+  try {
+    const saved = localStorage.getItem('voicestick-locale')
+    if (supportedLocales.includes(saved)) return saved
+  } catch {
+    // A browser may disable storage.
+  }
 
-  const languages = navigator.languages?.length ? navigator.languages : [navigator.language]
-  const preferred = languages.find((language) => language?.toLowerCase().startsWith('zh'))
-  return preferred ? 'zh-CN' : 'en-US'
+  const primary = navigator.languages?.[0] || navigator.language || ''
+  return /^zh(?:-|$)/i.test(primary) ? 'zh-CN' : 'en-US'
 }
 
 export function setLocale(locale) {
   if (!supportedLocales.includes(locale)) return
   i18n.global.locale.value = locale
-  localStorage.setItem('voicestick-locale', locale)
   document.documentElement.lang = locale
+  try {
+    localStorage.setItem('voicestick-locale', locale)
+  } catch {
+    // The selection still applies to this visit.
+  }
 }
 
 const i18n = createI18n({

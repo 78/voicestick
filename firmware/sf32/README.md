@@ -1,64 +1,64 @@
-# VoiceStick SF32 固件
+# VoiceStick SF32 firmware
 
-A0 和 A1 共用一个 SF32LB52 镜像。A0 待机时 D2 熄灭，新版 App 录音时使用低亮度红色呼吸灯。使用板载 USB-C 更新应用，空白板首次安装使用 3.3 V 调试串口。
+English · [简体中文](README_ZH.md)
 
-## 录音与板型
+A0 and A1 share an SF32LB52 image. Use the onboard USB-C port for application updates and a 3.3 V debug UART for the first installation on a blank board.
 
-- A0 在蓝牙配对窗口内低亮闪蓝灯。尚未配对的板子开机自动进入配对；已配对的板子可在蓝牙断开时短按主键，或在运行时长按右侧取消键 3 秒进入配对。录音时优先亮红灯。配对成功或窗口超时（60 秒）后蓝灯停止。
-- 主键行为与 C3 一致。蓝牙断开时按主键唤醒或进入配对。连接 App 后按住录音、松开停止。音频通过片内 SRAM 的 32 KiB 环形缓冲送入 Opus 编码器，再通过蓝牙发送。
-- 拔掉 USB-C 后，固件关闭 USB 控制器。主核在电池供电、蓝牙空闲时可反复进入深睡，低功耗核维持蓝牙连接。录音期间主核保持工作。插回带数据的 USB-C 后会自动恢复 CDC 串口，USB 供电期间保持可烧录。
-- A0 连接 App 并订阅数据后，申请 60 ms 连接间隔。SF32LB52 A3 启用首包提前发送修正后，允许外设在空闲时最多跳过 30 个连接事件；未启用该修正的 A0 使用 latency=1。实际值由双方协商，可以通过 USB 诊断命令 `LNK?` 回读。A0 用电池供电且已连接时，按键、USB 插拔和蓝牙请求按事件唤醒主循环。空闲时没有周期性的 500 ms 巡检，正常电压下每 60 秒采样一次电池。麦克风只在录音期间供电。USB 接入时恢复供电以读取充电状态。
-- A0 和 A1 使用独立的 BQ25185 充电芯片。应用和 USB loader 启动时将 PA11（充电禁止脚）拉低，深睡唤醒后保持允许充电。插入 USB 后，App 通过 PA39/PA40 读取充电状态。
-- 电池供电时，主核空闲使用 DeepSleep。已配对设备断连后每约 3 秒广播一次，持续等待电脑回连。断连时按主键可打开 60 秒的配对窗口，期间广播间隔为 60～120 ms。窗口到期后，已配对设备恢复慢广播，未配对设备停止广播。
-- 连续三次测得电池低于 3.5 V 时，应用关闭数据流、断开蓝牙并停止广播，主核继续使用 DeepSleep。
-- 桌面端连接后，通过 `stream.start` 选择按住、切换或立即录音。设备通过 BLE 发送按键事件和 60 ms Opus 帧。A0 主键实测已经收到按下、松开、音频开始和结束帧，并在电脑上解码为 WAV。
-- A0 的 PA41/PA42 接侧键。A1 的这两个引脚接 BMI270。固件探测板型后报告按钮、显示、电池及可用传感器。A1 的 IMU 实现仍待实板验证。
+## Recording and power
 
-### RGB 状态提示
+- On an unpaired A0, startup opens the pairing window. On a paired board, press the main button while disconnected, or hold the right cancel button for three seconds while running. The blue light stops when pairing succeeds or the 60-second window expires.
+- As on C3, the main button wakes the board or opens pairing while disconnected. With the desktop app connected, hold to record and release to stop. Audio passes through a 32 KiB on-chip SRAM ring buffer to the Opus encoder and is sent over Bluetooth.
+- On battery, the USB controller shuts down and the main core enters DeepSleep between events. The low-power core maintains the Bluetooth connection. Recording keeps the main core active. Reconnecting a USB data cable restores CDC and keeps the application available for flashing.
+- After the app subscribes, A0 requests a 60 ms connection interval. The SF32LB52 A3 first-packet scheduling fix allows peripheral latency 30. A0 uses latency 1 without the fix. Read the negotiated values with `LNK?`. Buttons, USB changes and Bluetooth requests wake the main loop. Idle operation has no 500 ms poll. At normal voltage, battery sampling runs every 60 seconds. Microphone power is enabled during recording and restored on USB to read charging status.
+- A0 and A1 use a BQ25185 charger. Both the application and the USB loader drive PA11 low to enable charging at startup. Charging stays enabled after DeepSleep. On USB, the application reads charger status on PA39/PA40.
+- A paired board advertises about every three seconds after disconnecting. Pressing the main button opens a 60-second pairing window with a 60–120 ms advertising interval. When the window closes, paired boards resume slow advertising and unpaired boards stop advertising.
+- After three consecutive battery samples below 3.5 V, the application stops streaming, disconnects Bluetooth and stops advertising. The main core continues using DeepSleep.
+- The desktop app selects hold, toggle or immediate recording with `stream.start`. The device sends button events and 60 ms Opus frames over BLE. On A0, press, release, audio start and audio end events have been verified and the audio decoded to WAV on the host.
+- PA41/PA42 connect to side buttons on A0 and to a BMI270 on A1. The firmware detects the board and reports its buttons, display, battery and sensors. The A1 IMU still needs hardware verification.
 
-| 状态 | D2 灯效 |
+### A0 status LED (D2)
+
+| State | Indication |
 |---|---|
-| 等待已配对的电脑回连 | 熄灭 |
-| 上电或重启应用 | 低亮白灯快闪一次，约 100 ms |
-| 蓝牙配对窗口 | 每 1.6 秒短亮一次蓝灯，亮 80 ms、灭 1.52 秒 |
-| App 就绪 | 熄灭 |
-| 录音（Listening） | 新版 App 指定低亮红色呼吸灯，2 秒一轮；旧版 App 使用常亮红灯 |
-| 处理中、等待用户确认 | 松手后 App 指定绿色呼吸，2 秒一轮；识别完成进入待确认时，先熄灯再关闭 NOP 窗口。旧版 App 的处理中场景使用紫灯闪烁 |
-| 升级传输和写入 | 低亮绿灯持续慢闪，亮灭各 250 ms。蓝牙升级完成等待重启时短暂亮白灯 |
-| 错误 | 新版 App 使用紫色常亮。旧版 App 的错误场景使用红灯 |
-| 就绪且电池电量 ≤ 10% | 仅用电池时显示橙色，空闲 30 秒后熄灭 |
+| Waiting for a paired host | Off |
+| Power-on or application restart | One dim white flash, about 100 ms |
+| Pairing window | Blue for 80 ms every 1.6 seconds |
+| App ready | Off |
+| Recording | Dim red breathing on a two-second cycle, solid red with older apps. Recording takes priority over pairing. |
+| Processing or awaiting confirmation | Green breathing on a two-second cycle after release. At confirmation the app turns the LED off before closing the NOP window. Older apps flash purple during processing. |
+| Update transfer or write | Dim green, 250 ms on and 250 ms off. Brief white light after a BLE update while waiting to restart. |
+| Error | Solid purple, or red with older apps |
+| Ready on battery at 10% or below | Orange, turns off after 30 seconds idle |
 
-通过 USB-C 刷应用只会更新 App。已有板子要在 USB DFU 传输期间显示升级灯效，需用调试串口安装一次包含此灯效的 loader。
+Updating the app via USB-C leaves the loader unchanged. Install a loader with LED support once over UART for USB DFU transfer indications. See the [BLE protocol](../../docs/protocol.md) and [board schematics](https://github.com/78/voicestick-sf32).
 
-协议帧、按键编号及桌面端调用约定见 [BLE 协议](../../docs/protocol.md)。板级引脚见 [硬件设计](https://github.com/78/voicestick-sf32)。
+## Flash layout
 
-## Flash 布局
+The product uses an 8 MiB NOR window from `0x12000000` through `0x127FFFFF`. The upper 8 MiB of a 16 MiB module are unused. The application, USB loader and current bootloader builds run without PSRAM.
 
-NOR Flash 以 8 MiB 为容量上限，地址范围为 `0x12000000` 至 `0x127FFFFF`。16 MiB 模组的高 8 MiB 留空。应用、USB loader 和新构建的 bootloader 均不使用 PSRAM。
-
-| 区域 | 起始地址 | 容量 |
+| Region | Start | Size |
 |---|---|---:|
-| 固件表 | `0x12000000` | 32 KiB |
-| USB DFU loader（末尾 4 KiB 存升级标志） | `0x12008000` | 512 KiB |
+| Firmware table (ftab) | `0x12000000` | 32 KiB |
+| USB DFU loader (last 4 KiB hold update flags) | `0x12008000` | 512 KiB |
 | Bootloader | `0x12088000` | 64 KiB |
 | DFU KVDB | `0x12098000` | 16 KiB |
 | BLE KVDB | `0x1209C000` | 16 KiB |
-| 未分配 | `0x120A0000` | 384 KiB |
-| App A（当前运行和升级的目标） | `0x12100000` | 3 MiB |
-| App B（BLE 升级接收区） | `0x12400000` | 3 MiB |
-| 未分配 | `0x12700000` | 1 MiB |
+| Unallocated | `0x120A0000` | 384 KiB |
+| App A (execution and install target) | `0x12100000` | 3 MiB |
+| App B (BLE staging) | `0x12400000` | 3 MiB |
+| Unallocated | `0x12700000` | 1 MiB |
 
-USB loader 直接更新 A 槽。通过 BLE 升级时，桌面端逐包等待写入应答。App 用 4 KiB 缓冲拼接蓝牙数据，每收满一个扇区就擦写 B 槽，最后一段按实际长度写入。只有收到结束指令、确认长度和镜像布局，并从 B 槽回读核对整包 CRC32 后，才设置待安装标记。中途断开或取消时，仍从 A 槽启动。支持 BLE 升级的 loader 从 B 槽安装已校验的新镜像，校验 A 槽之后才清除待安装标记。在复制过程中掉电时，下次启动会重新校验并继续复制。当前运行地址始终在 A 槽。
+USB DFU writes slot A directly. During BLE updates, the host waits for each write acknowledgement. The app buffers 4 KiB at a time, erases and writes each sector to B, and writes the final partial sector at its actual length. After the end command it checks the length and image layout, reads back B and verifies the full CRC32 before marking the image for installation. A cancelled or interrupted transfer leaves A bootable. The loader copies a verified B image to A and clears the flag after verifying A. If copying loses power, the loader revalidates and resumes installation on restart. The app always runs from A.
 
-从 loader 1.4.0 起，板级 `ptab.json` 同时生成 SiFli 启动表和 VoiceStick 分区描述。描述位于 ftab 内偏移 `0x7000`，随出厂 `ftab.bin` 写入。具有相同 SF32LB52 启动约定、8 MiB NOR 地址窗口、loader 链接地址和升级标志位置的板子可以使用同一份 loader 二进制。App 和启动表仍须与目标布局匹配。旧板需通过 UART 同时安装匹配的描述和 loader；仅通过网页更新 App 不会改变布局。
+Starting with loader 1.4.0, the board's `ptab.json` generates both the SiFli boot table and the VoiceStick layout descriptor at offset `0x7000` inside the factory `ftab.bin`. Boards can share a loader binary if they share SF32LB52 boot conventions, the 8 MiB NOR window, loader link address and update flag location. The app and boot table must match the target layout. Install the matching table and loader on older boards over UART. A web application update preserves the layout.
 
-加载时检查格式版本、CRC32、扇区对齐、角色、重叠、地址边界和 SiFli 启动表中的启动关键分区。USB `MAP?` 返回完整描述：`VSM1`、小端 uint16 版本和条目数、每项四个小端 uint32（角色、标志、绝对起址、长度），末尾为前述字节的 CRC32。角色 1～7 依次是表、loader、bootloader、DFU KV、BLE KV、App A、App B；额外 NOR 区域在 ptab 中声明唯一的整数 `vs_role`（≥8），可配置 `vs_read_only: true` 保护该区免于原始写入。`PART` 保留原七对起址和长度的应答格式。描述缺失或校验失败时 loader 返回 `NMAP`，保留按偏移的 `READ`，拒绝 `WRIT` 和镜像安装。分区查询不读取分区内部的配置记录。
+The loader checks the descriptor version, CRC32, sector alignment, roles, overlaps, bounds and boot-critical regions against the SiFli table. USB `MAP?` returns `VSM1`, a little-endian uint16 version and uint16 entry count, then four little-endian uint32 values per entry (role, flags, absolute start, length), followed by the CRC32 of the preceding bytes. Roles 1–7 are the table, loader, bootloader, DFU KV, BLE KV, App A and App B. Give extra NOR regions a unique integer `vs_role` of 8 or greater. Use `vs_read_only: true` to protect a region from raw writes. `PART` retains the original seven start/length pairs. A missing or invalid descriptor yields `NMAP`; offset-based `READ` remains available, and the loader rejects `WRIT` and image installation. Layout queries do not parse configuration records inside a partition.
 
-旧板若使用不同分区布局，通过 UART 完整安装同一套固件表、bootloader、USB loader 和 App。新布局改变了 KVDB 和 App 的地址，迁移后可能需要重新配对。
+For boards migrating from another layout, install the matching table, bootloader, USB loader and application together over UART. Moving KVDB or the application can require pairing again.
 
-## 编译
+## Build and provision
 
-从仓库根目录运行，SDK 版本为 v2.5.2：
+From the repository root, using SiFli SDK v2.5.2:
 
 ```bash
 source ~/OpenSiFli/SiFli-SDK/export.sh
@@ -66,39 +66,49 @@ cd firmware/sf32/app/project
 scons --board=sf32lb52-lcd_n16r8_hcpu -j8
 ```
 
-在仓库根目录启动串口工位程序。板子用 USB-C 或电池供电，3.3 V 串口线 RX 接 TP1、TX 接 TP2、GND 接 TP3。写入后程序校验四个镜像，并确认应用已启动。看到暗绿色确认灯后即可换板。添加 `--once` 可以在验证第一块板后退出。
+Power the board by battery or USB-C. Connect the 3.3 V UART adapter's RX to TP1, TX to TP2 and GND to TP3. From the repository root run:
 
 ```bash
 python firmware/sf32/tools/provision.py --port /dev/ttyUSB0
 ```
 
-新版应用的 USB 串口名为 `VoiceStick`，升级时显示为 `VoiceStick Updater`。两者使用同一块芯片的 eFuse UID 作为 USB 序列号。配套网页在首次选板后会按 UID 自动重连并校验；旧板仍可手动选择串口。
+The tool verifies four images and checks application startup. Swap boards when the dim green confirmation light appears. Add `--once` to exit after verifying one board.
 
-USB loader 的版本在 `loader/project/loader_version.h` 中独立维护。从新打开的 CDC 端口发送 `LVR?`，应答为 4 字节 ASCII `VLV1` 加主、次、修订三个单字节数值。网页在写入前显示这个版本；旧 loader 查询超时后继续使用原 DFU 流程。
+## USB updates and diagnostics
 
-从 loader 1.1.0 和配套 App 起，主机可在板载 USB-C 打开 CDC、置 DTR，发送四字节 `HELP`（无换行），读取一行 JSON 确认当前模式和支持的管理命令。每条管理命令单独打开一次 CDC 并作为第一笔写入。两种模式都支持 `VER?`（当前程序的版本文本）、`PART`（七对小端 uint32 起址和长度，顺序见 HELP）和 `RST!`（重启回 App）。App 另支持 `DFU!` 进入 loader。重启请求回复 `OK` 或 `BUSY`；loader 在可安全退出时才接受 `RST!`。DFU 二进制传输沿用 SiFli DFU V2。
+The CDC devices are named `VoiceStick` (app) and `VoiceStick Updater` (loader). Both use the chip's eFuse UID as their USB serial number. After the first selection, the web flasher uses the UID to reconnect and verify the board. Older boards may require manual selection again.
 
-loader 1.2.0 的只读命令 `READ` 支持整个产品 NOR 窗口。发送 ASCII `READ`，紧跟两个小端 uint32：相对 `0x12000000` 的字节偏移和本次长度（1～508）。成功返回四字节 `DATA` 加等长原始字节；范围或请求长度错误返回 `RANG`，升级中返回 `BUSY`。按上述 CDC 打开规则逐块读取即可。可用 `PART` 找到分区起址，也可以直接用偏移；读取本身不解析配置格式。配置区原始数据可能包含蓝牙配对信息。
+The loader version is maintained separately in `loader/project/loader_version.h`. Send `LVR?` on a freshly opened CDC port to receive ASCII `VLV1` followed by three bytes for major, minor and patch. The website displays the version before writing and continues using DFU if an older loader times out.
 
-loader 1.3.0 支持按偏移写 Flash。在设备已进入 loader 时运行 `python firmware/sf32/tools/write_flash.py --port /dev/ttyACM0 <偏移> <文件>`。偏移相对于 `0x12000000`；工具按 4 KiB 扇区读、合并、写入并整扇区读回比对，保留首尾扇区内文件范围之外的数据。写入期间保持供电。一次写入跨多个扇区时，每个扇区独立提交，断电后需重新校验。分区表、正在执行的 loader 和 bootloader 通过调试 UART 更新。网页的“开始烧录”继续使用原有 App DFU 流程。
+Starting with loader 1.1.0 and the matching app, open USB CDC, assert DTR and send the four bytes `HELP` without a newline. The response is one line of JSON listing the mode and available management commands. Open CDC afresh for each management command and send it as the first write. Both modes support `VER?` (running version text), `PART` (seven little-endian uint32 start/length pairs in the order given by HELP) and `RST!` (restart into the app). The app also supports `DFU!` to enter the loader. Restart requests return `OK` or `BUSY`. The loader accepts `RST!` only when safe to exit. Firmware transfer uses SiFli DFU V2.
 
-维护协议：在新打开的 CDC 上发送 `WRIT` 加两个小端 uint32（4 KiB 对齐的偏移、完整扇区 CRC32）。检查返回的 `PLAN` 和两个小端 uint32（偏移、擦除长度），然后在同一个连接发送 4096 字节。收到 `RCVD` 表示扇区已完整接收；新打开 CDC 发送 `WSTA` 查询结果。只有 CRC 匹配时才开始擦除，写后逐字节核对才返回 `DONE`。`BUSY` 表示处理中，`CRC!` 表示输入校验失败，`FAIL` 表示失败。检查结果后可用 `READ` 独立回读。传完前关闭串口会丢弃未完成的数据。
+Loader 1.2.0 introduced `READ` across the product NOR window. Append two little-endian uint32 values to ASCII `READ`: the byte offset from `0x12000000` and length (1–508). Success returns `DATA` plus the requested bytes. Invalid ranges or lengths return `RANG` and an update in progress returns `BUSY`. Open CDC for each chunk. Use `PART` to locate a region or use the offset directly. Raw configuration data can contain Bluetooth pairing information.
 
-日常升级在仓库根目录执行下列命令。工具读取当前 App 的分区信息，检查候选镜像和 USB 物理端口，随后进入 DFU。设备重新枚举后，工具从运行中的 App 读取 CRC，与待烧录镜像比对。
+Loader 1.3.0 added offset-based writes. With the board in loader mode, run:
+
+```bash
+python firmware/sf32/tools/write_flash.py --port /dev/ttyACM0 <offset> <file>
+```
+
+Offsets are relative to `0x12000000`. The tool reads, merges, writes and verifies whole 4 KiB sectors to preserve surrounding data. Keep power connected. Each sector commits independently, so reverify after a power loss. Use debug UART to update the table, executing loader and bootloader. The website's **Start flashing** button uses the application DFU flow.
+
+For raw maintenance, send `WRIT` on a fresh CDC connection followed by two little-endian uint32 values (4 KiB-aligned offset and full-sector CRC32). Check the returned `PLAN` and two little-endian uint32 values (offset and erase length), then send 4096 bytes on that connection. `RCVD` acknowledges reception. Reopen CDC and send `WSTA` for the result. Erase starts after CRC validation and `DONE` follows byte-for-byte verification. Other results include `BUSY`, `CRC!` (input CRC mismatch) and `FAIL`. Use `READ` for independent verification. Closing the port mid-transfer discards incomplete input.
+
+For routine updates run this from the repository root:
 
 ```bash
 python firmware/sf32/tools/update_usb.py
 ```
 
-电脑只接一块 VoiceStick 时会自动选择串口。如果接了多块，用 `--port` 指定目标板。
+The tool reads the application layout, checks the image and physical USB port, enters DFU and compares the restarted application's CRC with the supplied image. A single connected board is selected automatically. Use `--port` when several are connected.
 
-## App 无法启动时用 USB 恢复
+## USB recovery when the application cannot start
 
-已有 A0 先通过上面的 UART 完整烧录流程安装一次新版 bootloader。日常通过 USB 更新的 `main.bin` 只包含 App。
+Install the recovery-capable bootloader once on existing A0 boards using the UART procedure above. The `main.bin` used for routine USB updates contains only the app.
 
-1. 接好电池，按住右侧取消键 SW4，再给主控上电或复位。bootloader 会检查 PA34 连续约 30 ms 为高电平，然后启动独立的 USB DFU loader。设备出现后即可松键，避免持续按到约 10 秒触发硬件复位。
-2. 在网页选择 SF32，点击“开始烧录”，选择这块板。网页会识别当前模式；如果已经进入 loader，就直接写入。新版 loader 等待时绿灯双闪。若误入且原 App 有效，先松开右键，再短按并松开一次即可重启回 App。擦写开始后会锁住这个退出操作。
-3. 如使用命令行，在上面的工程目录运行以下命令，将端口替换为 loader 实际枚举的端口。手动进入 loader 后省略 `--trigger`。
+1. With the battery connected, hold the right cancel button (SW4) while powering or resetting the main controller. The bootloader checks that PA34 stays high for about 30 ms, then starts the independent USB loader. Release once the device appears. Holding for about ten seconds triggers a hardware reset.
+2. Select SF32 on the website, click **Start flashing** and select the board. The site detects loader mode and writes directly. The current loader double-flashes green while waiting. To exit before writing, release the right button, then press and release it once. This restarts a valid app. Exit is locked once erase/write begins.
+3. Alternatively, from the project directory above, substitute the enumerated loader port and run the SDK tool. Omit `--trigger` when already in loader mode.
 
    ```bash
    python "$SIFLI_SDK/example/dfu_v2/cdc/app/dfu_v2_cdc_tool.py" \
@@ -106,4 +116,4 @@ python firmware/sf32/tools/update_usb.py
      --firmware build_sf32lb52-lcd_n16r8_hcpu/main.bin
    ```
 
-松开取消键并正常上电时，板子启动 App。App 主动请求升级或有待处理的升级时，bootloader 仍按 SDK 原有流程进入 DFU。手动恢复需要分区表、bootloader 和 USB loader 完好。
+With the cancel button released, normal power-on starts the app. App-triggered and pending updates still follow the SDK boot flow. Manual recovery requires an intact partition table, bootloader and USB loader.
