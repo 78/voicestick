@@ -12,6 +12,7 @@
 
 #include "button_gpio.h"
 #include "cJSON.h"
+#include "../common/rgb_effect_params.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -54,6 +55,7 @@ typedef enum {
     DISPLAY_SCENE_RECORDING,
     DISPLAY_SCENE_BUSY,
     DISPLAY_SCENE_ERROR,
+    DISPLAY_DIRECT,
 } display_scene_t;
 
 typedef enum {
@@ -123,8 +125,14 @@ static struct {
 
 static display_scene_t s_display_scene = DISPLAY_SCENE_IDLE;
 static char s_display_text[96];
+static char s_output_title[32], s_output_icon[12];
+static uint32_t s_output_rgb, s_output_period_ms;
+static bool s_output_low_battery_hint;
 static bool s_display_dimmed;
 static bool s_handshake_window_open;
+static bool s_app_controls_nop;
+static unsigned s_nop_subscription_epoch;
+static uint32_t s_nop_interval_ms = FAST_DOWNLINK_NOP_INTERVAL_MS;
 static int64_t s_fast_downlink_until_us;
 static int64_t s_fast_downlink_next_nop_us;
 static bool s_ota_updating;
@@ -288,11 +296,12 @@ static void restart_deep_sleep_timer(void)
 
 static void start_fast_downlink_window(void)
 {
-    if (!board_has_display() || !voice_ble_is_connected() || s_handshake_window_open ||
+    if (s_app_controls_nop || !board_has_display() || !voice_ble_is_connected() || s_handshake_window_open ||
         s_ota_updating || voice_ble_ota_is_active()) {
         return;
     }
     const int64_t now = esp_timer_get_time();
+    s_nop_interval_ms = FAST_DOWNLINK_NOP_INTERVAL_MS;
     s_fast_downlink_until_us = now + FAST_DOWNLINK_WINDOW_US;
     s_fast_downlink_next_nop_us = now + FAST_DOWNLINK_NOP_INTERVAL_US;
 }
@@ -340,7 +349,7 @@ static void render_display_state(void)
         ui_status_set_advertising();
         return;
     }
-    if (s_audio_stream.capturing && s_audio_stream.local_display_feedback) {
+    if (s_audio_stream.capturing && s_audio_stream.local_display_feedback && s_display_scene != DISPLAY_DIRECT) {
         ui_status_set_recording(s_audio_stream.stream_id);
         return;
     }
@@ -351,6 +360,9 @@ static void render_display_state(void)
         break;
     case DISPLAY_SCENE_RECORDING:
         ui_status_set_recording(0);
+        break;
+    case DISPLAY_DIRECT:
+        ui_status_set_output(s_output_rgb, s_output_period_ms, s_output_low_battery_hint, s_output_title, s_display_text, s_output_icon);
         break;
     case DISPLAY_SCENE_BUSY:
         ui_status_set_partial_text(s_display_text);
@@ -386,7 +398,7 @@ static bool start_audio_capture(void)
         return false;
     }
     s_audio_stream.capturing = true;
-    stop_fast_downlink_window();
+    if (!s_app_controls_nop) stop_fast_downlink_window();
     note_activity();
     if (s_audio_stream.local_display_feedback) {
         ui_status_set_recording(s_audio_stream.stream_id);
@@ -456,6 +468,7 @@ static void close_all_streams(bool emit_closed, const char *reason)
 static void reset_runtime_state(bool emit_closed, const char *reason)
 {
     close_all_streams(emit_closed, reason);
+    s_app_controls_nop = false;
     stop_fast_downlink_window();
     s_next_stream_id = 1;
     s_display_scene = DISPLAY_SCENE_IDLE;
@@ -553,6 +566,10 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
     }
     cJSON_AddNumberToObject(res, "max_message_bytes", VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES);
 
+    cJSON *window = cJSON_AddObjectToObject(res, "nop_window");
+    cJSON_AddNumberToObject(window, "min_interval_ms", 100);
+    cJSON_AddNumberToObject(window, "max_interval_ms", 1000);
+    cJSON_AddNumberToObject(window, "max_lease_ms", 10000);
     cJSON *buttons = cJSON_AddArrayToObject(res, "buttons");
     for (size_t i = 0; i < s_button_count; ++i) {
         cJSON_AddItemToArray(buttons, cJSON_CreateString(s_buttons[i].name));
@@ -596,6 +613,11 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
 
     if (board_has_display()) {
         cJSON *display = cJSON_AddObjectToObject(res, "display");
+        cJSON_AddStringToObject(display, "output", ui_status_output_kind());
+        if (!strcmp(ui_status_output_kind(), "rgb")) {
+            cJSON *effects = cJSON_AddArrayToObject(display, "effects");
+            cJSON_AddItemToArray(effects, cJSON_CreateString("breathe"));
+        }
         cJSON *scenes = cJSON_AddArrayToObject(display, "scenes");
         cJSON_AddItemToArray(scenes, cJSON_CreateString("idle"));
         cJSON_AddItemToArray(scenes, cJSON_CreateString("recording"));
@@ -835,7 +857,7 @@ static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *par
         s_imu_stream.sample_period_us = 1000000LL / (int64_t)rate_hz;
         s_imu_stream.lease_until_us = now + (int64_t)lease_ms * 1000LL;
         s_imu_stream.next_sample_us = now + (want_gyro ? 80000LL : 20000LL);
-        stop_fast_downlink_window();
+        if (!s_app_controls_nop) stop_fast_downlink_window();
 
         note_activity();
         cJSON *res = cJSON_CreateObject();
@@ -937,7 +959,7 @@ static void handle_rpc_display_set(bool has_id, double id_num, const cJSON *para
     s_display_scene = scene;
     strlcpy(s_display_text, text_item ? text_item->valuestring : "", sizeof(s_display_text));
     if (scene == DISPLAY_SCENE_IDLE || scene == DISPLAY_SCENE_ERROR) {
-        stop_fast_downlink_window();
+        if (!s_app_controls_nop) stop_fast_downlink_window();
     }
     note_activity();
     render_display_state();
@@ -975,12 +997,35 @@ static void handle_control_rpc(const char *json)
     const char *method = method_item->valuestring;
 
     /* Renewals keep IMU alive without waking the display if already dimmed. */
-    if (strcmp(method, "stream.renew") != 0) {
+    if (strcmp(method, "stream.renew") != 0 && strcmp(method, "link.set_nop_window") != 0) {
         note_activity();
     }
 
     if (strcmp(method, "device.get_info") == 0) {
         handle_rpc_device_get_info(has_id, id_num);
+    } else if (strcmp(method, "link.set_nop_window") == 0) {
+        uint64_t interval = 0, lease = 0;
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, "interval_ms");
+        if (!has_id) {
+            cJSON_Delete(root);
+            return;
+        }
+        unsigned epoch = voice_ble_stream_unsubscriptions();
+        if (!json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "lease_ms"), &lease) ||
+                   lease > 10000 || (lease == 0 ? item != NULL :
+                   (!json_exact_uint(item, &interval) || interval < 100 || interval > 1000))) {
+            send_rpc_error(has_id, id_num, "invalid_params", "invalid NOP interval or lease");
+        } else if (lease && (!voice_ble_is_ready() || s_ota_updating || voice_ble_ota_is_active())) {
+            send_rpc_error(has_id, id_num, "busy", "link unavailable");
+        } else {
+            int64_t now = esp_timer_get_time();
+            s_nop_subscription_epoch = epoch;
+            s_app_controls_nop = true;
+            s_nop_interval_ms = interval;
+            s_fast_downlink_until_us = lease ? now + lease * 1000 : 0;
+            s_fast_downlink_next_nop_us = now + interval * 1000;
+            send_rpc_result(has_id, id_num, cJSON_CreateObject());
+        }
     } else if (strcmp(method, "device.reset") == 0) {
         reset_runtime_state(false, NULL);
         send_rpc_result(has_id, id_num, cJSON_CreateObject());
@@ -991,6 +1036,35 @@ static void handle_control_rpc(const char *json)
         handle_rpc_stream_renew(has_id, id_num, params);
     } else if (strcmp(method, "stream.stop") == 0) {
         handle_rpc_stream_stop(has_id, id_num, params);
+    } else if (strcmp(method, "output.set") == 0 && has_id) {
+        const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "kind"));
+        const char *title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "title"));
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "text"));
+        const char *icon = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "icon"));
+        const cJSON *hint = cJSON_GetObjectItemCaseSensitive(params, "low_battery_hint");
+        uint64_t rgb = 0;
+        uint32_t period_ms = 0;
+        if (!board_has_display() || !kind || strcmp(kind, ui_status_output_kind())) {
+            send_rpc_error(has_id, id_num, "unsupported", "output unavailable");
+        } else if (!strcmp(kind, "rgb") && (!json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "rgb"), &rgb) || rgb > 0xffffff ||
+                   (hint && !cJSON_IsBool(hint)) || !rgb_effect_period(params, &period_ms))) {
+            send_rpc_error(has_id, id_num, "invalid_params", "invalid RGB color or effect");
+        } else if (!strcmp(kind, "lcd") && (!title || !text || !icon ||
+                   (strcmp(icon, "none") && strcmp(icon, "ready") && strcmp(icon, "mic") &&
+                    strcmp(icon, "thinking") && strcmp(icon, "error")) ||
+                   strlen(title) >= sizeof(s_output_title) || strlen(text) >= sizeof(s_display_text))) {
+            send_rpc_error(has_id, id_num, "invalid_params", "invalid LCD content");
+        } else {
+            s_display_scene = DISPLAY_DIRECT;
+            s_output_rgb = rgb;
+            s_output_period_ms = period_ms;
+            s_output_low_battery_hint = cJSON_IsTrue(hint);
+            strlcpy(s_display_text, text ? text : "", sizeof(s_display_text));
+            strlcpy(s_output_title, title ? title : "", sizeof(s_output_title));
+            strlcpy(s_output_icon, icon ? icon : "", sizeof(s_output_icon));
+            render_display_state();
+            send_rpc_result(true, id_num, cJSON_CreateObject());
+        }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
     } else {
@@ -1250,19 +1324,20 @@ static void app_event_task(void *arg)
         if (s_fast_downlink_until_us > 0) {
             const int64_t now = esp_timer_get_time();
             if (now >= s_fast_downlink_until_us || !voice_ble_is_connected() ||
-                s_audio_stream.capturing || s_imu_stream.active ||
-                s_ota_updating || voice_ble_ota_is_active()) {
+                (!s_app_controls_nop && (s_audio_stream.capturing || s_imu_stream.active)) ||
+                (s_app_controls_nop && (!voice_ble_is_ready() ||
+                 voice_ble_stream_unsubscriptions() != s_nop_subscription_epoch)) || s_ota_updating || voice_ble_ota_is_active()) {
                 stop_fast_downlink_window();
             } else {
                 if (now >= s_fast_downlink_next_nop_us) {
                     const uint32_t now_ms = (uint32_t)((uint64_t)now / 1000ULL);
                     const uint32_t since_tx_ms = now_ms - voice_ble_last_tx_ms();
-                    if (since_tx_ms >= FAST_DOWNLINK_NOP_INTERVAL_MS) {
+                    if (since_tx_ms >= s_nop_interval_ms) {
                         (void)voice_ble_send_nop();
-                        s_fast_downlink_next_nop_us = now + FAST_DOWNLINK_NOP_INTERVAL_US;
+                        s_fast_downlink_next_nop_us = now + s_nop_interval_ms * 1000LL;
                     } else {
                         const int64_t defer_us =
-                            (int64_t)(FAST_DOWNLINK_NOP_INTERVAL_MS - since_tx_ms) * 1000LL;
+                            (int64_t)(s_nop_interval_ms - since_tx_ms) * 1000LL;
                         s_fast_downlink_next_nop_us = now + defer_us;
                     }
                 }

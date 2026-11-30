@@ -48,6 +48,7 @@ static const char *TAG = "voice_ble";
 
 static atomic_bool s_connected;
 static atomic_bool s_stream_tx_subscribed;
+static atomic_uint s_stream_unsubscriptions;
 static atomic_bool s_control_tx_subscribed;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static atomic_uint_least16_t s_link_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1015,6 +1016,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             return 0;
         }
         if (event->subscribe.attr_handle == s_stream_tx_attr_handle) {
+            if (!event->subscribe.cur_notify) atomic_fetch_add(&s_stream_unsubscriptions, 1);
             s_stream_tx_subscribed = event->subscribe.cur_notify;
         } else if (event->subscribe.attr_handle == s_control_tx_attr_handle) {
             s_control_tx_subscribed = event->subscribe.cur_notify;
@@ -1309,6 +1311,11 @@ bool voice_ble_has_active_link(void)
 bool voice_ble_control_ready(void)
 {
     return !s_pairing_open && s_connected && s_control_tx_subscribed;
+}
+
+unsigned voice_ble_stream_unsubscriptions(void)
+{
+    return atomic_load(&s_stream_unsubscriptions);
 }
 
 bool voice_ble_is_ready(void)

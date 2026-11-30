@@ -13,6 +13,8 @@ void ui_status_set_pairing(const char *device_name);
 void ui_status_set_idle_hint(const char *hint);
 void ui_status_set_idle(void);
 void ui_status_set_idle_dimmed(bool dimmed);
+const char *ui_status_output_kind(void);
+void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hint, const char *title, const char *text, const char *icon);
 void ui_status_set_recording(uint32_t session_id);
 void ui_status_set_battery(int level_percent, bool charging, bool usb_powered);
 void ui_status_set_partial_text(const char *text);

@@ -50,7 +50,7 @@ static bool begin(void)
         fault = true;
         return false;
     }
-    voice_ble_wake_window(false);
+    voice_ble_wake_window(VOICE_WAKE_OFF);
     opus_encoder_ctl(encoder, OPUS_RESET_STATE);
     capturing = start_pending = true;
     start_ms = now_ms();
@@ -199,7 +199,7 @@ void voice_audio_poll(void)
         {
             ending = false;
             if (!voice_rpc_imu_active())
-                voice_ble_wake_window(true);
+                voice_ble_wake_window(VOICE_WAKE_AUDIO_END);
             if (closing)
                 voice_audio_close(false);
             else if (trigger == HOLD && (key & last_buttons))

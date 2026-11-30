@@ -86,6 +86,7 @@ static const lv_image_dsc_t *get_scene_image(ui_status_icon_scene_t scene)
     case UI_STATUS_ICON_BOOT:
     case UI_STATUS_ICON_PAIRING:
         return &s_cat_pairing;
+    case UI_STATUS_ICON_NONE:
     case UI_STATUS_ICON_IDLE:
         return &s_cat_ready;
     case UI_STATUS_ICON_RESTING:
@@ -118,6 +119,11 @@ void ui_status_icons_stop_anim(ui_status_icons_t *icons)
 void ui_status_icons_apply(ui_status_icons_t *icons, ui_status_icon_scene_t scene)
 {
     ui_status_icons_stop_anim(icons);
+    if (scene == UI_STATUS_ICON_NONE) {
+        lv_obj_add_flag(icons->root, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(icons->root, LV_OBJ_FLAG_HIDDEN);
     lv_image_set_src(icons->root, get_scene_image(scene));
     lv_obj_set_style_opa(icons->root, LV_OPA_COVER, 0);
 }

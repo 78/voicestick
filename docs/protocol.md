@@ -228,7 +228,7 @@ All JSON payloads on `control_rx` and `control_tx` use full English `snake_case`
 
 ---
 
-### RPC Methods (6 Total)
+### Baseline RPC methods
 
 #### 1. `device.get_info`
 
@@ -416,6 +416,76 @@ Pure presentation command for boards advertising `"display"`. Firmware does not 
 
 ---
 
+### Output peripherals
+
+The App addresses each output through `output.set` and selects the peripheral with `kind`. LCDs, RGB LEDs, and future haptic actuators belong to this interface. A board may have several output kinds at once. A command targets one kind, so a game can update the score on the LCD and trigger a vibration independently.
+
+Current boards advertise one visual output through `display.output` and implement `lcd` or `rgb`. For future boards with multiple outputs, the proposed discovery field is a top-level `outputs` object in `device.get_info`, keyed by supported kind. A linear motor would advertise `haptic` there. Its driver would generate a bounded vibration pulse from the duration and intensity requested by the App and report the supported limits. Current firmware does not advertise or implement haptics. The existing `display.set` remains available for legacy visual scenes.
+
+#### Direct LCD and RGB output
+
+The optional `display.output` field in `device.get_info` identifies a physical output as `"lcd"` or `"rgb"`. Apps send an acknowledged `output.set` request on `control_rx` and receive an empty success result on `control_tx`. Each request replaces the last presentation. Firmware retains the latest output across ordinary button and stream events. Pairing, firmware update and power management can take over the physical device. Reset and disconnect clear the requested output.
+
+```json
+{"id":21,"method":"output.set","params":{"kind":"lcd","icon":"none","title":"Player 2","text":"Score 15"}}
+```
+
+```json
+{"id":22,"method":"output.set","params":{"kind":"rgb","rgb":65280}}
+```
+
+LCD requests supply a title of up to 31 UTF-8 bytes, text of up to 95 UTF-8 bytes, and a built-in image name (`none`, `ready`, `mic`, `thinking`, or `error`). Empty strings clear the labels. Supported glyphs depend on the board font. RGB accepts an integer from 0 through 16777215 in `0xRRGGBB` channel order. Zero turns the LED off. RGB requests may opt into the local idle low-battery indication with `"low_battery_hint":true`. Desktop voice clients enable it for idle only. The board scales channel brightness to its normal operating range. A mismatched output kind returns `unsupported`; malformed content for the supported kind returns `invalid_params`.
+
+RGB boards advertising `"effects":["breathe"]` in `display` can animate a color locally. Send `"effect":"breathe"` with an integer `period_ms` from 500 through 10000. The period covers a full brighten-and-dim cycle. Each new color starts at its minimum brightness and reaches its peak halfway through the cycle. A subsequent static color (or zero) cancels the animation. The desktop voice workflow uses red during recording and green during finalization, both with a 2000 ms period. Confirmation and completion clear the animation before the App sends the NOP window stop. Errors use steady purple. Direct RGB outputs without the effect use steady colors.
+
+Direct output and NOP ownership are independent. Desktop voice clients map their own workflow to content, disable local capture display feedback on direct-output boards, and close the voice window when sending confirmation, ready, or error output. A game can send scores or colors using the same method without opening a voice stream or a NOP window. Older firmware omits `display.output`; desktop clients use the original `display.set` scenes there. New firmware continues accepting that legacy method.
+
+---
+
+### App-controlled NOP window
+
+This optional v2 extension reuses the existing control and stream characteristics.
+
+An authorized App may request a temporary window for responsive downlink. The App owns the timing policy for the connection. Firmware schedules low-priority NOPs when uplink traffic is quiet. The same mechanism works with buttons, audio, IMU and boards without a display.
+
+#### Capability and ownership
+
+Supporting firmware includes this optional top-level field in the result of `device.get_info`. The current SF32 and ESP firmware advertises these limits, in integer milliseconds.
+
+```json
+{"nop_window":{"min_interval_ms":100,"max_interval_ms":1000,"max_lease_ms":10000}}
+```
+
+After connect or `device.reset`, firmware uses its existing automatic window policy. Reading capabilities has no side effects. A supporting App subscribes to `stream_tx` and, immediately after the usual reset, sends an acknowledged stop (example below). The first successful `link.set_nop_window`, including a stop, clears any automatic window and gives the App exclusive control until disconnect or the next reset. Expiry and subsequent stops leave automatic windows disabled. Thus an old App keeps its existing behavior, and a new App talking to an old board skips the extension if the capability is absent.
+
+#### Control request
+
+The App sends `link.set_nop_window` as an acknowledged request on `control_rx`. The response on `control_tx` is the usual `{"id":12,"result":{}}` with the matching request ID. Successful changes take effect when the device processes the request.
+
+| Operation | Example request | Effect |
+| --- | --- | --- |
+| Start | `{"id":12,"method":"link.set_nop_window","params":{"interval_ms":300,"lease_ms":5000}}` | Start immediately with an idle interval of 300 ms and a deadline 5 s from now. |
+| Renew or change cadence | `{"id":13,"method":"link.set_nop_window","params":{"interval_ms":200,"lease_ms":5000}}` | Replace the interval and deadline on this connection. Repeating the request grants a fresh lease. |
+| Stop or opt in with no window | `{"id":14,"method":"link.set_nop_window","params":{"lease_ms":0}}` | Cancel the schedule immediately. Also succeeds when already stopped. |
+
+- For start or renewal, both parameters are required integers. The interval must be within the advertised inclusive range, and the lease must be from 1 through `max_lease_ms`. A stop omits `interval_ms`. Invalid requests return `invalid_params` and preserve the current schedule and ownership.
+- Start or renewal requires an active `stream_tx` subscription and no active OTA. Otherwise return `busy`. Stop is valid in either case. Disconnect, reset, loss of subscription, OTA start, or lease expiry cancels the active schedule. Ending OTA or resubscribing does not restart it. Only reset or reconnect restores the legacy policy.
+- There is one window per device connection. The App serializes updates in control-channel order and cancels its old renewal timers before stopping or switching workflows. After an RPC timeout it resends the currently desired state. It sends the final display or stream command before the stop if that command needs prompt delivery.
+
+#### Device scheduling
+
+1. On a fresh start, set the first idle deadline one interval after acceptance. Count each successfully queued uplink notification, including a control response, input, audio, IMU or NOP, as activity. Schedule the next opportunity one interval after that activity. On cadence changes, use the new interval relative to the latest activity.
+2. At an opportunity, check expiry first using the device's monotonic clock. If still active and no real uplink is due, firmware may queue one existing four-byte NOP on `stream_tx`. Real traffic has priority. Skip missed opportunities under congestion and retry at a later interval without sending catch-up bursts. A stop prevents new NOPs from being queued. An already queued packet may still arrive.
+3. Audio and IMU traffic naturally suppresses NOPs while it flows. Starting or stopping a stream, releasing a button, or receiving any `display.set` scene leaves the App's lease intact. The interval is a target for idle uplink opportunities. Actual downlink latency depends on negotiated BLE timing and controller scheduling.
+
+#### App workflows and acceptance checks
+
+- **Voice:** When actual capture begins, queue the 300 ms / 5 s window before the recording display command. This keeps the link responsive for clearing the display even when a short tap ends the audio immediately. Hold-to-talk streams can be armed for a long time before anyone speaks, so use the audio START event in that mode. For immediate capture the App can request the window directly after opening the stream. Renew before expiry while capture or recognition still needs prompt downlink (for example every 3 s). Audio frames suppress NOPs during speech. While a display or window request awaits its RPC reply, keep only the latest unsent display and window settings for that device. Finish any message already in transmission. Send the final display update before stopping the window. If the App dies, the device stops within the last granted lease.
+- **Right button and games:** An input-only handler requests no window. If the App expects a follow-up LED or LCD command, it can open a short window while handling the input. During a 50 Hz IMU stream, a 300 ms window should produce no extra NOPs while samples continue to go out.
+- **Verification before release:** Exercise old App/new board and new App/old board. With a new pair, confirm an ordinary release after opt-in sends no NOP. Record for longer than one lease, renew, stop speaking and check for the selected idle cadence. Change 300 ms to 200 ms, send an idle display scene and confirm the window continues. Check explicit stop, natural expiry, disconnect/reset, OTA and subscription loss. An invalid renewal must leave the previous deadline in force.
+
+---
+
 ### System Events (2 Active + 1 Reserved)
 
 Firmware emits system events on `control_tx` only while connected and authorized.
@@ -510,7 +580,7 @@ VoiceStick follows the same BLE power strategy as modern BLE mice: keep a short 
   - **Zero extra uplink latency**: Per the BLE Link Layer spec, `slave_latency` only allows the peripheral to skip connection events when it has nothing to transmit. Whenever the user presses a button, captures Opus audio, or streams 50/100 Hz IMU data, the device wakes immediately on the next negotiated event and transmits continuously at full uplink throughput without needing any L2CAP parameter update.
   - **Immediate standby savings**: As soon as the user stops speaking or IMU stops, the radio immediately resumes skipping `slave_latency` events instead of staying awake at `latency = 0` for 30 seconds.
   - **Connect handshake grace window**: When a BLE link first connects, hosts start with `slave_latency = 0`. Firmware waits **3 seconds** after connection before requesting `slave_latency = 30`, allowing the serial initialization RPCs (`device.get_info` → `device.reset` → `stream.start`) to finish in milliseconds.
-  - **Post-interaction fast-downlink window (display / status-LED boards)**: After a button release or stopping `audio_in` capture on boards advertising `display` (LCD screens or RGB status LEDs such as VoiceStick C3), firmware opens a brief **1.5-second** fast-downlink window: every **180 ms**, if no other uplink notification was sent in the past 180 ms, firmware emits a 4-byte `nop` (`0x00`) frame on `stream_tx` so the radio wakes at the next connection event and immediately receives queued host commands (`display.set`, `stream.stop`, etc.) within `~90–180 ms` instead of waiting for the full idle wake period. The window stops immediately upon receiving `display.set` with `scene = "idle"` or `"error"`, or when audio capture / IMU streaming starts. Boards without any display/LED output disable this NOP window completely.
+  - **Automatic fast-downlink window for legacy Apps**: After a button release or stopping `audio_in` capture on boards advertising `display` (LCD screens or RGB status LEDs such as VoiceStick C3), firmware opens a brief **1.5-second** fast-downlink window: every **180 ms**, if no other uplink notification was sent in the past 180 ms, firmware emits a 4-byte `nop` (`0x00`) frame on `stream_tx` so the radio wakes at the next connection event and immediately receives queued host commands (`display.set`, `stream.stop`, etc.) within `~90–180 ms` instead of waiting for the full idle wake period. The window stops immediately upon receiving `display.set` with `scene = "idle"` or `"error"`, or when audio capture / IMU streaming starts. Boards without any display/LED output disable this NOP window completely. On SF32 A0/A1, successful transmission of the audio end frame starts a window capped at 5 seconds. The window stays open through recognition and pending confirmation until the host sends the ready (`idle`) or error scene, streaming resumes, or the timeout expires. Button releases keep their 1.5-second window and do not reset an active voice window.
 - **OTA link (bulk downlink)**: `interval = 15–30 ms`, `slave_latency = 0`, `supervision_timeout = 4 s`.
   - Held continuously while **OTA is active** (from `OtaBeginFrame` until reboot, abort, or error), because OTA transfers megabytes of host-to-device downlink data that would otherwise be throttled by `slave_latency`.
   - On OTA abort or error, firmware immediately returns to the normal `slave_latency = 30` link.
@@ -536,7 +606,7 @@ The desktop app owns all product workflows on top of Protocol v2 primitives:
   - Discards utterances shorter than 0.5 seconds locally (measured from `AudioStreamFrame` `START`..`END` timestamps/frames) without calling ASR.
   - Recognizes `secondary` short-click (`< 3000 ms`) to cancel or restore, and on macOS recognizes a `secondary` double-click (second press within 180 ms of first release, second hold `<= 180 ms`) to toggle translation mode.
 - **Pending confirmation & shake-to-cancel**:
-  - When entering `pending_confirmation`, the app calls `stream.stop` on `audio_in` (so `primary` confirms/pauses instead of recording), calls `display.set({"scene":"busy","text":"Confirm or cancel"})`, and—if the device advertises `"imu"` with `"accel"`—calls `stream.start({"kind":"imu","format":{"channels":["accel"],"rate_hz":50},"lease_ms":3000})` to run shake detection locally in the app.
+  - When entering `pending_confirmation`, the app calls `stream.stop` on `audio_in` (so `primary` confirms/pauses instead of recording), sends the confirmation prompt to LCD outputs or turns the RGB output off, and—if the device advertises `"imu"` with `"accel"`—calls `stream.start({"kind":"imu","format":{"channels":["accel"],"rate_hz":50},"lease_ms":3000})` to run shake detection locally in the app.
   - On confirm, cancel, or timeout, the app stops the `imu` stream, re-arms `audio_in`, and sets `display.set({"scene":"idle",...})`.
 - **Swing-to-join & motion games**:
   - For swing-to-join, the app opens 50 Hz 6-axis `imu` streams on candidate devices (keeping `input` open) and runs quiet-grip + sustained-turn detection locally in the app.

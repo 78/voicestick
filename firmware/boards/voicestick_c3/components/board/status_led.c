@@ -1,4 +1,5 @@
 #include "ui_status.h"
+#include "../../../../common/rgb_breathe.h"
 
 #include <string.h>
 
@@ -31,6 +32,7 @@ typedef enum {
     SCENE_OTA,
     SCENE_REBOOTING,
     SCENE_ERROR,
+    SCENE_HOST,
 } scene_t;
 
 typedef struct {
@@ -43,7 +45,7 @@ static const pattern_t s_patterns[] = {
     [SCENE_BOOT] = {255, 255, 255, 0, 0},
     [SCENE_ADVERTISING] = {0, 0, 0, 0, 0},
     [SCENE_PAIRING] = {0, 64, 255, 100, 300},
-    [SCENE_READY] = {0, 255, 32, 250, 0},
+    [SCENE_READY] = {0, 0, 0, 0, 0},
     [SCENE_RECORDING] = {255, 0, 0, 0, 0},
     [SCENE_THINKING] = {160, 0, 255, 500, 1000},
     [SCENE_PENDING] = {255, 160, 0, 0, 0},
@@ -52,6 +54,9 @@ static const pattern_t s_patterns[] = {
     [SCENE_ERROR] = {255, 0, 0, 150, 300},
 };
 
+static pattern_t s_host_color;
+static uint32_t s_host_period_ms;
+static bool s_host_low_battery_hint;
 static const pattern_t s_low_battery = {255, 80, 0, 0, 0};
 
 static SemaphoreHandle_t s_lock;
@@ -118,19 +123,19 @@ static esp_err_t write_led(uint8_t r, uint8_t g, uint8_t b)
 
 static const pattern_t *current_pattern(void)
 {
-    if (s_scene == SCENE_READY && s_low_battery_shown) {
+    if ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_low_battery_shown) {
         return &s_low_battery;
     }
     if (s_scene == SCENE_ERROR && esp_timer_get_time() - s_scene_started_us > ERROR_BLINK_US) {
         static const pattern_t steady_error = {255, 0, 0, 0, 0};
         return &steady_error;
     }
-    return &s_patterns[s_scene];
+    return s_scene == SCENE_HOST ? &s_host_color : &s_patterns[s_scene];
 }
 
-static uint8_t scale(uint8_t level)
+static uint8_t scale(uint8_t level, unsigned peak)
 {
-    return (uint8_t)((uint32_t)level * s_brightness * LED_MAX_LEVEL / (255u * ACTIVE_BRIGHTNESS));
+    return (uint8_t)((uint32_t)level * s_brightness * peak / (255u * ACTIVE_BRIGHTNESS));
 }
 
 static bool pattern_oneshot(const pattern_t *pattern)
@@ -143,15 +148,23 @@ static void render(void)
 {
     const pattern_t *p = current_pattern();
     const bool oneshot = pattern_oneshot(p);
-    const bool off = s_brightness == 0 || (s_scene == SCENE_READY && s_idle_dimmed);
+    const bool off = s_brightness == 0 || ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_idle_dimmed);
     if (off && oneshot) {
         s_blink_on = false;
     }
     const bool lit = !off && (oneshot ? s_blink_on : (p->period_ms == 0 || s_blink_on));
 
     (void)esp_timer_stop(s_blink_timer);
+    if (lit && p == &s_host_color && s_host_period_ms) {
+        uint32_t ms = (esp_timer_get_time() - s_scene_started_us) / 1000;
+        write_led(rgb_breathe_channel(scale(p->r, RGB_BREATHE_PEAK), ms, s_host_period_ms),
+                  rgb_breathe_channel(scale(p->g, RGB_BREATHE_PEAK), ms, s_host_period_ms),
+                  rgb_breathe_channel(scale(p->b, RGB_BREATHE_PEAK), ms, s_host_period_ms));
+        (void)esp_timer_start_once(s_blink_timer, 40000);
+        return;
+    }
     if (lit) {
-        write_led(scale(p->r), scale(p->g), scale(p->b));
+        write_led(scale(p->r, LED_MAX_LEVEL), scale(p->g, LED_MAX_LEVEL), scale(p->b, LED_MAX_LEVEL));
     } else {
         write_led(0, 0, 0);
     }
@@ -269,6 +282,28 @@ void ui_status_set_battery(int level_percent, bool charging, bool usb_powered)
         s_low_battery_shown = low;
         render();
     }
+    xSemaphoreGive(s_lock);
+}
+
+const char *ui_status_output_kind(void) { return "rgb"; }
+
+void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hint, const char *title, const char *text, const char *icon)
+{
+    (void)title;
+    (void)text;
+    (void)icon;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_scene != SCENE_HOST || s_host_period_ms != period_ms ||
+        s_host_color.r != (uint8_t)(rgb >> 16) || s_host_color.g != (uint8_t)(rgb >> 8) ||
+        s_host_color.b != (uint8_t)rgb)
+        s_scene_started_us = esp_timer_get_time();
+    s_host_period_ms = period_ms;
+    s_host_low_battery_hint = low_battery_hint;
+    s_host_color = (pattern_t){.r = rgb >> 16, .g = rgb >> 8, .b = rgb};
+    s_scene = SCENE_HOST;
+    s_blink_on = true;
+    s_rendered = true;
+    render();
     xSemaphoreGive(s_lock);
 }
 

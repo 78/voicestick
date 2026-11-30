@@ -41,6 +41,7 @@ static uint32_t fast_waits, idle_waits, last_wait_ms;
 static uint32_t idle_timeouts, idle_events, idle_errors;
 static volatile uint32_t pin_interrupts[5], protocol_wakes;
 static rt_tick_t last_activity;
+static bool host_low_battery_hint;
 static enum led_scene display_scene = LED_READY;
 static volatile rt_tick_t factory_started;
 static volatile bool factory_light;
@@ -102,6 +103,21 @@ void board_note_activity(void)
     last_activity = rt_tick_get();
 }
 
+void board_display_rgb(uint32_t rgb, bool low_battery_hint, uint32_t period_ms)
+{
+    unsigned peak = period_ms ? RGB_BREATHE_PEAK : 6;
+    uint32_t color = (((rgb >> 16) * peak + 127) / 255 << 16) |
+                     ((((rgb >> 8) & 255) * peak + 127) / 255 << 8) |
+                     (((rgb & 255) * peak + 127) / 255);
+    if (display_scene != LED_HOST || led.host_period_ms != period_ms || led.host_rgb != color)
+        led.started = rt_tick_get();
+    led.host_period_ms = period_ms;
+    host_low_battery_hint = low_battery_hint;
+    led.host_rgb = color;
+    display_scene = LED_HOST;
+    board_signal_work();
+}
+
 bool board_display_scene(const char *scene, const char *text)
 {
     if (strcmp(scene, "idle") == 0)
@@ -109,13 +125,13 @@ bool board_display_scene(const char *scene, const char *text)
     else if (strcmp(scene, "recording") == 0)
         display_scene = LED_RECORDING;
     else if (strcmp(scene, "busy") == 0)
-        display_scene = text && text[0] ? LED_PENDING : LED_THINKING;
+        display_scene = text && text[0] ? LED_OFF : LED_THINKING;
     else if (strcmp(scene, "error") == 0)
         display_scene = LED_ERROR;
     else
         return false;
     if (!strcmp(scene, "idle") || !strcmp(scene, "error"))
-        voice_ble_wake_window(false);
+        voice_ble_wake_window(VOICE_WAKE_OFF);
     board_note_activity();
     return true;
 }
@@ -183,7 +199,7 @@ void board_a0_poll(void)
             else
                 buttons_mask &= ~(1u << i);
             if (!pressed && !voice_audio_busy() && !voice_rpc_imu_active())
-                voice_ble_wake_window(true);
+                voice_ble_wake_window(VOICE_WAKE_BUTTON);
             voice_rpc_buttons(buttons_mask);
             if (button->pin == 43 && pressed)
                 voice_ble_pair();
@@ -211,7 +227,7 @@ void board_a0_poll(void)
         scene = LED_UPDATE;
     else if (factory_pass)
         scene = LED_FACTORY_PASS;
-    else if (voice_audio_feedback())
+    else if (voice_audio_feedback() && display_scene != LED_HOST)
         scene = LED_RECORDING;
     else if (led.scene == LED_BOOT && now - led.started < rt_tick_from_millisecond(LED_BOOT_MS))
         scene = LED_BOOT;
@@ -220,7 +236,7 @@ void board_a0_poll(void)
     else if (voice_ble_ready())
     {
         scene = display_scene;
-        if (scene == LED_READY)
+        if (scene == LED_READY || (scene == LED_HOST && host_low_battery_hint))
         {
             struct battery_state battery = board_battery();
             if (battery.valid && battery.percent <= 10 && !battery.usb && !battery.charging)
@@ -235,11 +251,12 @@ static unsigned board_poll_interval(void)
     if (voice_rpc_imu_active() || voice_ota_active())
         return 2;
     if (!wake_pins_ready || (!voice_ble_connected() && !voice_ble_advertising_idle()) || buttons_mask || voice_audio_busy() ||
-        voice_ble_waking_link() || (voice_ble_connected() && voice_rpc_pending()))
+        (voice_ble_connected() && voice_rpc_pending()))
         return 10;
+    if (led.scene == LED_HOST && led.host_period_ms)
+        return 40;
     if (factory_light || led.scene == LED_THINKING ||
-        (led.scene == LED_ERROR && rt_tick_get() - led.started < 3 * RT_TICK_PER_SECOND) ||
-        (led.scene == LED_READY && led.shown))
+        (led.scene == LED_ERROR && rt_tick_get() - led.started < 3 * RT_TICK_PER_SECOND))
         return 10;
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
         if (buttons[i].sample != buttons[i].pressed)
@@ -255,6 +272,9 @@ void board_wait_for_work(void)
     if (!ms)
     {
         timeout = voice_ble_setup_wait();
+        rt_int32_t nop_wait = voice_ble_window_wait();
+        if (nop_wait != RT_WAITING_FOREVER && (timeout == RT_WAITING_FOREVER || nop_wait < timeout))
+            timeout = nop_wait;
         if (led.scene == LED_BOOT || led.scene == LED_PAIRING)
         {
             rt_tick_t elapsed = rt_tick_get() - led.started;

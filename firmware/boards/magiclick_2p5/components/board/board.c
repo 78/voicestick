@@ -144,6 +144,9 @@ esp_err_t board_init(void)
         .mode = GPIO_MODE_OUTPUT,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&outputs), TAG, "configure peripheral enables");
+    /* Keep the shutdown levels driven while light sleep isolates other GPIOs. */
+    ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(amp_enable), TAG, "keep speaker amp disabled in light sleep");
+    ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(led_power), TAG, "keep LED power disabled in light sleep");
     const gpio_config_t charger = {
         .pin_bit_mask = 1ULL << PIN_CHARGING,
         .mode = GPIO_MODE_INPUT,

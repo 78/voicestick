@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "cJSON.h"
+#include "../../../common/rgb_effect_params.h"
 #include "voice_ble.h"
 #include "voice_rpc.h"
 #include "voice_audio.h"
@@ -116,7 +117,7 @@ static const char *open_imu(uint16_t id, const cJSON *params)
         return "busy";
     if (!board_imu_start(hz, imu_gyro))
         return "internal";
-    voice_ble_wake_window(false);
+    voice_ble_wake_window(VOICE_WAKE_OFF);
     imu_id = id;
     imu_seq = 0;
     imu_sample_at = imu_last = imu_renewed = rt_tick_get();
@@ -236,8 +237,10 @@ static void dispatch(const char *text)
         cJSON_Delete(req);
         return;
     }
-    board_note_activity();
-    char result[680] = "{}";
+    if (strcmp(method, "link.set_nop_window"))
+        board_note_activity();
+    static char result[MAX_JSON - 64];
+    strcpy(result, "{}");
     const char *error = NULL;
     if (strcmp(method, "device.get_info") == 0)
     {
@@ -247,6 +250,7 @@ static void dispatch(const char *text)
         battery_json(battery, sizeof(battery), previous_battery);
         snprintf(result, sizeof(result), "{\"protocol_version\":2,\"hardware\":\"voicestick_sf32\","
                "\"firmware_version\":\"" VOICESTICK_VERSION "\",\"device_uuid\":\"%s\",\"max_message_bytes\":1024,"
+               "\"nop_window\":{\"min_interval_ms\":100,\"max_interval_ms\":1000,\"max_lease_ms\":10000},"
                "\"buttons\":[\"primary\",\"secondary\"%s],"
                "\"streams\":{\"input\":{},\"audio_in\":{\"codecs\":[\"opus\"],\"sample_rates\":[16000],"
                "\"channels\":[1],\"frame_ms\":[60],\"triggers\":[\"button_hold\",\"button_toggle\",\"immediate\"]}%s},"
@@ -255,8 +259,22 @@ static void dispatch(const char *text)
                board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
                    "\"max_lease_ms\":5000}" : "",
-               board_has_display() ? "{\"scenes\":[\"idle\",\"recording\",\"busy\",\"error\"]}" : "null",
+               board_has_display() ? "{\"output\":\"rgb\",\"effects\":[\"breathe\"],\"scenes\":[\"idle\",\"recording\",\"busy\",\"error\"]}" : "null",
                battery);
+    }
+    else if (strcmp(method, "output.set") == 0)
+    {
+        const cJSON *rgb = cJSON_GetObjectItemCaseSensitive(params, "rgb");
+        const cJSON *hint = cJSON_GetObjectItemCaseSensitive(params, "low_battery_hint");
+        uint32_t period_ms;
+        if (!board_has_display() || strcmp(string_field(params, "kind"), "rgb"))
+            error = "unsupported";
+        else if (!cJSON_IsNumber(rgb) || rgb->valuedouble != rgb->valueint ||
+                 rgb->valueint < 0 || rgb->valueint > 0xffffff || (hint && !cJSON_IsBool(hint)) ||
+                 !rgb_effect_period(params, &period_ms))
+            error = "invalid_params";
+        else
+            board_display_rgb(rgb->valueint, cJSON_IsTrue(hint), period_ms);
     }
     else if (strcmp(method, "display.set") == 0)
     {
@@ -267,8 +285,22 @@ static void dispatch(const char *text)
                  !board_display_scene(string_field(params, "scene"), string_field(params, "text")))
             error = "invalid_params";
     }
+    else if (strcmp(method, "link.set_nop_window") == 0)
+    {
+        const cJSON *interval = cJSON_GetObjectItemCaseSensitive(params, "interval_ms");
+        const cJSON *lease = cJSON_GetObjectItemCaseSensitive(params, "lease_ms");
+        if (!cJSON_IsNumber(lease) || lease->valuedouble != lease->valueint ||
+            lease->valueint < 0 || lease->valueint > 10000 ||
+            (lease->valueint == 0 ? interval != NULL :
+             (!cJSON_IsNumber(interval) || interval->valuedouble != interval->valueint ||
+              interval->valueint < 100 || interval->valueint > 1000)))
+            error = "invalid_params";
+        else if (!voice_ble_set_window(interval ? interval->valueint : 0, lease->valueint))
+            error = "busy";
+    }
     else if (strcmp(method, "device.reset") == 0)
     {
+        voice_ble_reset_window();
         input_id = audio_lease_ms = 0;
         board_display_scene("idle", NULL);
         voice_audio_close(true);

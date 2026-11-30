@@ -488,6 +488,21 @@ void ui_status_set_battery(int level_percent, bool charging, bool usb_powered)
     _lock_release(&s_lvgl_lock);
 }
 
+const char *ui_status_output_kind(void) { return "lcd"; }
+
+void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hint, const char *title, const char *text, const char *icon)
+{
+    (void)rgb;
+    (void)period_ms;
+    (void)low_battery_hint;
+    ui_status_icon_scene_t image = UI_STATUS_ICON_IDLE;
+    if (!strcmp(icon, "none")) image = UI_STATUS_ICON_NONE;
+    if (!strcmp(icon, "mic")) image = UI_STATUS_ICON_RECORDING;
+    if (!strcmp(icon, "thinking")) image = UI_STATUS_ICON_TRANSCRIBING;
+    if (!strcmp(icon, "error")) image = UI_STATUS_ICON_ERROR;
+    set_scene(image, title, text);
+}
+
 void ui_status_set_partial_text(const char *text)
 {
     ESP_LOGD(TAG, "partial: %s", text ? text : "");

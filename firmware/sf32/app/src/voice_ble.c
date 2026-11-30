@@ -82,7 +82,25 @@ static rt_tick_t low_disconnect_at;
 #define PAIR_WINDOW_TICKS (60 * RT_TICK_PER_SECOND)
 static volatile uint8_t connected = 0xff;
 static rt_tick_t connected_at, wake_start, last_tx;
-static bool wake_window;
+static rt_tick_t wake_duration, wake_interval, wake_attempt;
+static bool app_controls_wake;
+
+void voice_ble_reset_window(void)
+{
+    app_controls_wake = false;
+    wake_duration = 0;
+}
+
+bool voice_ble_set_window(unsigned interval_ms, unsigned lease_ms)
+{
+    if (lease_ms && (!voice_ble_stream_ready(4) || voice_ota_active()))
+        return false;
+    app_controls_wake = true;
+    wake_start = wake_attempt = rt_tick_get();
+    wake_duration = rt_tick_from_millisecond(lease_ms);
+    wake_interval = rt_tick_from_millisecond(interval_ms);
+    return true;
+}
 static bool security_requested, idle_params_requested, pair_after_disconnect;
 enum link_profile { LINK_DEFAULT, LINK_NORMAL, LINK_OTA };
 static enum link_profile requested_profile;
@@ -223,6 +241,8 @@ static uint8_t gatt_write(uint8_t link, sibles_set_cbk_t *write)
         if (write->len != 2 || write->value[1] || write->value[0] > 1)
             return SIBLES_ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
         *ccc(write->idx) = write->value[0];
+        if (write->idx == STREAM_CCC && !stream_ccc)
+            wake_duration = 0;
         board_signal_work();
         return 0;
     }
@@ -301,27 +321,52 @@ bool voice_ble_notify(bool control, const uint8_t *frame, uint16_t length)
     return notify(control ? CONTROL_TX : STREAM_TX, control ? control_ccc : stream_ccc, frame, length);
 }
 
-void voice_ble_wake_window(bool enable)
+void voice_ble_wake_window(enum voice_wake_window window)
 {
-    wake_window = enable && board_has_display() && idle_params_requested && !voice_ota_active();
-    wake_start = rt_tick_get();
+    if (app_controls_wake)
+        return;
+    if (window == VOICE_WAKE_OFF || !board_has_display() || !idle_params_requested || voice_ota_active())
+    {
+        wake_duration = 0;
+        return;
+    }
+    rt_tick_t now = rt_tick_get();
+    rt_tick_t duration = rt_tick_from_millisecond(window == VOICE_WAKE_AUDIO_END ? 5000 : 1500);
+    /* Keep the original voice deadline when a button is released during recognition. */
+    if (window == VOICE_WAKE_BUTTON && wake_duration > duration && now - wake_start < wake_duration)
+        return;
+    wake_interval = rt_tick_from_millisecond(180);
+    wake_attempt = wake_start = now;
+    wake_duration = duration;
 }
 
-bool voice_ble_waking_link(void)
+rt_int32_t voice_ble_window_wait(void)
 {
-    return wake_window;
+    if (!wake_duration)
+        return RT_WAITING_FOREVER;
+    rt_tick_t now = rt_tick_get();
+    rt_tick_t elapsed = now - wake_start;
+    if (elapsed >= wake_duration)
+        return 1;
+    rt_tick_t idle = now - last_tx;
+    rt_tick_t since_attempt = now - wake_attempt;
+    if (since_attempt < idle)
+        idle = since_attempt;
+    rt_tick_t due = idle < wake_interval ? wake_interval - idle : 1;
+    return due < wake_duration - elapsed ? due : wake_duration - elapsed;
 }
 
 static void poll_wake_window(rt_tick_t now)
 {
-    if (!wake_window)
+    if (!wake_duration)
         return;
     rt_tick_t elapsed = now - wake_start;
-    if (elapsed >= rt_tick_from_millisecond(1500) || voice_ota_active())
-        wake_window = false;
-    else if (elapsed >= rt_tick_from_millisecond(180) && now - last_tx >= rt_tick_from_millisecond(180))
+    if (elapsed >= wake_duration || voice_ota_active())
+        wake_duration = 0;
+    else if (now - wake_attempt >= wake_interval && now - last_tx >= wake_interval)
     {
         static const uint8_t nop[] = {2, 0, 0, 0};
+        wake_attempt = now;
         voice_ble_notify(false, nop, sizeof(nop));
     }
 }
@@ -425,7 +470,7 @@ static int ble_event(uint16_t event, uint8_t *data, uint16_t len, uint32_t conte
     {
         last_disconnect = ((ble_gap_disconnected_ind_t *)data)->reason;
         connected = 0xff;
-        wake_window = false;
+        voice_ble_reset_window();
         ++session;
         stream_ccc = control_ccc = ota_ccc = 0;
         board_signal_work();
@@ -610,7 +655,7 @@ void voice_ble_poll(void)
             if (!store_tag(GATT_LAYOUT_TAG, &gatt_layout, sizeof(gatt_layout), BLE_UPDATE_ALWAYS))
                 rt_kprintf("VoiceStick GATT layout storage failed\n");
         }
-        poll_wake_window(now);
+        poll_wake_window(rt_tick_get());
         poll_link_parameters(link, now);
         if (!security_requested && connection_manager_get_enc_state(link) != ENC_STATE_ON &&
             (rt_tick_t)(now - connected_at) >= rt_tick_from_millisecond(1500))

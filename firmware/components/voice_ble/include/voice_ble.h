@@ -63,6 +63,7 @@ const char *voice_ble_device_uuid(void);
 bool voice_ble_is_connected(void);
 bool voice_ble_has_active_link(void);
 bool voice_ble_control_ready(void);
+unsigned voice_ble_stream_unsubscriptions(void);
 bool voice_ble_is_ready(void);
 bool voice_ble_ota_is_active(void);
 
