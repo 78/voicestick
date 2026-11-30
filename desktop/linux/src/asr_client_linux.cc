@@ -15,6 +15,9 @@ namespace voicestick {
 
 namespace {
 
+constexpr guint kSessionStartTimeoutSeconds = 15;
+constexpr guint kSessionFinishTimeoutSeconds = 20;
+
 std::string WebsocketHttpUrl(std::string url) {
     if (StartsWithScheme(url, "wss://")) return "https://" + url.substr(6);
     if (StartsWithScheme(url, "ws://")) return "http://" + url.substr(5);
@@ -56,15 +59,20 @@ bool AsrClientLinux::Start(AsrSessionOptions options) {
         SetLastStartError("Missing ASR API key");
         return false;
     }
-    session_options_ = std::move(options);
-    if (session_options_.hotwords.empty()) session_options_.hotwords = config_.asr_hotwords;
-    std::uint64_t generation = 0;
     {
         std::lock_guard lock(mutex_);
         if (session_active_) {
             last_start_error_ = "ASR session already active";
             return false;
         }
+    }
+    // Keep the stop request set until the previous worker has exited.
+    if (worker_.joinable()) worker_.join();
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard lock(mutex_);
+        session_options_ = std::move(options);
+        if (session_options_.hotwords.empty()) session_options_.hotwords = config_.asr_hotwords;
         generation = active_generation_->fetch_add(1) + 1;
         current_session_id_ = GenerateSessionId();
         latest_transcript_.clear();
@@ -73,13 +81,13 @@ bool AsrClientLinux::Start(AsrSessionOptions options) {
         session_active_ = true;
         stop_ = false;
     }
-    if (worker_.joinable()) worker_.join();
     worker_ = std::thread([this, generation] { RunLoop(generation); });
     return true;
 }
 
 void AsrClientLinux::SendOggOpusChunk(std::span<const std::uint8_t> data, bool is_last) {
     std::lock_guard lock(mutex_);
+    if (!session_active_) return;
     queued_.push_back(QueuedChunk{ByteVector(data.begin(), data.end()), is_last});
 }
 
@@ -93,13 +101,13 @@ void AsrClientLinux::Cancel() {
 }
 
 void AsrClientLinux::Fail(const std::string& message, std::uint64_t generation) {
-    SetLastStartError(message);
     std::string partial;
     {
         std::lock_guard lock(mutex_);
         if (!session_active_ || active_generation_->load() != generation) {
             return;
         }
+        last_start_error_ = message;
         partial = latest_transcript_;
         latest_transcript_.clear();
         session_active_ = false;
@@ -147,26 +155,55 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
         AsrClientLinux* self;
         GMainLoop* loop;
         std::uint64_t generation;
+        GCancellable* connect_request;
         SoupWebsocketConnection* socket = nullptr;
+        bool connecting = true;
         bool started = false;
         bool finishing = false;
         bool cloud_supports_text = false;
         bool cloud_text_requested = false;
         bool waiting_for_cloud_text = false;
         std::string cloud_raw_text;
-        guint cloud_text_timeout = 0;
+        GSource* timeout = nullptr;
+        const char* timeout_message = nullptr;
 
-        void ClearCloudTextTimeout() {
-            if (cloud_text_timeout) {
-                g_source_remove(cloud_text_timeout);
-                cloud_text_timeout = 0;
+        void ClearTimeout() {
+            if (!timeout) return;
+            g_source_destroy(timeout);
+            g_source_unref(timeout);
+            timeout = nullptr;
+        }
+
+        void Stop() {
+            // The connect callback owns a pointer to this state. Let it run before leaving the loop.
+            if (connecting) {
+                g_cancellable_cancel(connect_request);
+            } else {
+                g_main_loop_quit(loop);
             }
+        }
+
+        void SetTimeout(guint seconds, const char* message) {
+            ClearTimeout();
+            timeout_message = message;
+            timeout = g_timeout_source_new_seconds(seconds);
+            g_source_set_callback(timeout, [](gpointer data) -> gboolean {
+                auto* state = static_cast<LoopState*>(data);
+                if (state->waiting_for_cloud_text) {
+                    state->FinishCloudText(std::nullopt, state->timeout_message);
+                } else {
+                    state->self->Fail(state->timeout_message, state->generation);
+                    state->Stop();
+                }
+                return G_SOURCE_REMOVE;
+            }, this, nullptr);
+            g_source_attach(timeout, g_main_loop_get_context(loop));
         }
 
         void FinishCloudText(const std::optional<std::string>& text, const std::string& error_msg) {
             if (!waiting_for_cloud_text) return;
             waiting_for_cloud_text = false;
-            ClearCloudTextTimeout();
+            ClearTimeout();
             const std::string raw = cloud_raw_text;
             const bool is_refine = self->session_options_.cloud_text_profile.has_value() &&
                                    self->session_options_.cloud_text_profile->transform == TextTransform::kPolish;
@@ -203,14 +240,22 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
             }
             g_main_loop_quit(loop);
         }
-    } state{this, loop, generation};
+    } state{this, loop, generation, g_cancellable_new()};
+
+    state.SetTimeout(kSessionStartTimeoutSeconds, "VoiceStick Cloud did not start speech recognition in time.");
 
     soup_session_websocket_connect_async(
-        session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, nullptr,
+        session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, state.connect_request,
         [](GObject* source, GAsyncResult* result, gpointer data) {
             auto* state = static_cast<LoopState*>(data);
             GError* error = nullptr;
             state->socket = soup_session_websocket_connect_finish(SOUP_SESSION(source), result, &error);
+            state->connecting = false;
+            if (state->self->stop_) {
+                if (error) g_error_free(error);
+                g_main_loop_quit(state->loop);
+                return;
+            }
             if (!state->socket) {
                 state->self->Fail(error && error->message ? error->message : "ASR WebSocket failed",
                                   state->generation);
@@ -306,7 +351,9 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
                     break;
                 }
                 case AsrEvent::kSessionStarted:
+                    if (state->started) break;
                     state->started = true;
+                    state->ClearTimeout();
                     break;
                 case AsrEvent::kAsrResponse:
                 case AsrEvent::kAsrInfo: {
@@ -357,17 +404,7 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
                                 if (self->on_partial) self->on_partial(final_text);
                             });
                         }
-                        state->ClearCloudTextTimeout();
-                        state->cloud_text_timeout = g_timeout_add_seconds(
-                            8,
-                            [](gpointer data) -> gboolean {
-                                auto* state = static_cast<LoopState*>(data);
-                                state->cloud_text_timeout = 0;
-                                state->FinishCloudText(std::nullopt,
-                                                       "VoiceStick Cloud text processing timed out.");
-                                return G_SOURCE_REMOVE;
-                            },
-                            state);
+                        state->SetTimeout(8, "VoiceStick Cloud text processing timed out.");
                         break;
                     }
                     {
@@ -426,10 +463,11 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
         },
         &state);
 
-    const guint flush = g_timeout_add(20, [](gpointer data) -> gboolean {
+    GSource* flush = g_timeout_source_new(20);
+    g_source_set_callback(flush, [](gpointer data) -> gboolean {
         auto* state = static_cast<LoopState*>(data);
         if (state->self->stop_) {
-            g_main_loop_quit(state->loop);
+            state->Stop();
             return G_SOURCE_REMOVE;
         }
         if (!state->started || !state->socket) return G_SOURCE_CONTINUE;
@@ -445,21 +483,27 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
             soup_websocket_connection_send_binary(state->socket, frame.data(), frame.size());
             if (chunk.is_last && !state->finishing) {
                 state->finishing = true;
+                state->SetTimeout(kSessionFinishTimeoutSeconds,
+                                  "VoiceStick Cloud did not return a final transcript in time.");
                 auto finish = AsrProtocol::MakeFinishSessionFrame(
                     state->self->config_, session_id, state->self->session_options_);
                 soup_websocket_connection_send_binary(state->socket, finish.data(), finish.size());
             }
         }
         return G_SOURCE_CONTINUE;
-    }, &state);
+    }, &state, nullptr);
+    g_source_attach(flush, context);
 
     g_main_loop_run(loop);
-    state.ClearCloudTextTimeout();
-    g_source_remove(flush);
+    state.ClearTimeout();
+    g_source_destroy(flush);
+    g_source_unref(flush);
     if (state.socket) {
+        g_signal_handlers_disconnect_by_data(state.socket, &state);
         soup_websocket_connection_close(state.socket, SOUP_WEBSOCKET_CLOSE_NORMAL, nullptr);
         g_object_unref(state.socket);
     }
+    g_object_unref(state.connect_request);
     g_object_unref(message);
     g_object_unref(session);
     {

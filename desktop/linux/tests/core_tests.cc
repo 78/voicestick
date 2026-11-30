@@ -5,6 +5,8 @@
 #include "ogg_opus_muxer.h"
 #include "voice_stick_coordinator.h"
 
+#include <glib.h>
+
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -660,6 +662,12 @@ void TestCoordinatorCancelsShortPrimaryPress() {
     assert(ui.hide_overlay_count == 1);
     assert(HasDisplayScene(*ble_ptr, "recording", "5A74"));
     assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
+
+    asr_ptr->cancelled = false;
+    ble_ptr->on_audio_frame("5A74", start);
+    ble_ptr->on_button_event("5A74", "primary", false, start.timestamp_ms - 1);
+    assert(asr_ptr->cancelled);
+    assert(!asr_ptr->started);
 }
 
 void TestCoordinatorPrimaryDuringFinalizingRefreshesThinking() {
@@ -691,6 +699,56 @@ void TestCoordinatorPrimaryDuringFinalizingRefreshesThinking() {
     assert(ble_ptr->sent_displays.size() == before + 1);
     assert(ble_ptr->sent_displays.back().scene == "busy");
     assert(ble_ptr->sent_displays.back().device_id == std::optional<std::string>("5A74"));
+}
+
+void TestCoordinatorRecoversWhenAudioEndIsMissing() {
+    for (const auto mode : {InteractionMode::kHoldToTalk, InteractionMode::kClickToTalk}) {
+        auto config = AppConfig::Defaults();
+        config.interaction_mode = mode;
+        auto ble = std::make_unique<FakeBleCentral>();
+        auto* ble_ptr = ble.get();
+        auto asr = std::make_unique<FakeAsrClient>();
+        auto* asr_ptr = asr.get();
+        FakeUi ui;
+        FakeInputInjector input;
+        VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+        coordinator.Start();
+
+        auto* context = g_main_context_default();
+        assert(g_main_context_acquire(context));
+        auto start = AudioStartFrame(1, 0);
+        start.timestamp_ms = 1000;
+        auto audio = AudioDataFrame(1, 1);
+        audio.timestamp_ms = 1600;
+        ble_ptr->on_button_event("5A74", "primary", true, 1000);
+        ble_ptr->on_audio_frame("5A74", start);
+        if (mode == InteractionMode::kClickToTalk) {
+            ble_ptr->on_button_event("5A74", "primary", false, 1010);
+        }
+        ble_ptr->on_audio_frame("5A74", audio);
+        assert(asr_ptr->started);
+        assert(!asr_ptr->last_chunk_was_final);
+        ble_ptr->on_button_event("5A74", "primary", mode == InteractionMode::kClickToTalk, 1700);
+        assert(ui.statuses.back() == "Processing");
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!asr_ptr->last_chunk_was_final && std::chrono::steady_clock::now() < deadline) {
+            g_main_context_iteration(context, FALSE);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        g_main_context_release(context);
+        assert(asr_ptr->last_chunk_was_final);
+        const auto sent_chunks = asr_ptr->sent_chunks;
+        ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+        assert(asr_ptr->sent_chunks == sent_chunks);
+
+        asr_ptr->on_error("ASR timeout", "");
+        assert(!ui.errors.empty());
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
+        assert(ui.show_listening_count == 2);
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 4));
+        assert(ui.show_listening_count == 3);
+    }
 }
 
 void TestCoordinatorSecondaryCancelsFinalizing() {
@@ -1340,6 +1398,7 @@ int main() {
     TestCoordinatorRequiresInputProtocolOnEachConnection();
     TestCoordinatorCancelsShortPrimaryPress();
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
+    TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
     TestCoordinatorPrimaryPausesPendingConfirmation();

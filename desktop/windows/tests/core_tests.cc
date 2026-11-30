@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <set>
@@ -123,6 +124,7 @@ public:
     }
     void SendOggOpusChunk(std::span<const std::uint8_t>, bool is_last) override {
         ++sent_chunks;
+        if (is_last) ++final_chunk_count;
         last_chunk_was_final = is_last;
     }
     void Cancel() override {
@@ -137,6 +139,7 @@ public:
     bool started = false;
     bool cancelled = false;
     int sent_chunks = 0;
+    int final_chunk_count = 0;
     bool last_chunk_was_final = false;
     AsrSessionOptions last_options;
 };
@@ -261,27 +264,30 @@ public:
     bool pasted_enter = false;
 };
 
-AudioStreamFrame AudioStartFrame(std::uint16_t stream_id = 1, std::uint32_t seq = 0) {
+AudioStreamFrame AudioStartFrame(std::uint16_t stream_id = 1, std::uint32_t seq = 0,
+                                 std::uint32_t timestamp_ms = 0) {
     AudioStreamFrame frame;
     frame.stream_id = stream_id;
     frame.seq = seq;
+    frame.timestamp_ms = timestamp_ms;
     frame.flags = 0x01;
     return frame;
 }
 
-AudioStreamFrame AudioDataFrame(std::uint16_t stream_id, std::uint32_t seq, bool is_end = false) {
+AudioStreamFrame AudioDataFrame(std::uint16_t stream_id, std::uint32_t seq, std::uint32_t timestamp_ms = 60) {
     AudioStreamFrame frame;
     frame.stream_id = stream_id;
     frame.seq = seq;
-    frame.flags = is_end ? 0x02 : 0;
+    frame.timestamp_ms = timestamp_ms;
     frame.payload = {1, 2, 3, 4};
     return frame;
 }
 
-AudioStreamFrame EmptyEndFrame(std::uint16_t stream_id, std::uint32_t seq) {
+AudioStreamFrame EmptyEndFrame(std::uint16_t stream_id, std::uint32_t seq, std::uint32_t timestamp_ms) {
     AudioStreamFrame frame;
     frame.stream_id = stream_id;
     frame.seq = seq;
+    frame.timestamp_ms = timestamp_ms;
     frame.flags = 0x02;
     return frame;
 }
@@ -783,8 +789,11 @@ void TestCoordinatorCancelsShortPrimaryPress() {
     coordinator.Start();
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 499));
 
+    assert(!asr_ptr->started);
     assert(asr_ptr->cancelled);
     assert(ui.show_listening_count == 1);
     assert(ui.hide_overlay_count == 1);
@@ -804,8 +813,7 @@ void TestCoordinatorPrimaryDuringFinalizingRefreshesThinking() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
     assert(asr_ptr->started);
     assert(asr_ptr->last_chunk_was_final);
 
@@ -815,6 +823,49 @@ void TestCoordinatorPrimaryDuringFinalizingRefreshesThinking() {
     assert(ble_ptr->sent_displays.size() == before + 1);
     assert(ble_ptr->sent_displays.back().scene == "busy");
     assert(ble_ptr->sent_displays.back().device_id == std::optional<std::string>("5A74"));
+}
+
+void TestCoordinatorRecoversWhenAudioEndIsMissing() {
+    for (const auto mode : {InteractionMode::kHoldToTalk, InteractionMode::kClickToTalk}) {
+        auto config = AppConfig::Defaults();
+        config.interaction_mode = mode;
+        auto ble = std::make_unique<FakeBleCentral>();
+        auto* ble_ptr = ble.get();
+        auto asr = std::make_unique<FakeAsrClient>();
+        auto* asr_ptr = asr.get();
+        FakeUi ui;
+        FakeInputInjector input;
+        auto posted = std::make_shared<std::promise<std::function<void()>>>();
+        auto pending = posted->get_future();
+        VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input, {},
+            [posted](std::function<void()> action) { posted->set_value(std::move(action)); });
+        coordinator.Start();
+
+        ble_ptr->on_button_event("5A74", "primary", true, 1000);
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, 1000));
+        if (mode == InteractionMode::kClickToTalk) {
+            ble_ptr->on_button_event("5A74", "primary", false, 1010);
+        }
+        ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, 1600));
+        assert(asr_ptr->started);
+        assert(!asr_ptr->last_chunk_was_final);
+        ble_ptr->on_button_event("5A74", "primary", mode == InteractionMode::kClickToTalk, 1700);
+        assert(ui.statuses.back() == "Processing");
+
+        if (pending.wait_for(std::chrono::seconds(4)) != std::future_status::ready) std::abort();
+        pending.get()();
+        assert(asr_ptr->last_chunk_was_final);
+        const auto sent_chunks = asr_ptr->sent_chunks;
+        ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 1760));
+        assert(asr_ptr->sent_chunks == sent_chunks);
+
+        asr_ptr->on_error("ASR timeout", "");
+        assert(!ui.errors.empty());
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
+        assert(ui.show_listening_count == 2);
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 4));
+        assert(ui.show_listening_count == 3);
+    }
 }
 
 void TestCoordinatorSecondaryCancelsFinalizing() {
@@ -829,8 +880,7 @@ void TestCoordinatorSecondaryCancelsFinalizing() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
 
     ble_ptr->on_button_event("5A74", "secondary", true, 1000);
     ble_ptr->on_button_event("5A74", "secondary", false, 1100);
@@ -850,16 +900,72 @@ void TestCoordinatorAcceptsAudioFramesUntilEnd() {
     VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::move(asr), &ui, &input);
     coordinator.Start();
 
-    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 2));
+    constexpr std::uint32_t start = UINT32_MAX - 200;
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, start));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, start + 60));
+    assert(!asr_ptr->started);
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 2, start + 540));
     assert(asr_ptr->started);
     assert(!asr_ptr->last_chunk_was_final);
 
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 3));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 3, start + 600));
     assert(asr_ptr->sent_chunks >= 3);
     assert(asr_ptr->last_chunk_was_final);
+}
+
+void TestCoordinatorPreservesRecordingAcrossDeviceDisconnect() {
+    enum class Phase { kRecording, kWaitingForEnd, kFinalizing, kCountdown };
+    for (const auto phase : {Phase::kRecording, Phase::kWaitingForEnd, Phase::kFinalizing, Phase::kCountdown}) {
+        auto config = AppConfig::Defaults();
+        config.send_confirmation_ms = phase == Phase::kCountdown ? 1000 : 0;
+        const OutputProfile profile{OutputTarget::kFocusedApp, TextTransform::kTranslate, "ja"};
+        config.device_output_profiles["5A74"] = profile;
+        auto ble = std::make_unique<FakeBleCentral>();
+        auto* ble_ptr = ble.get();
+        auto asr = std::make_unique<FakeAsrClient>();
+        auto* asr_ptr = asr.get();
+        FakeUi ui;
+        FakeInputInjector input;
+        VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+        coordinator.Start();
+        ble_ptr->connected_device_ids.insert("5A74");
+
+        ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, 1000));
+        ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, 1060));
+        if (phase == Phase::kWaitingForEnd) {
+            ble_ptr->on_button_event("5A74", "primary", false, 1600);
+            assert(!asr_ptr->started);
+        } else {
+            ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 2, 1540));
+            assert(asr_ptr->started);
+        }
+        if (phase == Phase::kFinalizing || phase == Phase::kCountdown) {
+            ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 3, 1600));
+        }
+        if (phase == Phase::kCountdown) {
+            asr_ptr->on_final({"preserved text", true});
+            assert(ui.final_countdowns == std::vector<std::string>{"preserved text"});
+        }
+
+        ble_ptr->connected_device_ids.clear();
+        ble_ptr->on_connection_change({});
+        ble_ptr->on_connection_change({});
+        assert(asr_ptr->final_chunk_count == 1);
+        assert(!asr_ptr->cancelled);
+        assert(asr_ptr->last_options.cloud_text_profile == profile);
+
+        if (phase == Phase::kCountdown) {
+            ui.final_countdown_completion();
+        } else {
+            assert(ui.statuses.back() == "Processing");
+            asr_ptr->on_final({"preserved text", true});
+            assert(ui.final_countdowns.empty());
+        }
+        assert(ui.paused_finals == std::vector<std::string>{"preserved text"});
+        assert(input.pasted_text.empty());
+        coordinator.ConfirmPendingPaste();
+        assert(input.pasted_text == "preserved text");
+    }
 }
 
 void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
@@ -876,8 +982,7 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
     asr_ptr->on_final({"hello"});
 
     // Entering pending confirmation stops audio_in so primary button pauses instead of recording.
@@ -938,8 +1043,7 @@ void TestCoordinatorCloudOutputWithManualAndImmediateConfirmation() {
     const auto transcribe = [&](std::string text) {
         ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
         ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(520));
-        ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+        ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
         assert(asr_ptr->last_options.cloud_text_profile == config.default_output_profile);
         asr_ptr->on_final({std::move(text), true});
     };
@@ -1001,16 +1105,16 @@ void TestCoordinatorSubtitleOutputSkipsPaste() {
         });
     coordinator.Start();
 
-    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    constexpr std::uint32_t start = UINT32_MAX - 200;
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, start));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, start + 60));
     assert(subtitle_asr_ptr != nullptr);
     assert(!subtitle_asr_ptr->started);
     subtitle_asr_ptr->on_partial("early subtitle");
     assert(!ui.partials.empty());
     assert(ui.partials.back() == "early subtitle");
     assert(ble_ptr->sent_displays.back().text != "early subtitle");
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, start + 600));
     assert(subtitle_asr_ptr->started);
     assert(subtitle_asr_ptr->last_options.show_utterances);
     assert(subtitle_asr_ptr->last_options.result_type == AsrResultType::kSingle);
@@ -1052,8 +1156,7 @@ void TestCoordinatorSubtitleFinalDoesNotBlockNextSession() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
     assert(subtitle_asrs.size() == 1);
     assert(subtitle_asrs[0]->started);
     assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
@@ -1099,7 +1202,7 @@ void TestCoordinatorShortSubtitleEndReturnsReady() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     assert(ble_ptr->sent_displays.back().scene == "recording");
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 1));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 1, 110));
 
     assert(ui.hide_overlay_count > 0);
     assert(!ui.statuses.empty());
@@ -1124,8 +1227,7 @@ void TestCoordinatorMainPartialSentToDeviceOnlyAfterFinalAudio() {
     assert(ble_ptr->sent_displays.back().text != "early");
 
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
     asr_ptr->on_partial("late");
 
     assert(ble_ptr->sent_displays.back().scene == "busy");
@@ -1146,8 +1248,7 @@ void TestCoordinatorShowsDetailedAsrStartError() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
 
     assert(!ui.errors.empty());
     assert(ui.errors.back() == "Missing ASR API key");
@@ -1166,12 +1267,11 @@ void TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError() {
     ble_ptr->connected_device_ids.insert("5A74");
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, 600));
     asr_ptr->on_partial("already recognized");
     asr_ptr->on_error("ASR timeout", "already recognized");
     asr_ptr->on_partial("late update");
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
 
     assert(asr_ptr->cancelled);
     assert(ui.partials == std::vector<std::string>{"already recognized"});
@@ -1191,9 +1291,8 @@ void TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError() {
     assert(input.pasted_text == "already recognized");
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 4));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 5));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 4, 600));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 5, 660));
     asr_ptr->on_error("ASR timeout", "discard this partial");
     assert(ui.paused_finals.back() == "discard this partial");
 
@@ -1217,8 +1316,7 @@ void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
 
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
     asr_ptr->on_error("ASR 44002: VoiceStick Cloud API key is invalid.", {});
     asr_ptr->on_upgrade_url("https://example.test/upgrade",
                             "ASR 44002: VoiceStick Cloud API key is invalid.");
@@ -1245,8 +1343,10 @@ int main() {
     TestCoordinatorRequiresInputProtocolOnEachConnection();
     TestCoordinatorCancelsShortPrimaryPress();
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
+    TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
+    TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();
     TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation();
     TestCoordinatorCloudOutputWithManualAndImmediateConfirmation();
     TestCoordinatorOtherDeviceDuringRecordingGetsReady();

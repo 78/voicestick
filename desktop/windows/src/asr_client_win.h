@@ -56,6 +56,7 @@ private:
     bool SendStartSession();
     void CancelReusableSession();
     void ShutdownReusableConnection();
+    void CloseReusableWebSocketLocked();
     void RunReusableWebSocket();
     void FlushQueuedAudioChunks();
     void ReceiveOneReusable(HINTERNET websocket, ByteVector* message);
@@ -69,7 +70,7 @@ private:
     std::string SendOpenAIAudioLocked(std::span<const std::uint8_t> data, bool is_last);
     static bool SendTextFrame(HINTERNET websocket, std::string_view json);
     bool UsesOpenAI() const { return config_.asr_provider == AsrProvider::kOpenAI; }
-    void HandleReusableResponse(std::span<const std::uint8_t> data, HINTERNET websocket);
+    void HandleReusableResponse(std::span<const std::uint8_t> data);
     void SendReusableAudio(std::span<const std::uint8_t> data, bool is_last);
     void FinishReusableSessionIfNeeded();
     void FailReusableSession(const std::string& message, std::optional<std::string> upgrade_url = {},

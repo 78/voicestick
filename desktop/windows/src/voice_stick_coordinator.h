@@ -217,10 +217,27 @@ private:
         bool IsIdle() const { return kind == PendingPasteKind::kIdle; }
     };
 
+    struct CaptureClock {
+        explicit CaptureClock(std::uint32_t start_timestamp_ms = 0) : start_timestamp_ms_(start_timestamp_ms) {}
+
+        void Observe(std::uint32_t timestamp_ms);
+        void Stop(std::optional<std::uint32_t> timestamp_ms);
+        double Duration() const { return duration_; }
+        double DurationWithoutEnd() const;
+
+    private:
+        double ElapsedAt(std::uint32_t timestamp_ms) const;
+
+        std::uint32_t start_timestamp_ms_;
+        std::chrono::steady_clock::time_point host_start_ = std::chrono::steady_clock::now();
+        double duration_ = 0;
+        std::optional<double> duration_at_stop_;
+    };
+
     struct SubtitleCycle {
         std::string device_id;
         std::uint32_t session_id = 0;
-        std::chrono::steady_clock::time_point started_at;
+        CaptureClock capture_clock;
         std::unique_ptr<AsrClient> asr;
         OggOpusMuxer ogg_muxer{16000, 1};
         DebugAudioRecorder debug_audio_recorder{false, {}};
@@ -244,21 +261,23 @@ private:
     void HandleButtonEvent(const std::string& device_id, const std::string& button,
                            bool is_down, std::uint32_t timestamp_ms);
     void HandleSecondaryButtonClick(const std::string& device_id);
-    void HandlePrimaryButtonDown(std::optional<std::uint32_t> session_id, const std::string& device_id);
-    void HandlePrimaryButtonUp(std::uint32_t session_id, const std::string& device_id);
+    void HandlePrimaryButtonDown(std::uint32_t session_id, const std::string& device_id,
+                                 std::uint32_t start_timestamp_ms);
+    void HandleCaptureStop(std::uint32_t session_id, const std::string& device_id,
+                           std::string_view reason, std::optional<std::uint32_t> timestamp_ms = {});
     void HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id);
     void HandleImuFrame(const ImuStreamFrame& frame, const std::string& device_id);
     void HandleStreamClosed(const std::string& device_id, std::uint16_t stream_id, const std::string& reason);
     void StartShakeConfirmation(const std::string& device_id);
     void StopShakeConfirmation();
-    void HandleSubtitlePrimaryButtonDown(std::optional<std::uint32_t> session_id, const std::string& device_id);
-    void HandleSubtitlePrimaryButtonUp(const std::string& device_id);
+    void HandleSubtitlePrimaryButtonDown(std::uint32_t session_id, const std::string& device_id,
+                                         std::uint32_t start_timestamp_ms);
     void HandleSubtitleAudioFrame(const AudioStreamFrame& frame, std::uint32_t utterance_id, const std::string& device_id);
     void BeginWaitingForSubtitleAudioEnd(SubtitleCycle* cycle, std::string_view reason);
     void ScheduleSubtitleAudioEndTimeout(const std::string& device_id, std::uint32_t session_id);
     void CancelSubtitleAudioEndTimeout(SubtitleCycle* cycle);
     void FinishSubtitleAudioInput(SubtitleCycle* cycle);
-    void SendSubtitleFinalOggChunkIfNeeded(const std::string& device_id, std::uint32_t session_id);
+    void SendSubtitleFinalOggChunkIfNeeded(const std::string& device_id, std::uint32_t session_id, double duration);
     void SendOrBufferSubtitleOggChunk(SubtitleCycle* cycle, const ByteVector& chunk,
                                       bool is_last, bool can_start_asr);
     bool StartSubtitleAsrAndFlushBufferedChunks(SubtitleCycle* cycle, bool last_chunk_is_final);
@@ -268,7 +287,7 @@ private:
                                           const AsrFinalResult& result);
     void FinishSubtitleCycleWithError(const std::string& device_id, std::uint32_t session_id,
                                       const std::string& message);
-    void CancelSubtitleCycle(const std::string& device_id, std::string_view reason);
+    void CancelSubtitleCycle(const std::string& device_id, std::uint32_t session_id, std::string_view reason);
     void FinishSubtitleCycle(const std::string& device_id, std::uint32_t session_id, bool hide_overlay);
     bool ShouldHideOverlayForFinishedSubtitleCycle(const std::string& device_id, std::uint32_t session_id) const;
     bool CanUpdateOverlayForSubtitleCycle(const std::string& device_id, std::uint32_t session_id) const;
@@ -304,7 +323,7 @@ private:
     bool HandleFrontButtonDuringPendingPaste(const std::string& device_id);
     void CancelPendingPaste(const std::string& device_id);
     void CancelRecognitionInProgress();
-    void CancelActiveCycleIfDeviceDisconnected();
+    void HandleDisconnectedCaptures();
     void FinishRecognitionCycle();
     using FirmwareFeedCompletion = std::function<void(const FirmwareManifest*, std::string_view)>;
     void CheckFirmwareFeed(std::string_view hardware, bool force, FirmwareFeedCompletion completion = {});
@@ -324,7 +343,6 @@ private:
     OverlayThemeColor ThemeColorForDevice(const std::string& device_id) const;
     bool ShouldUseDefiniteSegments(const OutputProfile& profile) const;
     AsrSessionOptions SessionOptions(const OutputProfile& profile) const;
-    double CurrentRecordingDurationSeconds() const;
 
     AppConfig config_;
     std::shared_ptr<BleCentral> ble_;
@@ -340,13 +358,14 @@ private:
     SessionState session_state_ = SessionState::kReady;
     std::optional<std::uint32_t> active_session_id_;
     std::optional<std::string> active_device_id_;
-    std::chrono::steady_clock::time_point active_session_started_at_;
+    CaptureClock capture_clock_;
     int received_audio_frames_ = 0;
     std::optional<std::uint32_t> last_audio_seq_;
     std::vector<ByteVector> buffered_ogg_chunks_;
     bool asr_started_ = false;
     bool sent_final_audio_chunk_ = false;
     bool pasted_final_text_ = false;
+    bool requires_manual_confirmation_after_disconnect_ = false;
     std::atomic_bool waiting_for_audio_end_{false};
     std::atomic_uint64_t audio_end_wait_generation_{0};
     PendingPasteState pending_paste_state_;

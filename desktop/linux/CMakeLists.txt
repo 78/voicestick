@@ -37,6 +37,7 @@ add_library(voicestick_core
     src/log.cc
     src/ogg_crc.cc
     src/ogg_opus_muxer.cc
+    src/ui_dispatch.cc
     src/voice_stick_coordinator.cc
 )
 
@@ -50,7 +51,6 @@ add_executable(VoiceStickApp
     src/main.cc
     src/gtk4_app.cc
     src/status_item_sni.cc
-    src/ui_dispatch.cc
     src/asr_client_linux.cc
     src/opus_pcm_decoder.cc
     src/openai_realtime_asr_client_linux.cc

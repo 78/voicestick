@@ -17,15 +17,15 @@ final class VoiceStickCoordinator {
 
     private enum MainInputState {
         case ready
-        case recording(sessionID: UInt32, peripheralID: UUID, startedAt: Date)
-        case finalizing(sessionID: UInt32, peripheralID: UUID, startedAt: Date?)
+        case recording(sessionID: UInt32, peripheralID: UUID)
+        case finalizing(sessionID: UInt32, peripheralID: UUID)
         case pendingConfirmation(peripheralID: UUID)
         case pausedConfirmation(peripheralID: UUID?)
         case error(peripheralID: UUID?)
 
         var sessionID: UInt32? {
             switch self {
-            case .recording(let sessionID, _, _), .finalizing(let sessionID, _, _):
+            case .recording(let sessionID, _), .finalizing(let sessionID, _):
                 return sessionID
             case .ready, .pendingConfirmation, .pausedConfirmation, .error:
                 return nil
@@ -34,24 +34,13 @@ final class VoiceStickCoordinator {
 
         var peripheralID: UUID? {
             switch self {
-            case .recording(_, let peripheralID, _),
-                 .finalizing(_, let peripheralID, _),
+            case .recording(_, let peripheralID),
+                 .finalizing(_, let peripheralID),
                  .pendingConfirmation(let peripheralID):
                 return peripheralID
             case .pausedConfirmation(let peripheralID), .error(let peripheralID):
                 return peripheralID
             case .ready:
-                return nil
-            }
-        }
-
-        var startedAt: Date? {
-            switch self {
-            case .recording(_, _, let startedAt):
-                return startedAt
-            case .finalizing(_, _, let startedAt):
-                return startedAt
-            case .ready, .pendingConfirmation, .pausedConfirmation, .error:
                 return nil
             }
         }
@@ -78,14 +67,43 @@ final class VoiceStickCoordinator {
         }
     }
 
+    private struct CaptureClock {
+        let startTimestampMs: UInt32
+        private let hostStart = ProcessInfo.processInfo.systemUptime
+        private(set) var duration: TimeInterval = 0
+        private var durationAtStop: TimeInterval?
+
+        init(startTimestampMs: UInt32) {
+            self.startTimestampMs = startTimestampMs
+        }
+
+        mutating func observe(_ timestampMs: UInt32) {
+            duration = max(duration, elapsed(at: timestampMs))
+        }
+
+        mutating func stop(at timestampMs: UInt32?) {
+            guard durationAtStop == nil else { return }
+            durationAtStop = timestampMs.map { max(duration, elapsed(at: $0)) } ?? durationWithoutEnd
+        }
+
+        var durationWithoutEnd: TimeInterval {
+            max(duration, durationAtStop ?? (ProcessInfo.processInfo.systemUptime - hostStart))
+        }
+
+        private func elapsed(at timestampMs: UInt32) -> TimeInterval {
+            // The device clock wraps. An event stamped before START yields a negative interval.
+            TimeInterval(Int32(bitPattern: timestampMs &- startTimestampMs)) / 1_000
+        }
+    }
+
     private final class SubtitleCycle {
         let peripheralID: UUID
         let deviceID: String?
         let sessionID: UInt32
-        let startedAt: Date
+        var captureClock: CaptureClock
         let oggMuxer = OggOpusMuxer(sampleRate: 16_000, channels: 1)
         let debugAudioRecorder: DebugAudioRecorder
-        var asr: any ASRClient
+        let asr: any ASRClient
         var receivedAudioFrames = 0
         var bufferedOggChunks: [Data] = []
         var asrStarted = false
@@ -94,20 +112,19 @@ final class VoiceStickCoordinator {
         var waitingForAudioEnd = false
         var audioEndTimeoutTimer: Timer?
 
-        init(peripheralID: UUID, deviceID: String?, sessionID: UInt32, config: AppConfig) {
+        init(
+            peripheralID: UUID, deviceID: String?, sessionID: UInt32,
+            startTimestampMs: UInt32, config: AppConfig, asr: any ASRClient
+        ) {
             self.peripheralID = peripheralID
             self.deviceID = deviceID
             self.sessionID = sessionID
-            self.startedAt = Date()
-            self.asr = VoiceStickCoordinator.makeASRClient(config: config)
+            self.captureClock = CaptureClock(startTimestampMs: startTimestampMs)
+            self.asr = asr
             self.debugAudioRecorder = DebugAudioRecorder(
                 enabled: config.debugAudioCache,
                 directory: config.debugAudioDirectory
             )
-        }
-
-        var duration: TimeInterval {
-            Date().timeIntervalSince(startedAt)
         }
 
         deinit {
@@ -123,6 +140,7 @@ final class VoiceStickCoordinator {
     private var config: AppConfig
     private let statusController: StatusController
     private let ble: BleCentral
+    private let asrFactory: (AppConfig) -> any ASRClient
     private var asr: any ASRClient
     private var textClient: LLMTextClient
     private let subtitleController = SubtitleController()
@@ -147,10 +165,14 @@ final class VoiceStickCoordinator {
             if mainInputState.isBusy {
                 secondaryButtonClicks.cancelAll()
             } else {
+                recordingDeviceID = nil
                 scheduleFirmwareUpdatePrompt()
             }
         }
     }
+    private var recordingDeviceID: String?
+    private var captureClock: CaptureClock?
+    private var requiresManualConfirmationAfterDisconnect = false
     private var receivedAudioFrames = 0
     private var bufferedOggChunks: [Data] = []
     private var asrStarted = false
@@ -215,17 +237,23 @@ final class VoiceStickCoordinator {
     var onFirmwareAvailabilityChanged: (() -> Void)?
     var onToggleTranslationMode: ((String) -> Void)?
 
-    init(config: AppConfig, statusController: StatusController) {
+    init(
+        config: AppConfig,
+        statusController: StatusController,
+        asrFactory: @escaping (AppConfig) -> any ASRClient = VoiceStickCoordinator.makeASRClient
+    ) {
         self.config = config
         self.statusController = statusController
         self.pairedDeviceIDs = config.pairedDeviceIDs
         self.ble = BleCentral(pairedDeviceIDs: config.pairedDeviceIDs)
-        self.asr = Self.makeASRClient(config: config)
+        self.asrFactory = asrFactory
+        self.asr = asrFactory(config)
         self.textClient = LLMTextClient(config: config)
         self.debugAudioRecorder = DebugAudioRecorder(
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
         )
+        configureASRCallbacks()
     }
 
     private lazy var motionWebBridge = MotionWebBridge(ble: ble)
@@ -260,26 +288,7 @@ final class VoiceStickCoordinator {
             self?.handleImuFrame(frame, from: id)
         }
         ble.onConnectionChange = { [weak self] connectedDevices in
-            guard let self else { return }
-            self.secondaryButtonClicks.removeDisconnected(isConnected: self.ble.isConnected)
-            self.buttonPresses = self.buttonPresses.filter { self.ble.isConnected($0.key) }
-            self.activeCaptureUtterance = self.activeCaptureUtterance.filter { self.ble.isConnected($0.key) }
-            if let shakeID = self.shakePeripheralID, !self.ble.isConnected(shakeID) {
-                self.stopShakeConfirmation()
-            }
-            self.statusController.setConnectedDevices(connectedDevices)
-            self.firmwareReportingPeripherals = self.firmwareReportingPeripherals.filter {
-                self.ble.isConnected($0.value)
-            }
-            self.shownFirmwareRequirements = self.shownFirmwareRequirements.filter(self.ble.isConnected)
-            self.cancelActiveCycleIfDeviceDisconnected()
-            self.refreshFirmwareAvailability()
-            self.refreshConfirmationShortcuts()
-            if case .pausedConfirmation = self.mainInputState {
-                self.statusController.setStatus("Awaiting confirmation")
-            } else {
-                self.statusController.setStatus(self.pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
-            }
+            self?.handleConnectionChange(connectedDevices)
         }
 
         ble.onDeviceInfo = { [weak self] peripheralID, info in
@@ -342,17 +351,36 @@ final class VoiceStickCoordinator {
             guard let self else { return }
             NSLog("BLE stream closed id=\(streamID) reason=\(reason) dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
             if self.activeCaptureUtterance.removeValue(forKey: peripheralID) != nil {
-                self.handlePrimaryButtonUp(peripheralID: peripheralID)
+                self.handleCaptureStop(peripheralID: peripheralID, reason: "stream_closed")
             }
             if self.shakePeripheralID == peripheralID && reason != "ota" {
                 self.stopShakeConfirmation()
             }
         }
 
-        configureASRCallbacks()
         ble.start()
         checkFirmwareUpdatesIfNeeded(force: false)
         startFirmwareManifestRefreshTimer()
+    }
+
+    func handleConnectionChange(_ connectedDevices: [ConnectedVoiceStickDevice]) {
+        secondaryButtonClicks.removeDisconnected(isConnected: ble.isConnected)
+        buttonPresses = buttonPresses.filter { ble.isConnected($0.key) }
+        activeCaptureUtterance = activeCaptureUtterance.filter { ble.isConnected($0.key) }
+        if let shakePeripheralID, !ble.isConnected(shakePeripheralID) {
+            stopShakeConfirmation()
+        }
+        statusController.setConnectedDevices(connectedDevices)
+        firmwareReportingPeripherals = firmwareReportingPeripherals.filter { ble.isConnected($0.value) }
+        shownFirmwareRequirements = shownFirmwareRequirements.filter(ble.isConnected)
+        handleDisconnectedCaptures()
+        refreshFirmwareAvailability()
+        refreshConfirmationShortcuts()
+        if case .pausedConfirmation = mainInputState {
+            statusController.setStatus("Awaiting confirmation")
+        } else if !mainInputState.isBusy {
+            statusController.setStatus(pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
+        }
     }
 
     deinit {
@@ -398,7 +426,7 @@ final class VoiceStickCoordinator {
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
         )
-        asr = Self.makeASRClient(config: config)
+        asr = asrFactory(config)
         textClient = LLMTextClient(config: config)
         configureASRCallbacks()
 
@@ -682,11 +710,19 @@ final class VoiceStickCoordinator {
         }
         if webOwnsButton { return }
 
+        let timestampMs = UInt32(truncatingIfNeeded: button.timestampMs)
         switch (button.id, button.action) {
         case ("primary", .down):
-            if !handleFrontButtonDuringPendingPaste(peripheralID: peripheralID),
-               mainInputState.isFinalizing, activePeripheralID == peripheralID {
+            if handleFrontButtonDuringPendingPaste(peripheralID: peripheralID) { return }
+            if config.interactionMode == .clickToTalk, activeCaptureUtterance[peripheralID] != nil {
+                handleCaptureStop(peripheralID: peripheralID, reason: "button_toggle", timestampMs: timestampMs)
+            }
+            if mainInputState.isFinalizing, activePeripheralID == peripheralID {
                 sendDisplayState("thinking", to: peripheralID)
+            }
+        case ("primary", .up):
+            if config.interactionMode == .holdToTalk, activeCaptureUtterance[peripheralID] != nil {
+                handleCaptureStop(peripheralID: peripheralID, reason: "button_up", timestampMs: timestampMs)
             }
         case ("secondary", _):
             handleSecondaryButton(button, heldFor: heldFor, peripheralID: peripheralID)
@@ -715,8 +751,8 @@ final class VoiceStickCoordinator {
     }
 
     private func performSecondarySingleClick(peripheralID: UUID) {
-        if activeSubtitleSessions[peripheralID] != nil {
-            cancelSubtitleCycle(peripheralID: peripheralID, reason: "secondary_cancel")
+        if let cycle = activeSubtitleCycle(peripheralID: peripheralID) {
+            cancelSubtitleCycle(cycle, reason: "secondary_cancel")
             return
         }
         if subtitleCycles.values.contains(where: { $0.peripheralID == peripheralID }) {
@@ -726,13 +762,23 @@ final class VoiceStickCoordinator {
         cancelPendingPaste(peripheralID: peripheralID)
     }
 
-    private func handlePrimaryButtonDown(sessionID: UInt32?, peripheralID: UUID) {
+    private func handlePrimaryButtonDown(sessionID: UInt32?, peripheralID: UUID, startTimestampMs: UInt32) {
         if config.defaultOutputProfile.target == .subtitle {
-            handleSubtitlePrimaryButtonDown(sessionID: sessionID, peripheralID: peripheralID)
+            handleSubtitlePrimaryButtonDown(
+                sessionID: sessionID, peripheralID: peripheralID, startTimestampMs: startTimestampMs
+            )
             return
         }
         if handleFrontButtonDuringPendingPaste(peripheralID: peripheralID) {
             return
+        }
+        if isShowingASRError {
+            recoverFromASRError()
+        }
+        if mainInputState.isRecording, activePeripheralID == peripheralID {
+            // A new audio START confirms that the device stopped the previous capture.
+            NSLog("New audio START supersedes an unfinished capture")
+            cancelRecognitionInProgress()
         }
         if mainInputState.isBusy {
             if activePeripheralID != peripheralID {
@@ -749,7 +795,9 @@ final class VoiceStickCoordinator {
             return
         }
 
-        mainInputState = .recording(sessionID: sessionID, peripheralID: peripheralID, startedAt: Date())
+        recordingDeviceID = deviceID(for: peripheralID)
+        captureClock = CaptureClock(startTimestampMs: startTimestampMs)
+        mainInputState = .recording(sessionID: sessionID, peripheralID: peripheralID)
         receivedAudioFrames = 0
         bufferedOggChunks.removeAll(keepingCapacity: true)
         asrStarted = false
@@ -758,37 +806,34 @@ final class VoiceStickCoordinator {
         pendingPasteState = .idle
         isShowingASRError = false
         oggMuxer.reset()
-        debugAudioRecorder.start(deviceID: deviceID(for: peripheralID), sessionID: sessionID)
-        statusController.showListening(deviceID: deviceID(for: peripheralID))
+        debugAudioRecorder.start(deviceID: recordingDeviceID, sessionID: sessionID)
+        statusController.showListening(deviceID: recordingDeviceID)
         sendUIStateForActiveDevice("recording")
     }
 
-    private func handlePrimaryButtonUp(peripheralID: UUID) {
+    private func handleCaptureStop(peripheralID: UUID, reason: String, timestampMs: UInt32? = nil) {
         if activeSubtitleSessions[peripheralID] != nil {
-            handleSubtitlePrimaryButtonUp(peripheralID: peripheralID)
+            handleSubtitleCaptureStop(peripheralID: peripheralID, reason: reason, timestampMs: timestampMs)
             return
         }
-        guard case .recording(_, let recordingPeripheralID, _) = mainInputState,
+        guard case .recording(_, let recordingPeripheralID) = mainInputState,
               recordingPeripheralID == peripheralID
         else {
             return
         }
-        let recordingDuration = currentRecordingDuration
-        let isValidRecording = recordingDuration >= minimumRecordingDuration
-        if !isValidRecording {
-            cancelShortRecording()
-        } else {
-            beginWaitingForAudioEnd(reason: "button_up")
-        }
+        captureClock?.stop(at: timestampMs)
+        beginWaitingForAudioEnd(reason: reason)
     }
 
-    private func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
+    func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
         if frame.isStart {
             let utteranceID = nextUtteranceID
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }
             activeCaptureUtterance[peripheralID] = utteranceID
-            handlePrimaryButtonDown(sessionID: utteranceID, peripheralID: peripheralID)
+            handlePrimaryButtonDown(
+                sessionID: utteranceID, peripheralID: peripheralID, startTimestampMs: frame.timestampMs
+            )
             if frame.payload.isEmpty && !frame.isEnd {
                 return
             }
@@ -804,11 +849,12 @@ final class VoiceStickCoordinator {
             return
         }
         guard utteranceID == activeSessionID, activePeripheralID == peripheralID else { return }
-        guard !sentFinalAudioChunk || (frame.isEnd && frame.payload.isEmpty) else { return }
+        guard !sentFinalAudioChunk else { return }
+        captureClock?.observe(frame.timestampMs)
+        let recordingDuration = captureClock?.duration ?? 0
 
         if frame.isEnd && frame.payload.isEmpty {
-            cancelAudioEndTimeout()
-            sendFinalOggChunkIfNeeded(recordingDuration: currentRecordingDuration)
+            sendFinalOggChunkIfNeeded(recordingDuration: recordingDuration)
             return
         }
 
@@ -819,12 +865,11 @@ final class VoiceStickCoordinator {
         sendOrBufferOggChunk(
             oggChunk,
             isLast: frame.isEnd,
-            canStartASR: currentRecordingDuration >= minimumRecordingDuration
+            canStartASR: recordingDuration >= minimumRecordingDuration
         )
         guard activeSessionID == utteranceID else { return }
         if frame.isEnd {
             cancelAudioEndTimeout()
-            let recordingDuration = currentRecordingDuration
             sentFinalAudioChunk = true
             if !asrStarted && recordingDuration < minimumRecordingDuration {
                 cancelShortRecording()
@@ -851,11 +896,11 @@ final class VoiceStickCoordinator {
     }
 
     private func enterFinalizingState(reason: String) {
-        guard case .recording(let sessionID, let peripheralID, let startedAt) = mainInputState else {
+        guard case .recording(let sessionID, let peripheralID) = mainInputState else {
             return
         }
         NSLog("Main input finalizing reason=\(reason)")
-        mainInputState = .finalizing(sessionID: sessionID, peripheralID: peripheralID, startedAt: startedAt)
+        mainInputState = .finalizing(sessionID: sessionID, peripheralID: peripheralID)
         statusController.setStatus("Processing")
         sendUIStateForActiveDevice("thinking")
     }
@@ -871,7 +916,7 @@ final class VoiceStickCoordinator {
                   self.activePeripheralID == peripheralID
             else { return }
             NSLog("Audio END timeout; finalizing buffered audio")
-            self.sendFinalOggChunkIfNeeded(recordingDuration: self.currentRecordingDuration)
+            self.sendFinalOggChunkIfNeeded(recordingDuration: self.captureClock?.durationWithoutEnd ?? 0)
         }
     }
 
@@ -881,7 +926,7 @@ final class VoiceStickCoordinator {
         audioEndTimeoutTimer = nil
     }
 
-    private func handleSubtitlePrimaryButtonDown(sessionID: UInt32?, peripheralID: UUID) {
+    private func handleSubtitlePrimaryButtonDown(sessionID: UInt32?, peripheralID: UUID, startTimestampMs: UInt32) {
         guard let sessionID, sessionID != 0 else {
             NSLog("Ignoring subtitle button_down with missing/zero session dev=VS-\(deviceID(for: peripheralID) ?? "unknown"); sending ready")
             sendDisplayState("ready", to: peripheralID)
@@ -894,15 +939,20 @@ final class VoiceStickCoordinator {
             NSLog("Subtitle button_down ignored dev=VS-\(deviceID ?? "unknown") session=\(sessionID)")
             return
         }
-        if let previousSessionID = activeSubtitleSessions[peripheralID] {
-            NSLog("Subtitle button_down preempt active dev=VS-\(deviceID ?? "unknown") previous=\(previousSessionID) next=\(sessionID)")
-            clearActiveSubtitleSession(peripheralID: peripheralID, sessionID: previousSessionID)
+        if let previous = activeSubtitleCycle(peripheralID: peripheralID) {
+            if previous.waitingForAudioEnd || previous.sentFinalAudioChunk {
+                clearActiveSubtitleSession(peripheralID: peripheralID, sessionID: previous.sessionID)
+            } else {
+                cancelSubtitleCycle(previous, reason: "superseded_capture")
+            }
         }
         let cycle = SubtitleCycle(
             peripheralID: peripheralID,
             deviceID: deviceID,
             sessionID: sessionID,
-            config: config
+            startTimestampMs: startTimestampMs,
+            config: config,
+            asr: asrFactory(config)
         )
         configureSubtitleASRCallbacks(for: cycle)
         subtitleCycles[SubtitleCycleKey(peripheralID: peripheralID, sessionID: sessionID)] = cycle
@@ -913,32 +963,25 @@ final class VoiceStickCoordinator {
         sendDisplayState("recording", to: peripheralID)
     }
 
-    private func handleSubtitlePrimaryButtonUp(peripheralID: UUID) {
-        guard let cycle = activeSubtitleCycle(peripheralID: peripheralID) else {
-            NSLog("Subtitle button_up ignored no active cycle dev=VS-\(deviceID(for: peripheralID) ?? "unknown")")
+    private func handleSubtitleCaptureStop(peripheralID: UUID, reason: String, timestampMs: UInt32?) {
+        guard let cycle = activeSubtitleCycle(peripheralID: peripheralID), !cycle.sentFinalAudioChunk else {
+            NSLog("Subtitle capture stop ignored no active cycle dev=VS-\(deviceID(for: peripheralID) ?? "unknown")")
             return
         }
-        let sessionID = cycle.sessionID
-        NSLog("Subtitle button_up dev=VS-\(cycle.deviceID ?? "unknown") session=\(sessionID) frames=\(cycle.receivedAudioFrames) duration=\(String(format: "%.3f", cycle.duration))")
-        if cycle.duration < minimumRecordingDuration {
-            cancelSubtitleCycle(peripheralID: peripheralID, reason: "short_recording")
-        } else if cycle.receivedAudioFrames == 0 {
-            finishSubtitleCycleWithError(
-                peripheralID: peripheralID,
-                sessionID: sessionID,
-                message: "No audio frames from device"
-            )
-        } else {
-            beginWaitingForSubtitleAudioEnd(cycle, reason: "button_up")
+        cycle.captureClock.stop(at: timestampMs)
+        beginWaitingForSubtitleAudioEnd(cycle, reason: reason)
+        if config.interactionMode == .holdToTalk {
             finishSubtitleAudioInput(cycle)
         }
     }
 
     private func handleSubtitleAudioFrame(_ frame: AudioStreamFrame, sessionID: UInt32, peripheralID: UUID) {
-        guard let cycle = subtitleCycle(peripheralID: peripheralID, sessionID: sessionID) else { return }
+        guard let cycle = subtitleCycle(peripheralID: peripheralID, sessionID: sessionID),
+              !cycle.sentFinalAudioChunk else { return }
+        cycle.captureClock.observe(frame.timestampMs)
+        let recordingDuration = cycle.captureClock.duration
         if frame.isEnd && frame.payload.isEmpty {
-            cancelSubtitleAudioEndTimeout(cycle)
-            sendSubtitleFinalOggChunkIfNeeded(peripheralID: peripheralID, sessionID: sessionID)
+            sendSubtitleFinalOggChunkIfNeeded(cycle, recordingDuration: recordingDuration)
             return
         }
         guard !frame.payload.isEmpty else { return }
@@ -948,14 +991,14 @@ final class VoiceStickCoordinator {
         sendOrBufferSubtitleOggChunk(
             oggChunk,
             isLast: frame.isEnd,
-            canStartASR: cycle.duration >= minimumRecordingDuration,
+            canStartASR: recordingDuration >= minimumRecordingDuration,
             cycle: cycle
         )
         if frame.isEnd {
             cancelSubtitleAudioEndTimeout(cycle)
             cycle.sentFinalAudioChunk = true
-            if !cycle.asrStarted && cycle.duration < minimumRecordingDuration {
-                cancelSubtitleCycle(peripheralID: peripheralID, reason: "short_recording")
+            if !cycle.asrStarted && recordingDuration < minimumRecordingDuration {
+                cancelSubtitleCycle(cycle, reason: "short_recording")
             } else if cycle.asrStarted {
                 cycle.debugAudioRecorder.finish()
                 finishSubtitleAudioInput(cycle)
@@ -995,7 +1038,7 @@ final class VoiceStickCoordinator {
                   cycle.waitingForAudioEnd
             else { return }
             NSLog("Subtitle audio END timeout VS-\(cycle.deviceID ?? "unknown"); finalizing buffered audio")
-            self.sendSubtitleFinalOggChunkIfNeeded(peripheralID: peripheralID, sessionID: sessionID)
+            self.sendSubtitleFinalOggChunkIfNeeded(cycle, recordingDuration: cycle.captureClock.durationWithoutEnd)
         }
     }
 
@@ -1005,15 +1048,15 @@ final class VoiceStickCoordinator {
         cycle.audioEndTimeoutTimer = nil
     }
 
-    private func sendSubtitleFinalOggChunkIfNeeded(peripheralID: UUID, sessionID: UInt32) {
-        guard let cycle = subtitleCycle(peripheralID: peripheralID, sessionID: sessionID),
-              !cycle.sentFinalAudioChunk
-        else { return }
+    private func sendSubtitleFinalOggChunkIfNeeded(_ cycle: SubtitleCycle, recordingDuration: TimeInterval) {
+        guard !cycle.sentFinalAudioChunk else { return }
+        let peripheralID = cycle.peripheralID
+        let sessionID = cycle.sessionID
         cycle.sentFinalAudioChunk = true
         NSLog("Subtitle audio final dev=VS-\(cycle.deviceID ?? "unknown") session=\(sessionID) frames=\(cycle.receivedAudioFrames) asr_started=\(cycle.asrStarted)")
         cancelSubtitleAudioEndTimeout(cycle)
-        if !cycle.asrStarted && cycle.duration < minimumRecordingDuration {
-            cancelSubtitleCycle(peripheralID: peripheralID, reason: "short_recording")
+        if !cycle.asrStarted && recordingDuration < minimumRecordingDuration {
+            cancelSubtitleCycle(cycle, reason: "short_recording")
             return
         }
         if cycle.receivedAudioFrames == 0 {
@@ -1034,6 +1077,9 @@ final class VoiceStickCoordinator {
     }
 
     private func finishSubtitleAudioInput(_ cycle: SubtitleCycle) {
+        guard canUpdateOverlayForSubtitleCycle(peripheralID: cycle.peripheralID, sessionID: cycle.sessionID) else {
+            return
+        }
         if config.interactionMode == .holdToTalk {
             NSLog("Subtitle audio input finished dev=VS-\(cycle.deviceID ?? "unknown") session=\(cycle.sessionID) -> device ready")
             clearActiveSubtitleSession(peripheralID: cycle.peripheralID, sessionID: cycle.sessionID)
@@ -1108,11 +1154,6 @@ final class VoiceStickCoordinator {
         sentFinalAudioChunk
     }
 
-    private var currentRecordingDuration: TimeInterval {
-        guard let activeSessionStartedAt else { return 0 }
-        return Date().timeIntervalSince(activeSessionStartedAt)
-    }
-
     private func sendOrBufferOggChunk(_ chunk: Data, isLast: Bool, canStartASR: Bool) {
         if asrStarted {
             asr.sendOggOpusChunk(chunk, isLast: isLast)
@@ -1153,12 +1194,8 @@ final class VoiceStickCoordinator {
 
     private func cancelShortRecording() {
         NSLog("Ignoring short recording under \(minimumRecordingDuration)s")
-        cancelAudioEndTimeout()
-        bufferedOggChunks.removeAll(keepingCapacity: true)
         asr.cancel()
-        asrStarted = false
-        sentFinalAudioChunk = false
-        pastedFinalText = false
+        finishRecognitionCycle()
         debugAudioRecorder.discard()
         statusController.setStatus("Ready")
         statusController.hideOverlay()
@@ -1223,7 +1260,7 @@ final class VoiceStickCoordinator {
 
     private func enterPendingConfirmation(text: String) {
         pastedFinalText = true
-        let mode = ConfirmationMode.preferred
+        let mode = requiresManualConfirmationAfterDisconnect ? .manual : ConfirmationMode.preferred
         if mode == .immediate {
             statusController.hideOverlay(deviceID: activeDeviceID)
             completePendingPaste(text: text)
@@ -1347,21 +1384,24 @@ final class VoiceStickCoordinator {
         clearActiveSubtitleSession(peripheralID: peripheralID, sessionID: sessionID)
         if !hasActiveSubtitleSession(peripheralID: peripheralID) {
             statusController.showError(message, deviceID: cycle.deviceID) { [weak self] in
-                self?.sendDisplayState("ready", to: peripheralID)
+                guard let self, !self.hasActiveSubtitleSession(peripheralID: peripheralID) else { return }
+                self.sendDisplayState("ready", to: peripheralID)
             }
         }
         subtitleCycles.removeValue(forKey: SubtitleCycleKey(peripheralID: peripheralID, sessionID: sessionID))
     }
 
-    private func cancelSubtitleCycle(peripheralID: UUID, reason: String) {
-        guard let cycle = activeSubtitleCycle(peripheralID: peripheralID) else { return }
+    private func cancelSubtitleCycle(_ cycle: SubtitleCycle, reason: String) {
+        let peripheralID = cycle.peripheralID
         NSLog("Cancel subtitle cycle VS-\(cycle.deviceID ?? "unknown") reason=\(reason)")
         cycle.asr.cancel()
         cycle.debugAudioRecorder.discard()
         cancelSubtitleAudioEndTimeout(cycle)
-        statusController.hideOverlay(deviceID: cycle.deviceID)
-        sendDisplayState("ready", to: peripheralID)
         clearActiveSubtitleSession(peripheralID: peripheralID, sessionID: cycle.sessionID)
+        if !hasActiveSubtitleSession(peripheralID: peripheralID) {
+            statusController.hideOverlay(deviceID: cycle.deviceID)
+            sendDisplayState("ready", to: peripheralID)
+        }
         subtitleCycles.removeValue(
             forKey: SubtitleCycleKey(peripheralID: peripheralID, sessionID: cycle.sessionID)
         )
@@ -1708,7 +1748,7 @@ final class VoiceStickCoordinator {
         }
     }
 
-    private func cancelActiveCycleIfDeviceDisconnected() {
+    private func handleDisconnectedCaptures() {
         let disconnectedSubtitleKeys = subtitleCycles.keys.filter { !ble.isConnected($0.peripheralID) }
         for key in disconnectedSubtitleKeys {
             guard let cycle = subtitleCycles[key] else { continue }
@@ -1719,22 +1759,28 @@ final class VoiceStickCoordinator {
             subtitleCycles.removeValue(forKey: key)
         }
         guard let activePeripheralID, !ble.isConnected(activePeripheralID) else { return }
-        if case .pausedConfirmation = mainInputState { return }
-        if waitingForAudioEnd {
-            sendFinalOggChunkIfNeeded(recordingDuration: currentRecordingDuration)
-            return
+        switch mainInputState {
+        case .recording, .finalizing:
+            requiresManualConfirmationAfterDisconnect = true
+            if !sentFinalAudioChunk {
+                NSLog("Device disconnected; finalizing buffered audio for confirmation")
+                sendFinalOggChunkIfNeeded(recordingDuration: captureClock?.durationWithoutEnd ?? 0)
+            }
+        case .pendingConfirmation:
+            if case .waitingToPaste(_, let text) = pendingPasteState {
+                enterPausedConfirmation(text: text, peripheralID: activePeripheralID)
+            }
+        case .error:
+            recoverFromASRError()
+        case .pausedConfirmation, .ready:
+            break
         }
-        asr.cancel()
-        pendingPasteState = .idle
-        mainInputState = .ready
-        debugAudioRecorder.discard()
-        finishRecognitionCycle()
-        statusController.hideOverlay()
-        subtitleController.hideAll()
     }
 
     private func finishRecognitionCycle() {
         cancelAudioEndTimeout()
+        captureClock = nil
+        requiresManualConfirmationAfterDisconnect = false
         pendingTextTransformID = nil
         asrStarted = false
         sentFinalAudioChunk = false
@@ -1917,16 +1963,12 @@ final class VoiceStickCoordinator {
         mainInputState.peripheralID
     }
 
-    private var activeSessionStartedAt: Date? {
-        mainInputState.startedAt
-    }
-
     private func sendUIStateForActiveDevice(_ state: String, text: String = "") {
         sendDisplayState(state, text: text, to: activePeripheralID)
     }
 
     private var activeDeviceID: String? {
-        activePeripheralID.flatMap { ble.deviceID(for: $0) }
+        activePeripheralID.flatMap { ble.deviceID(for: $0) ?? recordingDeviceID }
     }
 
     private func outputProfile(for deviceID: String?) -> OutputProfile {

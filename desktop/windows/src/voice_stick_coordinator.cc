@@ -105,11 +105,11 @@ void VoiceStickCoordinator::Start() {
             StopShakeConfirmation();
         }
         ui_->SetConnectedDevices(devices);
-        CancelActiveCycleIfDeviceDisconnected();
+        HandleDisconnectedCaptures();
         RefreshFirmwareAvailability();
         if (session_state_ == SessionState::kPausedConfirmation && active_device_id_) {
             if (ble_->IsConnected(*active_device_id_)) RefreshDeviceUiState(*active_device_id_);
-        } else {
+        } else if (session_state_ == SessionState::kReady) {
             ui_->SetStatus(paired_device_ids_.empty() ? "Pair a VoiceStick" : "Ready");
         }
     };
@@ -188,10 +188,9 @@ void VoiceStickCoordinator::Shutdown() {
     active_subtitle_sessions_.clear();
     active_capture_utterance_.clear();
     ui_->HideSubtitles();
-    CancelAudioEndTimeout();
+    FinishRecognitionCycle();
     active_session_id_.reset();
     active_device_id_.reset();
-    active_session_started_at_ = {};
     pending_paste_state_ = {};
     debug_audio_recorder_.Discard();
     ble_->Shutdown();
@@ -565,11 +564,16 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
     if (!CanUseDeviceInput(device_id)) return;
     if (button == "primary") {
         if (is_down) {
-            if (!HandleFrontButtonDuringPendingPaste(device_id) &&
-                session_state_ != SessionState::kReady &&
-                !active_capture_utterance_.contains(device_id)) {
+            if (HandleFrontButtonDuringPendingPaste(device_id)) return;
+            if (session_state_ != SessionState::kReady && !active_capture_utterance_.contains(device_id)) {
                 RefreshDeviceUiState(device_id);
             }
+        }
+        const bool stops_capture = config_.interaction_mode == InteractionMode::kHoldToTalk
+                                       ? !is_down : is_down;
+        if (const auto capture = active_capture_utterance_.find(device_id);
+            stops_capture && capture != active_capture_utterance_.end()) {
+            HandleCaptureStop(capture->second, device_id, is_down ? "button_toggle" : "button_up", timestamp_ms);
         }
     } else if (button == "secondary") {
         if (is_down) {
@@ -583,8 +587,8 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
 }
 
 void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device_id) {
-    if (HasActiveSubtitleSession(device_id)) {
-        CancelSubtitleCycle(device_id, "secondary_cancel");
+    if (const auto active = active_subtitle_sessions_.find(device_id); active != active_subtitle_sessions_.end()) {
+        CancelSubtitleCycle(device_id, active->second, "secondary_cancel");
         return;
     }
     if (std::any_of(subtitle_cycles_.begin(), subtitle_cycles_.end(),
@@ -595,27 +599,27 @@ void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device
     CancelPendingPaste(device_id);
 }
 
-void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t> session_id,
-                                                       const std::string& device_id) {
+void VoiceStickCoordinator::HandlePrimaryButtonDown(std::uint32_t session_id, const std::string& device_id,
+                                                   std::uint32_t start_timestamp_ms) {
     if (config_.default_output_profile.target == OutputTarget::kSubtitle) {
-        HandleSubtitlePrimaryButtonDown(session_id, device_id);
+        HandleSubtitlePrimaryButtonDown(session_id, device_id, start_timestamp_ms);
         return;
     }
     if (HandleFrontButtonDuringPendingPaste(device_id)) return;
+    if (is_showing_asr_error_) RecoverFromAsrError();
+    if (session_state_ == SessionState::kRecording && active_device_id_ == device_id) {
+        // The device can only send a new START after ending its previous capture.
+        CancelRecognitionInProgress();
+    }
     if (session_state_ != SessionState::kReady || active_device_id_.has_value()) {
         RefreshDeviceUiState(device_id);
         return;
     }
-    if (!session_id.has_value() || *session_id == 0) {
-        SendDisplayState("ready", "", device_id);
-        return;
-    }
-
     {
         std::lock_guard lock(audio_mutex_);
         active_session_id_ = session_id;
         active_device_id_ = device_id;
-        active_session_started_at_ = std::chrono::steady_clock::now();
+        capture_clock_ = CaptureClock{start_timestamp_ms};
         received_audio_frames_ = 0;
         last_audio_seq_.reset();
         buffered_ogg_chunks_.clear();
@@ -632,19 +636,22 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t>
     SendUiStateForActiveDevice("recording");
 }
 
-void VoiceStickCoordinator::HandlePrimaryButtonUp(std::uint32_t session_id, const std::string& device_id) {
-    if (const auto subtitle = active_subtitle_sessions_.find(device_id); subtitle != active_subtitle_sessions_.end()) {
-        if (subtitle->second == session_id) HandleSubtitlePrimaryButtonUp(device_id);
+void VoiceStickCoordinator::HandleCaptureStop(std::uint32_t session_id, const std::string& device_id,
+                                              std::string_view reason, std::optional<std::uint32_t> timestamp_ms) {
+    if (auto* cycle = FindSubtitleCycle(device_id, session_id)) {
+        if (cycle->waiting_for_audio_end || cycle->sent_final_audio_chunk) return;
+        cycle->capture_clock.Stop(timestamp_ms);
+        BeginWaitingForSubtitleAudioEnd(cycle, reason);
+        if (config_.interaction_mode == InteractionMode::kHoldToTalk) {
+            FinishSubtitleAudioInput(cycle);
+        }
         return;
     }
     std::lock_guard lock(audio_mutex_);
-    if (active_session_id_ != session_id || active_device_id_ != device_id) return;
-    const double duration = CurrentRecordingDurationSeconds();
-    if (duration < kMinimumRecordingDurationSeconds) {
-        CancelShortRecording();
-    } else {
-        BeginWaitingForAudioEnd("button_up");
-    }
+    if (session_state_ != SessionState::kRecording ||
+        active_session_id_ != session_id || active_device_id_ != device_id) return;
+    capture_clock_.Stop(timestamp_ms);
+    BeginWaitingForAudioEnd(reason);
 }
 
 void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id) {
@@ -655,7 +662,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
         std::uint32_t utterance_id = next_utterance_id_++;
         if (next_utterance_id_ == 0) next_utterance_id_ = 1;
         active_capture_utterance_[device_id] = utterance_id;
-        HandlePrimaryButtonDown(utterance_id, device_id);
+        HandlePrimaryButtonDown(utterance_id, device_id, frame.timestamp_ms);
         if (frame.payload.empty() && !frame.IsEnd()) return;
     }
 
@@ -674,9 +681,10 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     if (!active_session_id_.has_value() || utterance_id != *active_session_id_ || active_device_id_ != device_id) {
         return;
     }
+    capture_clock_.Observe(frame.timestamp_ms);
+    const double duration = capture_clock_.Duration();
     if (frame.IsEnd() && frame.payload.empty()) {
-        CancelAudioEndTimeout();
-        SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
+        SendFinalOggChunkIfNeeded(duration);
         return;
     }
     if (frame.payload.empty()) return;
@@ -690,13 +698,13 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     ++received_audio_frames_;
     auto ogg_chunk = ogg_muxer_.Append(frame.payload, frame.IsEnd());
     debug_audio_recorder_.Append(ogg_chunk);
-    const double duration = CurrentRecordingDurationSeconds();
     SendOrBufferOggChunk(
         ogg_chunk,
         frame.IsEnd(),
         duration >= kMinimumRecordingDurationSeconds &&
             (!waiting_for_audio_end_.load() || frame.IsEnd()));
     if (frame.IsEnd()) {
+        if (active_session_id_ != utterance_id) return;
         CancelAudioEndTimeout();
         sent_final_audio_chunk_ = true;
         if (!asr_started_ && duration < kMinimumRecordingDurationSeconds) {
@@ -736,7 +744,7 @@ void VoiceStickCoordinator::HandleStreamClosed(const std::string& device_id,
     if (const auto it = active_capture_utterance_.find(device_id); it != active_capture_utterance_.end()) {
         const auto utterance_id = it->second;
         active_capture_utterance_.erase(it);
-        HandlePrimaryButtonUp(utterance_id, device_id);
+        HandleCaptureStop(utterance_id, device_id, "stream_closed");
     }
     if (shake_device_id_ == device_id && reason != "ota") {
         StopShakeConfirmation();
@@ -778,20 +786,18 @@ void VoiceStickCoordinator::StopShakeConfirmation() {
     }
 }
 
-void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::optional<std::uint32_t> session_id,
-                                                            const std::string& device_id) {
-    if (!session_id.has_value() || *session_id == 0) {
-        SendDisplayState("ready", "", device_id);
-        return;
-    }
+void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::uint32_t session_id,
+                                                            const std::string& device_id,
+                                                            std::uint32_t start_timestamp_ms) {
     if (auto active = active_subtitle_sessions_.find(device_id);
-        (active != active_subtitle_sessions_.end() && active->second == *session_id) ||
-        subtitle_cycles_.contains({device_id, *session_id})) {
+        (active != active_subtitle_sessions_.end() && active->second == session_id) ||
+        subtitle_cycles_.contains({device_id, session_id})) {
         return;
     }
-    if (auto previous = active_subtitle_sessions_.find(device_id);
-        previous != active_subtitle_sessions_.end()) {
-        ClearActiveSubtitleSession(device_id, previous->second);
+    if (auto* previous = FindActiveSubtitleCycle(device_id)) {
+        if (!previous->waiting_for_audio_end && !previous->sent_final_audio_chunk) {
+            CancelSubtitleCycle(device_id, previous->session_id, "superseded_capture");
+        }
     }
     if (!asr_factory_) {
         ui_->ShowError("Subtitle ASR is not available", device_id, [this, device_id] {
@@ -801,39 +807,27 @@ void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::optional<std::u
     }
     auto cycle = std::make_unique<SubtitleCycle>();
     cycle->device_id = device_id;
-    cycle->session_id = *session_id;
-    cycle->started_at = std::chrono::steady_clock::now();
+    cycle->session_id = session_id;
+    cycle->capture_clock = CaptureClock{start_timestamp_ms};
     cycle->asr = asr_factory_(config_);
     cycle->debug_audio_recorder = DebugAudioRecorder(config_.debug_audio_cache, config_.debug_audio_directory);
     ConfigureSubtitleAsrCallbacks(cycle.get());
     cycle->debug_audio_recorder.Start(device_id, session_id);
-    subtitle_cycles_[{device_id, *session_id}] = std::move(cycle);
-    active_subtitle_sessions_[device_id] = *session_id;
+    subtitle_cycles_[{device_id, session_id}] = std::move(cycle);
+    active_subtitle_sessions_[device_id] = session_id;
     ui_->ShowListening(OutputProfileForDevice(device_id), device_id);
     SendDisplayState("recording", "", device_id);
-}
-
-void VoiceStickCoordinator::HandleSubtitlePrimaryButtonUp(const std::string& device_id) {
-    auto* cycle = FindActiveSubtitleCycle(device_id);
-    if (!cycle) return;
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
-    if (duration < kMinimumRecordingDurationSeconds) {
-        CancelSubtitleCycle(device_id, "short_recording");
-    } else {
-        BeginWaitingForSubtitleAudioEnd(cycle, "button_up");
-        FinishSubtitleAudioInput(cycle);
-    }
 }
 
 void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& frame,
                                                      std::uint32_t utterance_id,
                                                      const std::string& device_id) {
     auto* cycle = FindSubtitleCycle(device_id, utterance_id);
-    if (!cycle) return;
+    if (!cycle || cycle->sent_final_audio_chunk) return;
+    cycle->capture_clock.Observe(frame.timestamp_ms);
+    const double duration = cycle->capture_clock.Duration();
     if (frame.IsEnd() && frame.payload.empty()) {
-        CancelSubtitleAudioEndTimeout(cycle);
-        SendSubtitleFinalOggChunkIfNeeded(device_id, utterance_id);
+        SendSubtitleFinalOggChunkIfNeeded(device_id, utterance_id, duration);
         return;
     }
     if (frame.payload.empty()) return;
@@ -845,8 +839,6 @@ void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& fra
     }
     cycle->last_audio_seq = frame.seq;
     ++cycle->received_audio_frames;
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
     auto ogg_chunk = cycle->ogg_muxer.Append(frame.payload, frame.IsEnd());
     cycle->debug_audio_recorder.Append(ogg_chunk);
     SendOrBufferSubtitleOggChunk(cycle, ogg_chunk, frame.IsEnd(),
@@ -858,7 +850,7 @@ void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& fra
         CancelSubtitleAudioEndTimeout(cycle);
         cycle->sent_final_audio_chunk = true;
         if (!cycle->asr_started && duration < kMinimumRecordingDurationSeconds) {
-            CancelSubtitleCycle(device_id, "short_recording");
+            CancelSubtitleCycle(device_id, utterance_id, "short_recording");
             return;
         }
         cycle->debug_audio_recorder.Finish();
@@ -883,17 +875,20 @@ void VoiceStickCoordinator::ScheduleSubtitleAudioEndTimeout(const std::string& d
     auto* cycle = FindSubtitleCycle(device_id, session_id);
     if (!cycle) return;
     const auto generation = ++cycle->audio_end_wait_generation;
-    std::thread([this, alive = alive_, device_id, session_id, generation] {
+    std::thread([this, alive = alive_, post_to_ui = post_to_ui_, device_id, session_id, generation] {
         std::this_thread::sleep_for(kAudioEndTimeout);
         if (!alive->load()) return;
-        auto* cycle = FindSubtitleCycle(device_id, session_id);
-        if (!cycle || !cycle->waiting_for_audio_end ||
-            cycle->audio_end_wait_generation != generation) {
-            return;
-        }
-        LogCoordinatorLine("subtitle audio END timeout VS-" + device_id +
-                           "; finalizing buffered audio");
-        SendSubtitleFinalOggChunkIfNeeded(device_id, session_id);
+        auto finalize = [this, alive, device_id, session_id, generation] {
+            if (!alive->load()) return;
+            auto* cycle = FindSubtitleCycle(device_id, session_id);
+            if (!cycle || !cycle->waiting_for_audio_end ||
+                cycle->audio_end_wait_generation != generation) return;
+            LogCoordinatorLine("subtitle audio END timeout VS-" + device_id +
+                               "; finalizing buffered audio");
+            SendSubtitleFinalOggChunkIfNeeded(device_id, session_id, cycle->capture_clock.DurationWithoutEnd());
+        };
+        if (post_to_ui) post_to_ui(std::move(finalize));
+        else finalize();
     }).detach();
 }
 
@@ -904,7 +899,8 @@ void VoiceStickCoordinator::CancelSubtitleAudioEndTimeout(SubtitleCycle* cycle) 
 }
 
 void VoiceStickCoordinator::FinishSubtitleAudioInput(SubtitleCycle* cycle) {
-    if (!cycle) return;
+    if (!cycle || (HasActiveSubtitleSession(cycle->device_id) &&
+                   !IsActiveSubtitleCycle(cycle->device_id, cycle->session_id))) return;
     if (config_.interaction_mode == InteractionMode::kHoldToTalk) {
         ClearActiveSubtitleSession(cycle->device_id, cycle->session_id);
         SendDisplayState("ready", "", cycle->device_id);
@@ -915,28 +911,14 @@ void VoiceStickCoordinator::FinishSubtitleAudioInput(SubtitleCycle* cycle) {
 }
 
 void VoiceStickCoordinator::SendSubtitleFinalOggChunkIfNeeded(const std::string& device_id,
-                                                              std::uint32_t session_id) {
+                                                              std::uint32_t session_id, double duration) {
     auto* cycle = FindSubtitleCycle(device_id, session_id);
     if (!cycle) return;
     if (cycle->sent_final_audio_chunk) return;
     cycle->sent_final_audio_chunk = true;
     CancelSubtitleAudioEndTimeout(cycle);
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
     if (!cycle->asr_started && duration < kMinimumRecordingDurationSeconds) {
-        const bool was_active = IsActiveSubtitleCycle(device_id, session_id);
-        ClearActiveSubtitleSession(device_id, session_id);
-        auto it = subtitle_cycles_.find({device_id, session_id});
-        if (it != subtitle_cycles_.end()) {
-            if (it->second->asr) it->second->asr->Cancel();
-            it->second->debug_audio_recorder.Discard();
-            subtitle_cycles_.erase(it);
-        }
-        if (was_active) {
-            ui_->HideOverlay();
-            ui_->SetStatus("Ready");
-            SendDisplayState("ready", "", device_id);
-        }
+        CancelSubtitleCycle(device_id, session_id, "short_recording");
         return;
     }
     if (cycle->received_audio_frames == 0) {
@@ -1048,9 +1030,6 @@ bool VoiceStickCoordinator::StartAsrAndFlushBufferedChunks(bool last_chunk_is_fi
 
 void VoiceStickCoordinator::CancelShortRecording() {
     active_session_id_.reset();
-    active_session_started_at_ = {};
-    CancelAudioEndTimeout();
-    buffered_ogg_chunks_.clear();
     asr_->Cancel();
     debug_audio_recorder_.Discard();
     FinishRecognitionCycle();
@@ -1147,25 +1126,28 @@ void VoiceStickCoordinator::FinishSubtitleCycleWithError(const std::string& devi
     it->second->debug_audio_recorder.Discard();
     CancelSubtitleAudioEndTimeout(it->second.get());
     ClearActiveSubtitleSession(device_id, session_id);
-    ui_->ShowError(message, device_id, [this, device_id] {
-        SendDisplayState("ready", "", device_id);
-    });
+    if (!HasActiveSubtitleSession(device_id)) {
+        ui_->ShowError(message, device_id, [this, device_id] {
+            if (!HasActiveSubtitleSession(device_id)) SendDisplayState("ready", "", device_id);
+        });
+    }
     subtitle_cycles_.erase(it);
 }
 
-void VoiceStickCoordinator::CancelSubtitleCycle(const std::string& device_id, std::string_view reason) {
-    auto* cycle = FindActiveSubtitleCycle(device_id);
-    if (!cycle) return;
-    const auto session_id = cycle->session_id;
+void VoiceStickCoordinator::CancelSubtitleCycle(const std::string& device_id, std::uint32_t session_id,
+                                                std::string_view reason) {
     auto it = subtitle_cycles_.find({device_id, session_id});
     if (it == subtitle_cycles_.end()) return;
     LogCoordinatorLine("cancel subtitle cycle VS-" + device_id + " reason=" + std::string(reason));
     if (it->second->asr) it->second->asr->Cancel();
     it->second->debug_audio_recorder.Discard();
     CancelSubtitleAudioEndTimeout(it->second.get());
-    ui_->HideOverlay();
-    SendDisplayState("ready", "", device_id);
     ClearActiveSubtitleSession(device_id, session_id);
+    if (!HasActiveSubtitleSession(device_id)) {
+        ui_->HideOverlay();
+        ui_->SetStatus("Ready");
+        SendDisplayState("ready", "", device_id);
+    }
     subtitle_cycles_.erase(it);
 }
 
@@ -1312,18 +1294,22 @@ void VoiceStickCoordinator::BeginWaitingForAudioEnd(std::string_view reason) {
 void VoiceStickCoordinator::ScheduleAudioEndTimeout(std::optional<std::uint32_t> session_id,
                                                     std::optional<std::string> device_id) {
     const auto generation = audio_end_wait_generation_.fetch_add(1) + 1;
-    std::thread([this, alive = alive_, generation, session_id, device_id = std::move(device_id)] {
+    std::thread([this, alive = alive_, post_to_ui = post_to_ui_, generation, session_id,
+                 device_id = std::move(device_id)] {
         std::this_thread::sleep_for(kAudioEndTimeout);
         if (!alive->load()) return;
-        std::lock_guard lock(audio_mutex_);
-        if (audio_end_wait_generation_.load() != generation ||
-            !waiting_for_audio_end_.load() ||
-            active_session_id_ != session_id ||
-            active_device_id_ != device_id) {
-            return;
-        }
-        LogCoordinatorLine("audio END timeout; finalizing buffered audio");
-        SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
+        auto finalize = [this, alive, generation, session_id, device_id] {
+            if (!alive->load()) return;
+            std::lock_guard lock(audio_mutex_);
+            if (audio_end_wait_generation_.load() != generation ||
+                !waiting_for_audio_end_.load() ||
+                active_session_id_ != session_id ||
+                active_device_id_ != device_id) return;
+            LogCoordinatorLine("audio END timeout; finalizing buffered audio");
+            SendFinalOggChunkIfNeeded(capture_clock_.DurationWithoutEnd());
+        };
+        if (post_to_ui) post_to_ui(std::move(finalize));
+        else finalize();
     }).detach();
 }
 
@@ -1453,15 +1439,13 @@ void VoiceStickCoordinator::CancelPendingPaste(const std::string& device_id) {
 
 void VoiceStickCoordinator::CancelRecognitionInProgress() {
     active_session_id_.reset();
-    active_session_started_at_ = {};
-    CancelAudioEndTimeout();
     asr_->Cancel();
     pending_paste_state_ = {};
     FinishRecognitionCycle();
     EnterReady("cancel_recognition");
 }
 
-void VoiceStickCoordinator::CancelActiveCycleIfDeviceDisconnected() {
+void VoiceStickCoordinator::HandleDisconnectedCaptures() {
     if (is_shutdown_) return;
     for (auto it = subtitle_cycles_.begin(); it != subtitle_cycles_.end();) {
         const auto& device_id = it->first.first;
@@ -1475,24 +1459,36 @@ void VoiceStickCoordinator::CancelActiveCycleIfDeviceDisconnected() {
             ++it;
         }
     }
-    if (session_state_ != SessionState::kPausedConfirmation &&
-        active_device_id_.has_value() && !ble_->IsConnected(*active_device_id_)) {
-        if (waiting_for_audio_end_.load()) {
-            SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
-            return;
+    std::lock_guard lock(audio_mutex_);
+    if (!active_device_id_ || ble_->IsConnected(*active_device_id_)) return;
+    switch (session_state_) {
+    case SessionState::kRecording:
+    case SessionState::kFinalizing:
+        requires_manual_confirmation_after_disconnect_ = true;
+        if (!sent_final_audio_chunk_) {
+            LogCoordinatorLine("Device disconnected; finalizing buffered audio for confirmation");
+            SendFinalOggChunkIfNeeded(capture_clock_.DurationWithoutEnd());
         }
-        asr_->Cancel();
-        pending_paste_state_ = {};
-        active_session_id_.reset();
-        debug_audio_recorder_.Discard();
-        FinishRecognitionCycle();
-        EnterReady("device_disconnected");
+        break;
+    case SessionState::kPendingConfirmation:
+        if (pending_paste_state_.kind == PendingPasteKind::kWaitingToPaste) {
+            EnterPausedConfirmation(pending_paste_state_.text, "device_disconnected");
+        }
+        break;
+    case SessionState::kError:
+        RecoverFromAsrError();
+        break;
+    case SessionState::kPausedConfirmation:
+    case SessionState::kReady:
+        break;
     }
 }
 
 void VoiceStickCoordinator::FinishRecognitionCycle() {
     ++text_transform_generation_;
     CancelAudioEndTimeout();
+    capture_clock_ = CaptureClock{};
+    requires_manual_confirmation_after_disconnect_ = false;
     asr_started_ = false;
     sent_final_audio_chunk_ = false;
     pasted_final_text_ = false;
@@ -1655,7 +1651,7 @@ void VoiceStickCoordinator::EnterFinalizing(std::string_view reason) {
 }
 
 void VoiceStickCoordinator::EnterPendingConfirmation(const std::string& text, std::string_view reason) {
-    const int duration_ms = config_.send_confirmation_ms;
+    const int duration_ms = requires_manual_confirmation_after_disconnect_ ? -1 : config_.send_confirmation_ms;
     if (duration_ms == 0) {
         CompletePendingPaste(text);
         return;
@@ -1774,8 +1770,23 @@ AsrSessionOptions VoiceStickCoordinator::SessionOptions(const OutputProfile& pro
     return options;
 }
 
-double VoiceStickCoordinator::CurrentRecordingDurationSeconds() const {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - active_session_started_at_).count();
+void VoiceStickCoordinator::CaptureClock::Observe(std::uint32_t timestamp_ms) {
+    duration_ = std::max(duration_, ElapsedAt(timestamp_ms));
+}
+
+void VoiceStickCoordinator::CaptureClock::Stop(std::optional<std::uint32_t> timestamp_ms) {
+    if (duration_at_stop_) return;
+    duration_at_stop_ = timestamp_ms ? std::max(duration_, ElapsedAt(*timestamp_ms)) : DurationWithoutEnd();
+}
+
+double VoiceStickCoordinator::CaptureClock::DurationWithoutEnd() const {
+    const double host_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - host_start_).count();
+    return std::max(duration_, duration_at_stop_.value_or(host_elapsed));
+}
+
+double VoiceStickCoordinator::CaptureClock::ElapsedAt(std::uint32_t timestamp_ms) const {
+    // The device clock wraps. An event stamped before START yields a negative interval.
+    return static_cast<std::int32_t>(timestamp_ms - start_timestamp_ms_) / 1000.0;
 }
 
 } // namespace voicestick

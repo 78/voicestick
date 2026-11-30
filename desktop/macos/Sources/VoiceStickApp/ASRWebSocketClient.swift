@@ -90,6 +90,8 @@ final class ASRWebSocketClient: ASRClient {
     private let config: AppConfig
     private let cloudHeartbeatInterval: TimeInterval
     private let cloudIdleTimeout: TimeInterval
+    private let sessionStartTimeout: TimeInterval
+    private let sessionFinishTimeout: TimeInterval
     private let queue = DispatchQueue(label: "VoiceStick.ASRWebSocketClient")
     // The main queue uses this ID to reject callbacks from canceled or superseded sessions.
     private var callbackSessionID: String?
@@ -103,6 +105,7 @@ final class ASRWebSocketClient: ASRClient {
     private var sessionOptions = ASRSessionOptions()
     private var cloudSupportsText = false
     private var cloudTextRequested = false
+    private var sessionTimeout: DispatchWorkItem?
     private var cloudTextTimeout: DispatchWorkItem?
     private var cloudHeartbeat: DispatchSourceTimer?
     private var cloudPingPending = false
@@ -118,11 +121,15 @@ final class ASRWebSocketClient: ASRClient {
     init(
         config: AppConfig,
         cloudHeartbeatInterval: TimeInterval = 25,
-        cloudIdleTimeout: TimeInterval = 30 * 60
+        cloudIdleTimeout: TimeInterval = 30 * 60,
+        sessionStartTimeout: TimeInterval = 15,
+        sessionFinishTimeout: TimeInterval = 20
     ) {
         self.config = config
         self.cloudHeartbeatInterval = cloudHeartbeatInterval
         self.cloudIdleTimeout = cloudIdleTimeout
+        self.sessionStartTimeout = sessionStartTimeout
+        self.sessionFinishTimeout = sessionFinishTimeout
     }
 
     deinit {
@@ -199,6 +206,11 @@ final class ASRWebSocketClient: ASRClient {
         emittedDefiniteSegmentKeys.removeAll(keepingCapacity: true)
         queuedAudioChunks.removeAll(keepingCapacity: true)
         sessionState = .starting
+        scheduleSessionTimeout(
+            for: .starting,
+            after: sessionStartTimeout,
+            message: "VoiceStick Cloud did not start speech recognition in time."
+        )
 
         switch connectionState {
         case .ready:
@@ -260,10 +272,8 @@ final class ASRWebSocketClient: ASRClient {
             if isLast {
                 finishSessionIfNeeded()
             }
-        case .finishing, .transforming:
+        case .finishing, .transforming, .idle:
             break
-        case .idle:
-            queuedAudioChunks.append(QueuedAudioChunk(data: data, isLast: isLast))
         }
     }
 
@@ -288,12 +298,30 @@ final class ASRWebSocketClient: ASRClient {
         guard sessionState == .streaming else { return }
         guard let currentSessionID else { return }
         sessionState = .finishing
+        scheduleSessionTimeout(
+            for: .finishing,
+            after: sessionFinishTimeout,
+            message: "VoiceStick Cloud did not return a final transcript in time."
+        )
         NSLog("ASR websocket finish_session session_id=\(currentSessionID)")
         sendEvent(.finishSession, sessionID: currentSessionID, payload: connectionPayload())
     }
 
+    private func scheduleSessionTimeout(for state: SessionState, after interval: TimeInterval, message: String) {
+        sessionTimeout?.cancel()
+        let sessionID = currentSessionID
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.currentSessionID == sessionID, self.sessionState == state else { return }
+            self.failSession(message)
+        }
+        sessionTimeout = timeout
+        queue.asyncAfter(deadline: .now() + interval, execute: timeout)
+    }
+
     private func cancelSession() {
-        if let currentSessionID {
+        if connectionState == .connecting {
+            closeWebSocket(sendFinishConnection: false)
+        } else if let currentSessionID {
             sendEvent(.cancelSession, sessionID: currentSessionID, payload: connectionPayload())
         }
 
@@ -304,6 +332,8 @@ final class ASRWebSocketClient: ASRClient {
         if connectionState == .ready, sessionState != .idle {
             cloudIdleSince = Date()
         }
+        sessionTimeout?.cancel()
+        sessionTimeout = nil
         cloudTextTimeout?.cancel()
         cloudTextTimeout = nil
         cloudTextRequested = false
@@ -532,6 +562,8 @@ final class ASRWebSocketClient: ASRClient {
     }
 
     private func waitForCloudText(sessionID: String, raw: String) {
+        sessionTimeout?.cancel()
+        sessionTimeout = nil
         latestSessionTranscript = raw
         sessionState = .transforming
         postSessionCallback(for: sessionID) { $0.onPartial?(raw) }
@@ -601,7 +633,9 @@ final class ASRWebSocketClient: ASRClient {
             failSession(response.payloadText ?? "ASR connection failed")
 
         case .sessionStarted:
-            guard response.sessionID == currentSessionID else { return }
+            guard sessionState == .starting, response.sessionID == currentSessionID else { return }
+            sessionTimeout?.cancel()
+            sessionTimeout = nil
             sessionState = .streaming
             NSLog("ASR websocket session_started session_id=\(response.sessionID ?? "")")
             flushQueuedAudioChunks()
@@ -654,8 +688,8 @@ final class ASRWebSocketClient: ASRClient {
             }
 
         case .sessionCanceled:
-            if response.sessionID == currentSessionID {
-                resetSession()
+            if let sessionID = response.sessionID, sessionID == currentSessionID {
+                failSession("VoiceStick Cloud canceled speech recognition.")
             }
 
         case .usageResponse:

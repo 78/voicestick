@@ -289,7 +289,13 @@ private:
     struct CaptureClock {
         std::uint32_t start_ms = 0;
         std::uint32_t elapsed_ms = 0;
-        void Observe(std::uint32_t timestamp_ms) { elapsed_ms = timestamp_ms - start_ms; }
+        void Observe(std::uint32_t timestamp_ms) {
+            const std::uint32_t elapsed = timestamp_ms - start_ms;
+            // A button event can precede START or arrive before buffered audio.
+            if (static_cast<std::int32_t>(elapsed) >= 0) {
+                elapsed_ms = std::max(elapsed_ms, elapsed);
+            }
+        }
         std::chrono::steady_clock::time_point host_start = std::chrono::steady_clock::now();
         double SecondsWithoutEnd() const {
             return std::max(Seconds(), std::chrono::duration<double>(
@@ -328,7 +334,8 @@ private:
     void HandleSecondaryButtonClick(const std::string& device_id);
     void HandlePrimaryButtonDown(std::optional<std::uint32_t> session_id, const std::string& device_id,
                                  std::uint32_t start_ms);
-    void HandlePrimaryButtonUp(std::uint32_t session_id, const std::string& device_id);
+    void HandleCaptureStop(std::uint32_t session_id, const std::string& device_id,
+                           std::string_view reason, std::optional<std::uint32_t> timestamp_ms = {});
     void HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id);
     void HandleImuFrame(const std::string& device_id, const ImuStreamFrame& frame);
     void StartShakeCancellationIfSupported(const std::string& device_id);
@@ -336,7 +343,6 @@ private:
     void HandleStreamClosed(const std::string& device_id, std::uint16_t stream_id, const std::string& reason);
     void HandleSubtitlePrimaryButtonDown(std::optional<std::uint32_t> session_id, const std::string& device_id,
                                  std::uint32_t start_ms);
-    void HandleSubtitlePrimaryButtonUp(const std::string& device_id);
     void HandleSubtitleAudioFrame(const AudioStreamFrame& frame, std::uint32_t utterance_id, const std::string& device_id);
     void BeginWaitingForSubtitleAudioEnd(SubtitleCycle* cycle, std::string_view reason);
     void ScheduleSubtitleAudioEndTimeout(const std::string& device_id, std::uint32_t session_id);
