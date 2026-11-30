@@ -3,7 +3,10 @@ from building import *
 
 cwd = GetCurrentDir()
 src = Glob('*.c')
-CPPPATH = [cwd, str(Path(cwd).parents[1] / 'common')]
+common = str(Path(cwd).parents[1] / 'common')
+VariantDir('board_common', common, duplicate=0)
+src.append(File('board_common/charger.c'))
+CPPPATH = [cwd, common]
 version = (Path(cwd).parents[2] / 'version.txt').read_text().strip()
 group = DefineGroup('app', src, depend=[''], CPPPATH=CPPPATH,
                     LOCAL_CPPDEFINES=[('VOICESTICK_VERSION', '\\"' + version + '\\"')])

@@ -7,6 +7,8 @@ VariantDir('cdc_loader', src_dir, duplicate=0)
 sources = [File(os.path.join('cdc_loader', name)) for name in ('main.c', 'cdc_acm_init.c', 'board.c')]
 sources += [File('install.c')]
 common = os.path.abspath(os.path.join(GetCurrentDir(), '../../common'))
+VariantDir('board_common', common, duplicate=0)
+sources.append(File('board_common/charger.c'))
 objs = DefineGroup('VoiceStick DFU loader', sources, depend=[''], CPPPATH=[src_dir, common],
                    LINKFLAGS=['-Wl,--wrap=dfu_check_install'])
 objs += SConscript(os.path.join(SIFLI_SDK, 'SConscript'), variant_dir='sifli_sdk', duplicate=0)

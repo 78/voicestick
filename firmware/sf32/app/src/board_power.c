@@ -16,14 +16,6 @@ void board_power_usb_changed(void)
 static volatile unsigned low_readings;
 static volatile rt_tick_t deep_ticks;
 
-/* On the LCD reference board PA11 switches MPI2 power. On VoiceStick it
- * controls the charger, so leave its awake setting intact during sleep. */
-void BSP_PowerDownCustom(int coreid, bool is_deep_sleep)
-{
-    (void)coreid;
-    (void)is_deep_sleep;
-}
-
 static void sleep_notify(uint8_t event, uint8_t mode, void *ctx)
 {
     static rt_tick_t start;
