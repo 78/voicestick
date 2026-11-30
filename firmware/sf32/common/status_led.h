@@ -23,15 +23,15 @@ static inline uint32_t status_led_color(enum led_scene scene, uint32_t ms)
 {
     switch (scene) {
     case LED_BOOT:         return ms < LED_BOOT_MS ? 0x050505 : 0;
-    case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? 0x00000c : 0;
-    case LED_READY:        return ms < 250 ? 0x000c01 : 0;
-    case LED_RECORDING:    return 0x0c0000;
-    case LED_THINKING:     return ms % 1000 < 500 ? 0x07000c : 0;
-    case LED_PENDING:      return 0x0c0700;
-    case LED_UPDATE:       return ms % 500 < 250 ? 0x000c00 : 0;
+    case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? 0x000005 : 0;
+    case LED_READY:        return ms < 250 ? 0x000501 : 0;
+    case LED_RECORDING:    return 0x050000;
+    case LED_THINKING:     return ms % 1000 < 500 ? 0x030005 : 0;
+    case LED_PENDING:      return 0x050300;
+    case LED_UPDATE:       return ms % 500 < 250 ? 0x000500 : 0;
     case LED_REBOOT:       return 0x050505;
-    case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? 0x0c0000 : 0;
-    case LED_LOW_BATTERY:  return 0x0c0400;
+    case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? 0x050000 : 0;
+    case LED_LOW_BATTERY:  return 0x050200;
     case LED_FACTORY_PASS: return 0x000300;
     default:               return 0;
     }
