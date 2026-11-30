@@ -105,20 +105,23 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
             DeviceImuCapabilities imu_caps;
             imu_caps.accel_lsb_per_g = ble_json::Unsigned<std::uint32_t>(imu, "accel_lsb_per_g").value_or(0);
             imu_caps.gyro_lsb_per_dps = ble_json::Double(imu, "gyro_lsb_per_dps").value_or(0.0);
+            imu_caps.max_lease_ms = ble_json::Unsigned<std::uint32_t>(imu, "max_lease_ms").value_or(0);
             if (const auto* rates = ble_json::ChildArray(imu, "rates_hz")) {
                 for (const cJSON* item = rates->child; item; item = item->next) {
                     if (cJSON_IsNumber(item) && item->valuedouble > 0 &&
                         std::trunc(item->valuedouble) == item->valuedouble) {
-                        imu_caps.max_rate_hz = std::max(
-                            imu_caps.max_rate_hz,
-                            static_cast<std::uint32_t>(item->valuedouble));
+                        const auto rate = static_cast<std::uint32_t>(item->valuedouble);
+                        imu_caps.rates_hz.push_back(rate);
+                        imu_caps.max_rate_hz = std::max(imu_caps.max_rate_hz, rate);
                     }
                 }
             }
             if (const auto* channels = ble_json::ChildArray(imu, "channels")) {
+                imu_caps.has_accel = false;
                 for (const cJSON* item = channels->child; item; item = item->next) {
-                    if (const auto* ch = cJSON_GetStringValue(item); ch && std::string_view(ch) == "gyro") {
-                        imu_caps.has_gyro = true;
+                    if (const auto* ch = cJSON_GetStringValue(item)) {
+                        if (std::string_view(ch) == "accel") imu_caps.has_accel = true;
+                        if (std::string_view(ch) == "gyro") imu_caps.has_gyro = true;
                     }
                 }
             }
@@ -350,7 +353,8 @@ std::vector<ByteVector> BleProtocol::EncodeControlFrames(
     std::string_view json, std::size_t max_write_len, std::uint8_t& next_msg_id) {
     std::vector<ByteVector> frames;
     if (json.empty() || json.size() > max_control_message_bytes) return frames;
-    const std::size_t effective_mtu = std::max<std::size_t>(max_write_len, 20);
+    // SF32 control_rx accepts up to 244 bytes even on a larger ATT link.
+    const std::size_t effective_mtu = std::clamp<std::size_t>(max_write_len, 20, 244);
 
     if (4 + json.size() <= effective_mtu) {
         ByteVector frame;
@@ -427,6 +431,11 @@ std::string BleProtocol::RpcStreamRenew(std::uint32_t id, std::uint16_t stream_i
            std::to_string(stream_id) + "}}";
 }
 
+std::string BleProtocol::RpcStreamRenewNotification(std::uint16_t stream_id) {
+    return "{\"method\":\"stream.renew\",\"params\":{\"stream_id\":" +
+           std::to_string(stream_id) + "}}";
+}
+
 std::string BleProtocol::RpcStreamStop(std::uint32_t id, std::uint16_t stream_id) {
     return "{\"id\":" + std::to_string(id) +
            ",\"method\":\"stream.stop\",\"params\":{\"stream_id\":" +
@@ -447,6 +456,11 @@ ByteVector BleProtocol::LegacyGetDeviceInfoPayload() {
 ByteVector BleProtocol::LegacyUiStateReadyPayload() {
     const std::string_view json = R"({"event":"ui_state","state":"ready","text":""})";
     return ByteVector(json.begin(), json.end());
+}
+
+std::optional<std::size_t> BleProtocol::OtaChunkSize(std::size_t max_write_len) {
+    if (max_write_len <= ota_data_header_length) return std::nullopt;
+    return std::min<std::size_t>(max_write_len - ota_data_header_length, 244);
 }
 
 ByteVector BleProtocol::OtaBeginPayload(std::uint32_t image_size, std::uint32_t transfer_id) {

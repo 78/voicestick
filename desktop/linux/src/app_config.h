@@ -12,7 +12,7 @@ namespace voicestick {
 
 enum class AsrProvider {
     kVoiceStickCloud,
-    kVolcengine,
+    kOpenAI,
 };
 
 enum class InteractionMode {
@@ -44,6 +44,7 @@ enum class OutputTarget {
 
 enum class TextTransform {
     kOriginal,
+    kPolish,
     kTranslate,
 };
 
@@ -72,11 +73,14 @@ struct OutputProfile {
 
 struct AppConfig {
     static constexpr std::string_view minimum_compatible_firmware_version = "0.5.0";
+    static constexpr std::string_view openai_base_url = "https://api.openai.com/v1";
+    static constexpr std::string_view games_url = "https://78.github.io/voicestick-games/";
 
     AsrProvider asr_provider = AsrProvider::kVoiceStickCloud;
     std::string voicestick_api_key;
     std::string voicestick_cloud_url = "wss://api.xiaozhi.me/voicestick/asr/";
-    std::string volcengine_api_key;
+    std::string openai_api_key;
+    std::string legacy_volcengine_api_key;
     std::string llm_base_url = "https://api.openai.com/v1";
     std::string llm_api_key;
     std::string llm_model = "gpt-5.5";
@@ -90,7 +94,10 @@ struct AppConfig {
     OutputProfile default_output_profile;
     std::map<std::string, OutputProfile> device_output_profiles;
     bool auto_enter = true;
+    static constexpr int kManualConfirmationCountdownMs = -1;
     int confirmation_countdown_ms = 1000;
+    std::map<std::string, std::string> firmware_update_reminded_versions;
+    std::vector<std::string> authorized_motion_origins;
     bool debug_audio_cache = false;
     std::filesystem::path debug_audio_directory;
 
@@ -110,6 +117,11 @@ struct AppConfig {
     std::string ActiveApiKey() const;
     std::string ActiveWebsocketUrl() const;
     OutputProfile OutputProfileForDevice(const std::optional<std::string>& device_id) const;
+    OutputProfile ToggleDeviceTranslation(const std::string& device_id);
+    void RecordFirmwareUpdateReminder(const std::string& device_id, const std::string& version);
+    std::string RemindedFirmwareVersion(const std::string& device_id) const;
+    void AddAuthorizedMotionOrigin(const std::string& origin);
+    void ClearAuthorizedMotionOrigins();
 };
 
 std::string AsrProviderName(AsrProvider provider);

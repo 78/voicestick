@@ -14,7 +14,8 @@ public:
     explicit InputInjectorLinux(GtkApplication* application);
     ~InputInjectorLinux() override;
 
-    void Paste(const std::string& text, bool press_enter) override;
+    bool Paste(const std::string& text, bool press_enter) override;
+    std::function<void(std::string)> on_paste_failed;
 
 private:
     void CopyToClipboard(const std::string& text);
@@ -24,6 +25,9 @@ private:
     void OfferX11Clipboard(const std::string& text);
     void HandleX11Events();
     void ReplySelectionRequest(void* event);
+    bool InjectX11CtrlV();
+    bool InjectX11Enter();
+    void ScheduleX11Enter();
     void EnsurePortalKeyboard(std::function<void(bool)> done);
     void BeginPortalSession();
     void ShowPortalParentWindow();
@@ -40,7 +44,12 @@ private:
     guint enter_timeout_ = 0;
     void* x11_display_ = nullptr;
     unsigned long x11_window_ = 0;
-    guint x11_watch_ = 0;
+    unsigned long x11_atom_clipboard_ = 0;
+    unsigned long x11_atom_targets_ = 0;
+    unsigned long x11_atom_utf8_ = 0;
+    unsigned long x11_atom_text_plain_utf8_ = 0;
+    unsigned long x11_atom_text_plain_ = 0;
+    guint x11_source_id_ = 0;
     std::string x11_clipboard_text_;
     void* portal_connection_ = nullptr;
     std::string portal_session_path_;

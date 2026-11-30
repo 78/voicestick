@@ -2,6 +2,7 @@
 
 #include "asr_client_linux.h"
 #include "log.h"
+#include "openai_realtime_asr_client_linux.h"
 #include "translation_targets.h"
 #include "ui_dispatch.h"
 
@@ -21,6 +22,11 @@ Gtk4App::Gtk4App(AdwApplication* application)
 int Gtk4App::Run(int argc, char** argv) {
     g_signal_connect(application_, "activate", reinterpret_cast<GCallback>(+[](GtkApplication*, gpointer data) {
         auto* self = static_cast<Gtk4App*>(data);
+        if (self->initialized_) {
+            LogApp("Another VoiceStick instance activated; keeping existing session");
+            return;
+        }
+        self->initialized_ = true;
         if (!self->tray_.Start()) {
             self->Notify("VoiceStick",
                          "Install gnome-shell-extension-appindicator to show the top-bar icon.");
@@ -28,6 +34,7 @@ int Gtk4App::Run(int argc, char** argv) {
         self->tray_.on_restore = [self] { if (self->coordinator_) self->coordinator_->RestoreLastInputConfirmation(); };
         self->tray_.on_pair = [self] { self->ShowPair(); };
         self->tray_.on_preferences = [self] { self->ShowPreferences(); };
+        self->tray_.on_open_games = [self] { self->OpenGames(); };
         self->tray_.on_website = [] {
             g_app_info_launch_default_for_uri(kWebsiteUrl, nullptr, nullptr);
         };
@@ -61,28 +68,26 @@ int Gtk4App::Run(int argc, char** argv) {
             self->config_.device_overlay_positions[id] = position;
             self->PersistConfig();
         };
-        self->tray_.on_translation = [self](std::string id, TextTransform transform, std::string target) {
+        self->tray_.on_text_transform = [self](std::string id, TextTransform transform) {
             OutputProfile profile = self->config_.OutputProfileForDevice(id);
             profile.transform = transform;
+            self->config_.device_output_profiles[id] = profile;
+            self->PersistConfig();
+        };
+        self->tray_.on_translation_language = [self](std::string id, std::string target) {
+            OutputProfile profile = self->config_.OutputProfileForDevice(id);
             if (!target.empty()) profile.translation_target = std::move(target);
             self->config_.device_output_profiles[id] = profile;
             self->PersistConfig();
         };
         self->tray_.on_update_firmware = [self](const std::string& id) {
-            auto it = self->firmware_info_.find(id);
-            if (it == self->firmware_info_.end()) return;
-            self->firmware_dialog_ = std::make_unique<FirmwareUpdateDialog>(nullptr);
-            self->firmware_dialog_->on_start = [self, id] {
-                self->coordinator_->UpdateFirmwareFromLatest(id, [self](FirmwareUpdateProgress progress) {
-                    if (self->firmware_dialog_) self->firmware_dialog_->SetProgress(progress);
-                }, [self](bool ok, std::string message) {
-                    if (self->firmware_dialog_) self->firmware_dialog_->Finish(ok, message);
-                });
-            };
-            self->firmware_dialog_->on_cancel = [self] {
-                if (self->coordinator_) self->coordinator_->CancelFirmwareUpdate();
-            };
-            self->firmware_dialog_->Present(id, it->second.current_version, it->second.latest_version);
+            self->OpenFirmwareUpdateDialog(id);
+        };
+        self->tray_.on_check_firmware = [self](const std::string& id) {
+            self->CheckFirmwareUpdatesForDevice(id);
+        };
+        self->input_injector_.on_paste_failed = [self](std::string text) {
+            if (self->coordinator_) self->coordinator_->HandleAsyncPasteFailure(text);
         };
         self->StartCoordinator();
         self->RefreshTray();
@@ -94,6 +99,7 @@ int Gtk4App::Run(int argc, char** argv) {
 
     g_signal_connect(application_, "shutdown", reinterpret_cast<GCallback>(+[](GApplication*, gpointer data) {
         auto* self = static_cast<Gtk4App*>(data);
+        if (self->motion_bridge_) self->motion_bridge_->Stop();
         if (self->coordinator_) self->coordinator_->Shutdown();
         if (self->ble_ptr_) self->ble_ptr_->Shutdown();
         self->tray_.Shutdown();
@@ -106,15 +112,54 @@ void Gtk4App::StartCoordinator() {
     auto ble = std::make_unique<BleCentralBluez>(config_.paired_device_ids);
     ble_ptr_ = ble.get();
     ble_ = nullptr;
+    auto make_asr = [](const AppConfig& cfg) -> std::unique_ptr<AsrClient> {
+        if (cfg.asr_provider == AsrProvider::kOpenAI) {
+            return std::make_unique<OpenAIRealtimeAsrClientLinux>(cfg);
+        }
+        return std::make_unique<AsrClientLinux>(cfg);
+    };
     coordinator_ = std::make_unique<VoiceStickCoordinator>(
         config_,
         std::move(ble),
-        std::make_unique<AsrClientLinux>(config_),
+        make_asr(config_),
         this,
         &input_injector_,
-        [](const AppConfig& config) {
-            return std::unique_ptr<AsrClient>(std::make_unique<AsrClientLinux>(config));
+        make_asr);
+    coordinator_->SetUiTimerScheduler([](std::chrono::milliseconds delay, std::function<void()> fn) {
+        auto* task = new std::function<void()>(std::move(fn));
+        g_timeout_add(static_cast<guint>(std::max<std::int64_t>(1, delay.count())),
+                      [](gpointer data) -> gboolean {
+                          auto* fn = static_cast<std::function<void()>*>(data);
+                          if (*fn) (*fn)();
+                          delete fn;
+                          return G_SOURCE_REMOVE;
+                      },
+                      task);
+    });
+    coordinator_->on_toggle_translation_mode = [this](const std::string& device_id) {
+        RunOnUiThread([this, device_id] {
+            const auto profile = config_.ToggleDeviceTranslation(device_id);
+            PersistConfig();
+            ShowOutputModeToast(OutputModeToastTextFor(profile), device_id);
         });
+    };
+    motion_bridge_ = std::make_unique<MotionWebBridgeLinux>(ble_ptr_);
+    motion_bridge_->on_request_authorization =
+        [this](std::string origin, std::function<void(MotionWebBridgeLinux::AuthDecision)> respond) {
+            PromptMotionOriginAuthorization(origin, std::move(respond));
+        };
+    motion_bridge_->on_authorized_origins_changed = [this] {
+        config_ = AppConfig::Load();
+        if (preferences_) preferences_->RefreshAuthorizedOrigins();
+    };
+    coordinator_->SetMotionBridge(motion_bridge_.get());
+    std::string bridge_err;
+    if (!motion_bridge_->Start(
+            [this] { return coordinator_ ? coordinator_->ConnectedMotionDevices() : std::vector<MotionDevice>{}; },
+            [this] { return !coordinator_ || coordinator_->IsVoiceBusy(); },
+            &bridge_err)) {
+        LogApp("MotionWebBridge failed to start on launch: " + bridge_err);
+    }
     coordinator_->Start();
     for (const auto& entry : config_.paired_devices) {
         if (entry.bluetooth_address != 0) {
@@ -145,6 +190,8 @@ bool Gtk4App::ShowOnboardingIfNeeded() {
 }
 
 void Gtk4App::ShowPair() {
+    if (onboarding_ && onboarding_->PresentIfPairing()) return;
+    if (pair_dialog_ && pair_dialog_->PresentIfOpen()) return;
     pair_dialog_ = std::make_unique<PairDeviceDialog>(nullptr, ble_ptr_);
     pair_dialog_->on_pair = [this](ScannedBleDevice device) {
         PairedDeviceEntry entry;
@@ -170,7 +217,78 @@ void Gtk4App::ShowPreferences() {
         if (coordinator_) coordinator_->UpdateConfig(config_);
         RefreshTray();
     };
+    preferences_->on_revoke_motion_origins = [this] {
+        if (motion_bridge_) {
+            motion_bridge_->RevokeAllAuthorizedOrigins();
+        } else {
+            config_.ClearAuthorizedMotionOrigins();
+            config_.Save();
+        }
+    };
     preferences_->Present();
+}
+
+void Gtk4App::OpenGames() {
+    if (!motion_bridge_) return;
+    std::string error;
+    if (!motion_bridge_->Start(
+            [this] { return coordinator_ ? coordinator_->ConnectedMotionDevices() : std::vector<MotionDevice>{}; },
+            [this] { return !coordinator_ || coordinator_->IsVoiceBusy(); },
+            &error)) {
+        ShowAlert("Unable to Start Games Bridge",
+                  error.empty() ? "Failed to listen on ws://127.0.0.1:47892." : error);
+        return;
+    }
+    motion_bridge_->OpenInBrowser();
+}
+
+void Gtk4App::PromptMotionOriginAuthorization(
+    const std::string& origin,
+    std::function<void(MotionWebBridgeLinux::AuthDecision)> respond) {
+    const std::string heading = "Allow \"" + origin + "\" to use VoiceStick?";
+    const std::string body =
+        "This website wants to connect to your VoiceStick for 6-axis motion and button input in games. "
+        "Microphone audio and firmware settings are never shared.";
+    auto* dialog = adw_alert_dialog_new(heading.c_str(), body.c_str());
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+                                   "deny", "Deny",
+                                   "once", "Allow Once",
+                                   "always", "Allow Always",
+                                   nullptr);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "always", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "always");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "deny");
+
+    struct AuthCtx {
+        std::function<void(MotionWebBridgeLinux::AuthDecision)> respond;
+        bool replied = false;
+    };
+    auto* ctx = new AuthCtx{std::move(respond), false};
+    g_signal_connect_data(
+        dialog, "response",
+        reinterpret_cast<GCallback>(+[](AdwAlertDialog*, const char* response, gpointer data) {
+            auto* ctx = static_cast<AuthCtx*>(data);
+            if (!ctx || ctx->replied) return;
+            ctx->replied = true;
+            MotionWebBridgeLinux::AuthDecision decision = MotionWebBridgeLinux::AuthDecision::kDeny;
+            if (response && std::string_view(response) == "always") {
+                decision = MotionWebBridgeLinux::AuthDecision::kAllowAlways;
+            } else if (response && std::string_view(response) == "once") {
+                decision = MotionWebBridgeLinux::AuthDecision::kAllowOnce;
+            }
+            if (ctx->respond) ctx->respond(decision);
+        }),
+        ctx,
+        [](gpointer data, GClosure*) {
+            auto* ctx = static_cast<AuthCtx*>(data);
+            if (ctx && !ctx->replied && ctx->respond) {
+                ctx->replied = true;
+                ctx->respond(MotionWebBridgeLinux::AuthDecision::kDeny);
+            }
+            delete ctx;
+        },
+        static_cast<GConnectFlags>(0));
+    adw_dialog_present(dialog, nullptr);
 }
 
 void Gtk4App::PersistConfig() {
@@ -194,12 +312,36 @@ OverlayWindow& Gtk4App::OverlayFor(const std::optional<std::string>& device_id) 
     return *overlay;
 }
 
+std::string Gtk4App::OutputModeLabelFor(const std::optional<std::string>& device_id) const {
+    const auto profile = config_.OutputProfileForDevice(device_id);
+    if (profile.transform == TextTransform::kOriginal) return {};
+    if (profile.transform == TextTransform::kPolish) return "Refine";
+    for (const auto& target : kTranslationTargets) {
+        if (target.code == profile.translation_target) {
+            return "→ " + std::string(target.name);
+        }
+    }
+    return "→ " + profile.translation_target;
+}
+
+std::string Gtk4App::OutputModeToastTextFor(const OutputProfile& profile) const {
+    if (profile.transform == TextTransform::kOriginal) return "Original";
+    if (profile.transform == TextTransform::kPolish) return "Refine";
+    for (const auto& target : kTranslationTargets) {
+        if (target.code == profile.translation_target) {
+            return "Translate → " + std::string(target.name);
+        }
+    }
+    return "Translate → " + profile.translation_target;
+}
+
 void Gtk4App::ApplyOverlayStyle(const std::optional<std::string>& device_id) {
     const auto key = device_id.value_or("__default__");
     auto it = overlays_.find(key);
     if (it == overlays_.end()) return;
     OverlayThemeColor color = OverlayThemeColor::kWhite;
     OverlayPosition position = OverlayPosition::kCenter;
+    std::optional<int> battery_percent;
     if (device_id) {
         if (auto color_it = config_.device_theme_colors.find(*device_id);
             color_it != config_.device_theme_colors.end()) {
@@ -209,9 +351,81 @@ void Gtk4App::ApplyOverlayStyle(const std::optional<std::string>& device_id) {
             pos_it != config_.device_overlay_positions.end()) {
             position = pos_it->second;
         }
+        if (auto bat_it = battery_status_by_device_id_.find(*device_id);
+            bat_it != battery_status_by_device_id_.end()) {
+            battery_percent = static_cast<int>(bat_it->second.percent);
+        }
     }
     it->second->SetThemeColor(color);
     it->second->SetPosition(position);
+    it->second->SetDeviceStatus(device_id.value_or(""), battery_percent);
+    it->second->SetOutputMode(OutputModeLabelFor(device_id));
+}
+
+void Gtk4App::OpenFirmwareUpdateDialog(const std::string& device_id) {
+    if (firmware_dialog_ && firmware_dialog_->IsVisible()) {
+        firmware_dialog_->Focus();
+        return;
+    }
+    auto it = firmware_info_.find(device_id);
+    if (it == firmware_info_.end()) return;
+    firmware_dialog_ = std::make_unique<FirmwareUpdateDialog>(nullptr);
+    firmware_dialog_->on_start = [this, device_id] {
+        if (!coordinator_) return;
+        coordinator_->UpdateFirmwareFromLatest(
+            device_id,
+            [this](FirmwareUpdateProgress progress) {
+                RunOnUiThread([this, progress] {
+                    if (firmware_dialog_) firmware_dialog_->SetProgress(progress);
+                });
+            },
+            [this](bool ok, std::string message) {
+                RunOnUiThread([this, ok, message] {
+                    if (firmware_dialog_) firmware_dialog_->Finish(ok, message);
+                });
+            });
+    };
+    firmware_dialog_->on_cancel = [this] {
+        if (coordinator_) coordinator_->CancelFirmwareUpdate();
+    };
+    firmware_dialog_->on_closed = [this] {
+        if (coordinator_) coordinator_->SetFirmwareUpdateWindowOpen(false);
+    };
+    if (coordinator_) coordinator_->SetFirmwareUpdateWindowOpen(true);
+    firmware_dialog_->Present(device_id, it->second.current_version, it->second.latest_version);
+}
+
+void Gtk4App::CheckFirmwareUpdatesForDevice(const std::string& device_id) {
+    if (!coordinator_) return;
+    coordinator_->CheckFirmwareUpdatesNow(device_id, [this, device_id](FirmwareCheckResult result) {
+        RunOnUiThread([this, device_id, result] {
+            if (!result.ok) {
+                ShowAlert("Firmware update check failed", result.error_message);
+                return;
+            }
+            if (!result.required_app_version.empty()) {
+                ShowAlert("Update VoiceStick First",
+                          "Firmware " + result.latest_version + " requires VoiceStick " +
+                              result.required_app_version + " or later.");
+                return;
+            }
+            if (FirmwareVersion::IsOlderThan(result.current_version, result.latest_version)) {
+                ShowFirmwareUpdatePrompt(device_id, result.current_version, result.latest_version, false);
+                return;
+            }
+            ShowAlert("No newer firmware available",
+                      "VS-" + device_id + " is up to date (current " + result.current_version +
+                          ", latest " + result.latest_version + ").");
+        });
+    });
+}
+
+void Gtk4App::ShowAlert(const std::string& heading, const std::string& body) {
+    auto* dialog = adw_alert_dialog_new(heading.c_str(), body.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "ok", "OK");
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "ok");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "ok");
+    adw_dialog_present(dialog, nullptr);
 }
 
 void Gtk4App::RefreshTrayDevices() {
@@ -229,6 +443,10 @@ void Gtk4App::RefreshTrayDevices() {
                 if (!device.name.empty()) row.name = device.name;
                 break;
             }
+        }
+        if (auto bat_it = battery_status_by_device_id_.find(id);
+            bat_it != battery_status_by_device_id_.end()) {
+            row.battery = bat_it->second;
         }
         if (auto it = config_.device_theme_colors.find(id); it != config_.device_theme_colors.end()) {
             row.theme = it->second;
@@ -268,6 +486,23 @@ void Gtk4App::SetDeviceInfo(const DeviceInfo& info) {
     });
 }
 
+void Gtk4App::SetDeviceBatteryStatus(const std::string& device_id,
+                                     std::optional<DeviceBatteryStatus> status) {
+    RunOnUiThread([this, device_id, status] {
+        if (status.has_value()) {
+            battery_status_by_device_id_[device_id] = *status;
+        } else {
+            battery_status_by_device_id_.erase(device_id);
+        }
+        RefreshTrayDevices();
+        if (auto it = overlays_.find(device_id); it != overlays_.end()) {
+            std::optional<int> pct;
+            if (status.has_value()) pct = static_cast<int>(status->percent);
+            it->second->SetDeviceStatus(device_id, pct);
+        }
+    });
+}
+
 void Gtk4App::SetFirmwareInfo(const std::map<std::string, DeviceFirmwareInfo>& info_by_device_id) {
     RunOnUiThread([this, info_by_device_id] {
         firmware_info_ = info_by_device_id;
@@ -286,10 +521,68 @@ void Gtk4App::ShowFirmwareUpdatePrompt(const std::string& device_id,
                                        const std::string& latest_version,
                                        bool is_below_minimum) {
     RunOnUiThread([this, device_id, current_version, latest_version, is_below_minimum] {
+        const bool connected = coordinator_ && coordinator_->IsDeviceConnected(device_id);
+        std::string heading = is_below_minimum ? "Firmware update required" : "Firmware update available";
         std::string body = "VS-" + device_id + " can update from " + current_version +
                            " to " + latest_version + ".";
         if (is_below_minimum) body += " Update the device to use voice input.";
-        Notify(is_below_minimum ? "Firmware update required" : "Firmware update available", body);
+        if (!connected) body += "\n\nConnect VS-" + device_id + " to install the update.";
+
+        auto* dialog = adw_alert_dialog_new(heading.c_str(), body.c_str());
+        if (connected) {
+            adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+                                           "later", "Later",
+                                           "update", "Update Firmware",
+                                           nullptr);
+            adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "update");
+            adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "later");
+            struct PromptCtx {
+                Gtk4App* app;
+                std::string device_id;
+            };
+            auto* ctx = new PromptCtx{this, device_id};
+            g_signal_connect_data(
+                dialog, "response",
+                G_CALLBACK(+[](AdwAlertDialog*, const char* response, gpointer data) {
+                    auto* ctx = static_cast<PromptCtx*>(data);
+                    if (response && std::string_view(response) == "update") {
+                        ctx->app->OpenFirmwareUpdateDialog(ctx->device_id);
+                    }
+                }),
+                ctx,
+                [](gpointer data, GClosure*) { delete static_cast<PromptCtx*>(data); },
+                static_cast<GConnectFlags>(0));
+        } else {
+            adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "ok", "OK");
+            adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "ok");
+            adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "ok");
+        }
+        adw_dialog_present(dialog, nullptr);
+    });
+}
+
+void Gtk4App::ShowFirmwareRequirement(const std::string& device_id,
+                                      const DeviceFirmwareInfo& info,
+                                      bool supports_ota) {
+    RunOnUiThread([this, device_id, info, supports_ota] {
+        auto& dialog = firmware_requirement_dialogs_[device_id];
+        if (!dialog) {
+            dialog = std::make_unique<FirmwareRequirementDialog>(nullptr);
+            dialog->on_update = [this](std::string id) { OpenFirmwareUpdateDialog(id); };
+            dialog->Present(device_id, info, supports_ota);
+        } else {
+            dialog->Update(info, supports_ota);
+        }
+    });
+}
+
+void Gtk4App::HideFirmwareRequirement(const std::string& device_id) {
+    RunOnUiThread([this, device_id] {
+        auto it = firmware_requirement_dialogs_.find(device_id);
+        if (it != firmware_requirement_dialogs_.end()) {
+            it->second->Close();
+            firmware_requirement_dialogs_.erase(it);
+        }
     });
 }
 
@@ -305,7 +598,10 @@ void Gtk4App::SetHasRecoverableInput(bool has_recoverable_input) {
 }
 
 void Gtk4App::ShowListening(const std::optional<std::string>& device_id) {
-    RunOnUiThread([this, device_id] { OverlayFor(device_id).ShowListening(); });
+    RunOnUiThread([this, device_id] {
+        tray_.SetStatus("Listening");
+        OverlayFor(device_id).ShowListening();
+    });
 }
 
 void Gtk4App::ShowPartial(const std::string& text, const std::optional<std::string>& device_id) {
@@ -317,6 +613,7 @@ void Gtk4App::ShowFinalCountdown(const std::string& text,
                                  std::function<void()> on_complete) {
     const int duration_ms = config_.confirmation_countdown_ms;
     RunOnUiThread([this, text, device_id, duration_ms, on_complete = std::move(on_complete)]() mutable {
+        tray_.SetStatus(text.empty() ? "No speech" : "Ready");
         OverlayFor(device_id).ShowFinalCountdown(text, duration_ms, std::move(on_complete));
     });
 }
@@ -325,10 +622,60 @@ void Gtk4App::ShowPausedFinal(const std::string& text, const std::optional<std::
     RunOnUiThread([this, text, device_id] { OverlayFor(device_id).ShowPausedFinal(text); });
 }
 
+void Gtk4App::ShowPausedConfirmation(std::uint64_t confirmation_id,
+                                     const std::string& text,
+                                     const std::optional<std::string>& device_id,
+                                     const ConfirmationShortcuts& shortcuts) {
+    RunOnUiThread([this, confirmation_id, text, device_id, shortcuts] {
+        OverlayFor(device_id).ShowPausedConfirmation(
+            confirmation_id,
+            text,
+            shortcuts,
+            [this](std::uint64_t id, std::string edited, bool use_current_field) {
+                if (coordinator_) coordinator_->ConfirmPendingPaste(id, edited, use_current_field);
+            },
+            [this](std::uint64_t id) {
+                if (coordinator_) coordinator_->DismissPendingConfirmation(id);
+            });
+    });
+}
+
+void Gtk4App::SetConfirmationShortcuts(const std::optional<std::string>& device_id,
+                                       const ConfirmationShortcuts& shortcuts) {
+    RunOnUiThread([this, device_id, shortcuts] {
+        const auto key = device_id.value_or("__default__");
+        auto it = overlays_.find(key);
+        if (it != overlays_.end()) {
+            it->second->UpdateConfirmationShortcuts(shortcuts);
+        }
+    });
+}
+
+void Gtk4App::ShowConfirmationSendFailure(const std::optional<std::string>& device_id) {
+    RunOnUiThread([this, device_id] {
+        OverlayFor(device_id).ShowConfirmationSendFailure();
+    });
+}
+
+std::optional<std::string> Gtk4App::CurrentConfirmationDraft(const std::optional<std::string>& device_id) {
+    const auto key = device_id.value_or("__default__");
+    auto it = overlays_.find(key);
+    if (it == overlays_.end()) return std::nullopt;
+    return it->second->CurrentConfirmationDraft();
+}
+
+void Gtk4App::ShowOutputModeToast(const std::string& text,
+                                  const std::optional<std::string>& device_id) {
+    RunOnUiThread([this, text, device_id] {
+        OverlayFor(device_id).ShowOutputModeToast(text);
+    });
+}
+
 void Gtk4App::ShowError(const std::string& text,
                         const std::optional<std::string>& device_id,
                         std::function<void()> on_complete) {
     RunOnUiThread([this, text, device_id, on_complete = std::move(on_complete)]() mutable {
+        tray_.SetStatus("Error: " + text);
         OverlayFor(device_id).ShowError(text, std::move(on_complete));
     });
 }
@@ -340,6 +687,10 @@ void Gtk4App::ShowCloudUpgrade(const std::string& message,
         OverlayFor(device_id).ShowMessage(message);
         if (!url.empty()) g_app_info_launch_default_for_uri(url.c_str(), nullptr, nullptr);
     });
+}
+
+void Gtk4App::HideShortRecording(const std::string& device_id) {
+    RunOnUiThread([this, device_id] { OverlayFor(device_id).HideShortRecording(); });
 }
 
 void Gtk4App::HideOverlay(std::function<void()> on_hidden) {

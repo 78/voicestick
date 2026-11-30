@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <deque>
+#include <memory>
 #include <set>
 #include <thread>
 #include <utility>
@@ -28,6 +30,9 @@ constexpr const char* kControlTxUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5102";
 constexpr const char* kControlRxUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5103";
 constexpr const char* kOtaRxUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5104";
 constexpr const char* kOtaStateUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5105";
+constexpr const char* kPairingAdvUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5106";
+constexpr const char* kReconnectAdvUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107";
+constexpr const char* kAuthorizedUuid = "8f2f0b84-6e6f-4b23-88f7-3a3ceafc5108";
 
 std::string Lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
@@ -86,12 +91,82 @@ bool PropertyBool(GDBusProxy* proxy, const char* name) {
     return result;
 }
 
-int PropertyInt16(GDBusProxy* proxy, const char* name) {
+std::optional<int> PropertyOptionalInt16(GDBusProxy* proxy, const char* name) {
     auto* value = GetProperty(proxy, name);
-    if (!value) return 0;
+    if (!value) return std::nullopt;
     const int result = g_variant_get_int16(value);
     g_variant_unref(value);
     return result;
+}
+
+std::vector<std::string> PropertyStringArray(GDBusProxy* proxy, const char* name) {
+    std::vector<std::string> out;
+    auto* value = GetProperty(proxy, name);
+    if (!value) return out;
+    GVariantIter iter;
+    g_variant_iter_init(&iter, value);
+    const gchar* item = nullptr;
+    while (g_variant_iter_next(&iter, "&s", &item)) {
+        if (item) out.emplace_back(item);
+    }
+    g_variant_unref(value);
+    return out;
+}
+
+bool ContainsUuid(const std::vector<std::string>& uuids, const char* target) {
+    return std::any_of(uuids.begin(), uuids.end(), [&](const std::string& uuid) {
+        return UuidMatch(uuid, target);
+    });
+}
+
+enum class PairingAdvertisement { None, Legacy, PairingWindow };
+
+bool HasAdvertisingUpdate(GVariant* properties) {
+    for (const char* field : {"RSSI", "AdvertisingFlags", "ManufacturerData", "ServiceData"}) {
+        if (auto* value = g_variant_lookup_value(properties, field, nullptr)) {
+            g_variant_unref(value);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsConnectedVoiceStickBond(GDBusProxy* device) {
+    return PropertyBool(device, "Connected") && PropertyBool(device, "Bonded") &&
+           PropertyBool(device, "ServicesResolved") &&
+           ContainsUuid(PropertyStringArray(device, "UUIDs"), kServiceUuid);
+}
+
+PairingAdvertisement GetPairingAdvertisement(GDBusProxy* device, int rssi) {
+    if (rssi >= 0 || PropertyBool(device, "Connected")) return PairingAdvertisement::None;
+
+    // BlueZ can retain the pairing UUID from an earlier scan while RSSI is
+    // refreshed by reconnect advertisements. Those clear both GAP discoverable bits.
+    if (auto* flags = GetProperty(device, "AdvertisingFlags")) {
+        gsize length = 0;
+        const auto* bytes = static_cast<const guint8*>(g_variant_get_fixed_array(flags, &length, 1));
+        const bool non_discoverable = length > 0 && (bytes[0] & 0x03) == 0;
+        g_variant_unref(flags);
+        if (non_discoverable) return PairingAdvertisement::None;
+    }
+    const auto uuids = PropertyStringArray(device, "UUIDs");
+    if (ContainsUuid(uuids, kPairingAdvUuid)) return PairingAdvertisement::PairingWindow;
+    if (ContainsUuid(uuids, kServiceUuid) && !ContainsUuid(uuids, kReconnectAdvUuid))
+        return PairingAdvertisement::Legacy;
+    return PairingAdvertisement::None;
+}
+
+bool IsAuthOrBondError(std::string_view message) {
+    const auto lower = Lower(std::string(message));
+    return lower.find("authentication") != std::string::npos ||
+           lower.find("encryption") != std::string::npos ||
+           lower.find("notpermitted") != std::string::npos ||
+           lower.find("not authorized") != std::string::npos ||
+           lower.find("insufficient") != std::string::npos ||
+           lower.find("key missing") != std::string::npos ||
+           lower.find("pin or key") != std::string::npos ||
+           lower.find("removed pairing") != std::string::npos ||
+           lower.find("bonding") != std::string::npos;
 }
 
 GDBusProxy* MakeProxy(GDBusConnection* connection, const char* path, const char* iface) {
@@ -105,17 +180,93 @@ GDBusProxy* MakeProxy(GDBusConnection* connection, const char* path, const char*
     return proxy;
 }
 
-bool Call(GDBusProxy* proxy, const char* method, GVariant* args = nullptr) {
+bool CallWithError(GDBusProxy* proxy, const char* method, GVariant* args, std::string* error_out,
+                   int timeout_ms = 15000) {
     GError* error = nullptr;
     auto* result = g_dbus_proxy_call_sync(proxy, method, args, G_DBUS_CALL_FLAGS_NONE,
-                                          15000, nullptr, &error);
+                                          timeout_ms, nullptr, &error);
     if (error) {
+        if (error_out) *error_out = error->message ? error->message : "";
         LogBle(std::string(method) + " failed: " + error->message);
         g_error_free(error);
         return false;
     }
     if (result) g_variant_unref(result);
     return true;
+}
+
+bool Call(GDBusProxy* proxy, const char* method, GVariant* args = nullptr) {
+    return CallWithError(proxy, method, args, nullptr);
+}
+
+// The physical pairing button authorizes this VoiceStick. Register only for
+// our outgoing Pair call; the desktop agent still handles other applications.
+bool PairVoiceStick(GDBusProxy* device, std::string* error) {
+    constexpr char path[] = "/me/voicestick/PairingAgent";
+    constexpr char xml[] = "<node><interface name='org.bluez.Agent1'>"
+        "<method name='Release'/><method name='Cancel'/>"
+        "<method name='RequestAuthorization'><arg type='o' direction='in'/></method>"
+        "</interface></node>";
+    static const GDBusInterfaceVTable handlers = {
+        [](GDBusConnection*, const gchar* sender, const gchar*, const gchar*, const gchar* method,
+           GVariant* args, GDBusMethodInvocation* reply, gpointer data) {
+            auto* selected = G_DBUS_PROXY(data);
+            gchar* bluez = g_dbus_proxy_get_name_owner(selected);
+            bool allow = bluez && g_strcmp0(bluez, sender) == 0;
+            g_free(bluez);
+            if (g_str_equal(method, "RequestAuthorization")) {
+                const gchar* peer = nullptr;
+                g_variant_get(args, "(&o)", &peer);
+                allow = allow && g_str_equal(peer, g_dbus_proxy_get_object_path(selected));
+            }
+            if (allow) g_dbus_method_invocation_return_value(reply, nullptr);
+            else g_dbus_method_invocation_return_dbus_error(reply, "org.bluez.Error.Rejected",
+                                                            "Device was not selected for pairing");
+        }, nullptr, nullptr, {}
+    };
+    auto* conn = g_dbus_proxy_get_connection(device);
+    auto* info = g_dbus_node_info_new_for_xml(xml, nullptr);
+    auto id = g_dbus_connection_register_object(conn, path, info->interfaces[0], &handlers,
+                                                g_object_ref(device), g_object_unref, nullptr);
+    if (!id) g_object_unref(device);
+    g_dbus_node_info_unref(info);
+    auto* manager = id ? MakeProxy(conn, "/org/bluez", "org.bluez.AgentManager1") : nullptr;
+    const bool registered = manager && Call(manager, "RegisterAgent",
+                                             g_variant_new("(os)", path, "NoInputNoOutput"));
+    const bool paired = CallWithError(device, "Pair", nullptr, error, 60000);
+    if (registered) Call(manager, "UnregisterAgent", g_variant_new("(o)", path));
+    if (manager) g_object_unref(manager);
+    if (id) g_dbus_connection_unregister_object(conn, id);
+    return paired;
+}
+
+std::optional<ByteVector> ReadCharacteristic(GDBusConnection* connection,
+                                             const std::string& path,
+                                             std::string* error_out = nullptr) {
+    auto* proxy = MakeProxy(connection, path.c_str(), kGattCharIface);
+    if (!proxy) return std::nullopt;
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    GError* error = nullptr;
+    auto* result = g_dbus_proxy_call_sync(proxy, "ReadValue", g_variant_new("(a{sv})", &opts),
+                                          G_DBUS_CALL_FLAGS_NONE, 15000, nullptr, &error);
+    g_object_unref(proxy);
+    if (error) {
+        if (error_out) *error_out = error->message ? error->message : "";
+        LogBle(std::string("ReadValue failed: ") + error->message);
+        g_error_free(error);
+        return std::nullopt;
+    }
+    if (!result) return std::nullopt;
+    GVariant* value = nullptr;
+    g_variant_get(result, "(@ay)", &value);
+    g_variant_unref(result);
+    if (!value) return std::nullopt;
+    gsize n = 0;
+    const auto* bytes = static_cast<const std::uint8_t*>(g_variant_get_fixed_array(value, &n, 1));
+    ByteVector out(bytes, bytes + n);
+    g_variant_unref(value);
+    return out;
 }
 
 std::string TruncateUiText(std::string_view text) {
@@ -147,56 +298,6 @@ bool WriteCharacteristic(GDBusConnection* connection, const std::string& path, c
     return ok;
 }
 
-struct FrameWriteContext {
-    GDBusConnection* connection = nullptr;
-    std::string path;
-    std::vector<ByteVector> frames;
-    std::size_t index = 0;
-};
-
-void WriteNextFrame(FrameWriteContext* ctx);
-
-void WriteNextFrame(FrameWriteContext* ctx) {
-    if (!ctx || ctx->index >= ctx->frames.size()) {
-        if (ctx) {
-            if (ctx->connection) g_object_unref(ctx->connection);
-            delete ctx;
-        }
-        return;
-    }
-    auto* proxy = MakeProxy(ctx->connection, ctx->path.c_str(), kGattCharIface);
-    if (!proxy) {
-        if (ctx->connection) g_object_unref(ctx->connection);
-        delete ctx;
-        return;
-    }
-    const auto& frame = ctx->frames[ctx->index++];
-    g_dbus_proxy_call(proxy, "WriteValue", WriteValueArgs(frame), G_DBUS_CALL_FLAGS_NONE, 3000, nullptr,
-        [](GObject* source, GAsyncResult* result, gpointer user_data) {
-            auto* ctx = static_cast<FrameWriteContext*>(user_data);
-            GError* error = nullptr;
-            auto* reply = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), result, &error);
-            if (error) {
-                LogBle(std::string("WriteValue failed: ") + error->message);
-                g_error_free(error);
-            }
-            if (reply) g_variant_unref(reply);
-            g_object_unref(source);
-            WriteNextFrame(ctx);
-        }, ctx);
-}
-
-void WriteFramesAsync(GDBusConnection* connection, const std::string& path, std::vector<ByteVector> frames) {
-    if (!connection || path.empty() || frames.empty()) return;
-    auto* ctx = new FrameWriteContext{
-        static_cast<GDBusConnection*>(g_object_ref(connection)),
-        path,
-        std::move(frames),
-        0,
-    };
-    WriteNextFrame(ctx);
-}
-
 } // namespace
 
 struct BleCentralBluez::Impl {
@@ -204,20 +305,33 @@ struct BleCentralBluez::Impl {
 
     struct DeviceProtocolState {
         std::size_t max_write_len = 20;
+        std::size_t ota_max_write_len = 20;
         ControlReassembler control_reassembler;
         std::uint8_t next_control_msg_id = 1;
-        std::uint32_t next_rpc_id = 1;
         std::map<std::uint32_t, RpcCallback> pending_rpcs;
+        std::deque<ByteVector> control_write_queue;
+        bool control_write_in_flight = false;
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
         std::uint16_t audio_in_stream_id = 0;
+        std::optional<InteractionMode> audio_in_mode;
+        bool audio_in_in_flight = false;
+        std::uint16_t imu_stream_id = 0;
+        bool imu_in_flight = false;
+        bool imu_include_gyro = false;
+        int imu_rate_hz = 0;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
         bool initialized = false;
         std::optional<std::string> last_display_scene;
         std::optional<std::string> last_display_text;
+        std::uint64_t display_request = 0;
+        gint64 legacy_ready_sent_at_us = 0;
     };
 
+    // Keep late replies and timeouts from matching a new session after reconnect.
+    std::uint32_t next_rpc_id = 1;
+    std::uint64_t next_display_request = 0;
     BleCentralBluez* owner = nullptr;
     GDBusConnection* connection = nullptr;
     GDBusProxy* adapter = nullptr;
@@ -230,26 +344,39 @@ struct BleCentralBluez::Impl {
     mutable std::mutex mutex;
     std::set<std::string> paired_ids;
     std::map<std::string, ScannedBleDevice> scanned;
+    std::map<std::string, ScannedBleDevice> pairing_scanned;
     std::map<std::string, std::string> sessions;  // device_id -> device path
     std::map<std::string, std::string> control_paths;
+    std::map<std::string, GDBusProxy*> control_proxies;
     std::map<std::string, std::string> ota_rx_paths;
     std::map<std::string, DeviceProtocolState> proto_states;
     std::map<std::string, guint> notify_subs;
     std::map<std::string, std::vector<GDBusProxy*>> notify_proxies;
     std::map<std::string, gint64> last_connect_try;
+    gint64 last_scan_publish_us = 0;
     std::set<std::string> cancelled;
     std::set<std::string> connecting;
+    std::set<std::string> stale_bond_ids;
     std::vector<std::pair<std::string, AudioStreamFrame>> audio_queue;
     guint audio_idle = 0;
     std::atomic<bool> alive{true};
+    std::shared_ptr<std::atomic<bool>> alive_token = std::make_shared<std::atomic<bool>>(true);
+    std::atomic<std::uint64_t> pairing_generation{0};
     bool pairing_scan = false;
     bool discovering = false;
-    bool firmware_cancel = false;
+    std::atomic<bool> firmware_cancel{false};
+    std::string ota_active_device_id;
+    std::uint32_t ota_transfer_id = 0;
+    std::uint32_t ota_total_bytes = 0;
+    std::uint32_t ota_next_transfer_id = 1;
 
     void PublishScan() {
         if (!owner || !owner->on_scan_updated) return;
         std::vector<ScannedBleDevice> devices;
-        for (const auto& [_, device] : scanned) devices.push_back(device);
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& [_, device] : pairing_scanned) devices.push_back(device);
+        }
         RunOnUiThread([owner = owner, devices = std::move(devices)] {
             if (owner->on_scan_updated) owner->on_scan_updated(devices);
         });
@@ -268,8 +395,7 @@ struct BleCentralBluez::Impl {
 
     void EnsureDiscovery() {
         if (!adapter) return;
-        discovering = PropertyBool(adapter, "Discovering");
-        if (discovering) return;
+        if (discovering && PropertyBool(adapter, "Discovering")) return;
         GVariantBuilder filter;
         g_variant_builder_init(&filter, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&filter, "{sv}", "Transport", g_variant_new_string("le"));
@@ -280,9 +406,7 @@ struct BleCentralBluez::Impl {
     }
 
     void MaybeStopDiscovery() {
-        if (!adapter) return;
-        discovering = PropertyBool(adapter, "Discovering");
-        if (!discovering) return;
+        if (!adapter || !discovering) return;
         std::lock_guard lock(mutex);
         if (pairing_scan || sessions.size() < paired_ids.size()) return;
         Call(adapter, "StopDiscovery");
@@ -312,16 +436,46 @@ struct BleCentralBluez::Impl {
         return {};
     }
 
+    void FailOta(const std::string& message) {
+        std::function<void(bool, std::string)> done;
+        {
+            std::lock_guard lock(mutex);
+            done = std::move(ota_done);
+            ota_done = {};
+            ota_progress = {};
+            ota_active_device_id.clear();
+            ota_transfer_id = 0;
+            ota_total_bytes = 0;
+        }
+        if (done) {
+            RunOnUiThread([done = std::move(done), message]() mutable {
+                done(false, message);
+            });
+        }
+    }
+
     void DropSession(const std::string& device_id, const char* reason) {
         bool had = false;
+        bool was_ota_target = false;
+        GDBusProxy* old_control_proxy = nullptr;
         {
             std::lock_guard lock(mutex);
             had = sessions.erase(device_id) > 0;
             control_paths.erase(device_id);
+            if (auto it = control_proxies.find(device_id); it != control_proxies.end()) {
+                old_control_proxy = it->second;
+                control_proxies.erase(it);
+            }
             ota_rx_paths.erase(device_id);
             proto_states.erase(device_id);
+            was_ota_target = (ota_active_device_id == device_id);
         }
+        if (old_control_proxy) g_object_unref(old_control_proxy);
         CleanupNotify(device_id);
+        if (was_ota_target) {
+            firmware_cancel = true;
+            FailOta("Device disconnected during firmware update");
+        }
         if (had) {
             LogBle(std::string("Disconnected ") + device_id + " (" + reason + ")");
             PublishConnections();
@@ -338,17 +492,18 @@ struct BleCentralBluez::Impl {
         if (!device_id.empty()) DropSession(device_id, reason);
     }
 
-    void HandleDevice(const std::string& path) {
+    void HandleDevice(const std::string& path, bool advertising_update = false) {
         auto* proxy = MakeProxy(connection, path.c_str(), kDeviceIface);
         if (!proxy) return;
         const auto name = PropertyString(proxy, "Name");
         const auto alias = PropertyString(proxy, "Alias");
         const auto address = PropertyString(proxy, "Address");
         const auto address_type = Lower(PropertyString(proxy, "AddressType"));
-        const int rssi = PropertyInt16(proxy, "RSSI");
+        const int rssi = PropertyOptionalInt16(proxy, "RSSI").value_or(0);
         auto device_id = BleProtocol::DeviceIdFromName(name.empty() ? alias : name);
         if (!device_id && !name.empty()) device_id = BleProtocol::DeviceIdFromName(alias);
         if (device_id && device_id->size() == 4) {
+            const auto advertisement = GetPairingAdvertisement(proxy, rssi);
             ScannedBleDevice scanned_device;
             scanned_device.device_id = *device_id;
             scanned_device.name = name.empty() ? alias : name;
@@ -358,18 +513,54 @@ struct BleCentralBluez::Impl {
                                               : BluetoothAddressKind::kPublic;
             scanned_device.rssi = rssi;
             scanned_device.object_path = path;
+            scanned_device.requires_authorization = advertisement == PairingAdvertisement::PairingWindow;
+            bool scan_changed = false;
             {
                 std::lock_guard lock(mutex);
+                scanned_device.restore_connection = !paired_ids.contains(*device_id) &&
+                                                    IsConnectedVoiceStickBond(proxy);
                 scanned[*device_id] = scanned_device;
+                auto prev = pairing_scanned.find(*device_id);
+                // BlueZ also returns old RSSI and UUIDs when enumerating known devices.
+                // Admit a disconnected device only on a scan report in this window.
+                const bool seen_in_scan = advertising_update ||
+                    (prev != pairing_scanned.end() && !prev->second.restore_connection &&
+                     prev->second.object_path == path);
+                if (pairing_scan && (scanned_device.restore_connection ||
+                    (seen_in_scan && advertisement != PairingAdvertisement::None))) {
+                    const bool structural_change =
+                        prev == pairing_scanned.end() ||
+                        prev->second.name != scanned_device.name ||
+                        prev->second.restore_connection != scanned_device.restore_connection ||
+                        prev->second.requires_authorization != scanned_device.requires_authorization;
+                    const bool rssi_changed =
+                        prev != pairing_scanned.end() && prev->second.rssi != scanned_device.rssi;
+                    if (structural_change) {
+                        pairing_scanned[*device_id] = scanned_device;
+                        last_scan_publish_us = g_get_monotonic_time();
+                        scan_changed = true;
+                    } else if (rssi_changed) {
+                        const gint64 now = g_get_monotonic_time();
+                        if (now - last_scan_publish_us >= 1000 * 1000) {
+                            pairing_scanned[*device_id] = scanned_device;
+                            last_scan_publish_us = now;
+                            scan_changed = true;
+                        }
+                    }
+                } else if (pairing_scanned.erase(*device_id) > 0) {
+                    last_scan_publish_us = g_get_monotonic_time();
+                    scan_changed = true;
+                }
             }
-            if (pairing_scan) PublishScan();
+            if (pairing_scan && scan_changed) PublishScan();
             bool should_connect = false;
             {
                 std::lock_guard lock(mutex);
-                should_connect = paired_ids.contains(*device_id) &&
+                should_connect = !pairing_scan && paired_ids.contains(*device_id) &&
                                  !sessions.contains(*device_id) &&
                                  !connecting.contains(*device_id) &&
-                                 !cancelled.contains(*device_id);
+                                 !cancelled.contains(*device_id) &&
+                                 !stale_bond_ids.contains(*device_id);
             }
             if (should_connect) ConnectPath(*device_id, path);
         }
@@ -380,7 +571,7 @@ struct BleCentralBluez::Impl {
         {
             std::lock_guard lock(mutex);
             if (!alive || sessions.contains(device_id) || connecting.contains(device_id) ||
-                cancelled.contains(device_id)) {
+                cancelled.contains(device_id) || stale_bond_ids.contains(device_id)) {
                 return;
             }
             const gint64 now = g_get_monotonic_time();
@@ -397,9 +588,15 @@ struct BleCentralBluez::Impl {
         // to deadlock here).
         std::thread([this, device_id, path] {
             bool resolved = false;
+            bool auth_error = false;
             auto* device = MakeProxy(connection, path.c_str(), kDeviceIface);
             if (device) {
-                const bool connected = PropertyBool(device, "Connected") || Call(device, "Connect");
+                std::string connect_err;
+                const bool connected = PropertyBool(device, "Connected") ||
+                                       CallWithError(device, "Connect", nullptr, &connect_err);
+                if (!connected && IsAuthOrBondError(connect_err)) {
+                    auth_error = true;
+                }
                 if (connected) {
                     for (int i = 0; i < 40 && alive && !PropertyBool(device, "ServicesResolved"); ++i) {
                         g_usleep(100 * 1000);
@@ -408,17 +605,30 @@ struct BleCentralBluez::Impl {
                 }
                 g_object_unref(device);
             }
-            RunOnUiThread([this, device_id, path, resolved] {
-                FinishConnect(device_id, path, resolved);
+            RunOnUiThread([this, device_id, path, resolved, auth_error] {
+                FinishConnect(device_id, path, resolved, auth_error);
             });
         }).detach();
     }
 
-    void FinishConnect(const std::string& device_id, const std::string& path, bool resolved) {
+    void FinishConnect(const std::string& device_id, const std::string& path,
+                       bool resolved, bool auth_error) {
         {
             std::lock_guard lock(mutex);
             connecting.erase(device_id);
-            if (!alive || cancelled.contains(device_id)) return;
+            if (!alive || cancelled.contains(device_id) || !paired_ids.contains(device_id)) return;
+        }
+        if (auth_error) {
+            {
+                std::lock_guard lock(mutex);
+                stale_bond_ids.insert(device_id);
+            }
+            LogBle("Stale Bluetooth pairing detected for " + device_id + "; pausing reconnects");
+            if (owner && owner->on_connection_error) {
+                owner->on_connection_error(device_id,
+                    "Forget VS-" + device_id + " in Bluetooth settings and pair again");
+            }
+            return;
         }
         if (!resolved) {
             LogBle("Connect failed for " + device_id);
@@ -428,18 +638,29 @@ struct BleCentralBluez::Impl {
             EnsureDiscovery();
             return;
         }
-        if (!SubscribeGatt(device_id, path)) {
-            LogBle("GATT subscribe failed for " + device_id);
+        bool gatt_auth_error = false;
+        if (!SubscribeGatt(device_id, path, &gatt_auth_error)) {
+            LogBle("GATT subscribe/authorization failed for " + device_id);
+            if (gatt_auth_error) {
+                std::lock_guard lock(mutex);
+                stale_bond_ids.insert(device_id);
+            }
             if (auto* device = MakeProxy(connection, path.c_str(), kDeviceIface)) {
                 Call(device, "Disconnect");
                 g_object_unref(device);
             }
-            EnsureDiscovery();
+            if (gatt_auth_error && owner && owner->on_connection_error) {
+                owner->on_connection_error(device_id,
+                    "Forget VS-" + device_id + " in Bluetooth settings and pair again");
+            } else {
+                EnsureDiscovery();
+            }
             return;
         }
         {
             std::lock_guard lock(mutex);
             sessions[device_id] = path;
+            stale_bond_ids.erase(device_id);
         }
         LogBle("Connected " + device_id + "; starting Protocol v2 handshake");
         PublishConnections();
@@ -447,8 +668,63 @@ struct BleCentralBluez::Impl {
         MaybeStopDiscovery();
     }
 
+    void ScheduleControlPump(const std::string& device_id) {
+        RunOnUiThread([this, token = alive_token, device_id] {
+            if (!token->load()) return;
+            PumpControlWriteQueue(device_id);
+        });
+    }
+
+    void PumpControlWriteQueue(const std::string& device_id) {
+        if (!alive || !connection) return;
+        ByteVector frame;
+        GDBusProxy* proxy = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            auto state_it = proto_states.find(device_id);
+            if (state_it == proto_states.end()) return;
+            auto& state = state_it->second;
+            if (state.control_write_in_flight || state.control_write_queue.empty()) return;
+            auto proxy_it = control_proxies.find(device_id);
+            if (proxy_it == control_proxies.end() || !proxy_it->second) return;
+            frame = std::move(state.control_write_queue.front());
+            state.control_write_queue.pop_front();
+            state.control_write_in_flight = true;
+            proxy = G_DBUS_PROXY(g_object_ref(proxy_it->second));
+        }
+        struct ControlWriteCtx {
+            Impl* impl;
+            std::shared_ptr<std::atomic<bool>> alive_token;
+            std::string device_id;
+        };
+        auto* ctx = new ControlWriteCtx{this, alive_token, device_id};
+        g_dbus_proxy_call(proxy, "WriteValue", WriteValueArgs(frame), G_DBUS_CALL_FLAGS_NONE, 6500, nullptr,
+            [](GObject* source, GAsyncResult* result, gpointer user_data) {
+                std::unique_ptr<ControlWriteCtx> ctx(static_cast<ControlWriteCtx*>(user_data));
+                GError* error = nullptr;
+                auto* reply = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), result, &error);
+                if (error) {
+                    LogBle(std::string("WriteValue failed: ") + error->message);
+                    g_error_free(error);
+                }
+                if (reply) g_variant_unref(reply);
+                g_object_unref(source);
+                if (!ctx->alive_token->load()) return;
+                {
+                    std::lock_guard lock(ctx->impl->mutex);
+                    auto it = ctx->impl->proto_states.find(ctx->device_id);
+                    auto proxy = ctx->impl->control_proxies.find(ctx->device_id);
+                    if (it == ctx->impl->proto_states.end() || proxy == ctx->impl->control_proxies.end() ||
+                        G_OBJECT(proxy->second) != source) return;
+                    it->second.control_write_in_flight = false;
+                }
+                ctx->impl->PumpControlWriteQueue(ctx->device_id);
+            }, ctx);
+    }
+
     struct RpcTimeoutCtx {
         Impl* impl;
+        std::shared_ptr<std::atomic<bool>> alive_token;
         std::string device_id;
         std::uint32_t rpc_id;
     };
@@ -456,38 +732,39 @@ struct BleCentralBluez::Impl {
     void SendRpc(const std::string& device_id,
                  std::function<std::string(std::uint32_t)> build_json,
                  RpcCallback completion = {},
-                 guint timeout_ms = 3000) {
-        std::string control_path;
+                 guint timeout_ms = 8000) {
         std::uint32_t rpc_id = 0;
-        std::vector<ByteVector> frames;
         {
-            std::lock_guard lock(mutex);
-            auto path_it = control_paths.find(device_id);
-            if (path_it == control_paths.end()) {
+            std::unique_lock lock(mutex);
+            if (!alive || !control_paths.contains(device_id)) {
+                lock.unlock();
                 if (completion) completion(std::nullopt);
                 return;
             }
-            control_path = path_it->second;
             auto& state = proto_states[device_id];
-            rpc_id = state.next_rpc_id++;
-            if (state.next_rpc_id == 0) state.next_rpc_id = 1;
+            rpc_id = next_rpc_id++;
+            if (next_rpc_id == 0) next_rpc_id = 1;
             const std::string json = build_json(rpc_id);
-            frames = BleProtocol::EncodeControlFrames(json, state.max_write_len, state.next_control_msg_id);
+            auto frames = BleProtocol::EncodeControlFrames(json, state.max_write_len, state.next_control_msg_id);
             if (frames.empty()) {
+                lock.unlock();
                 if (completion) completion(std::nullopt);
                 return;
             }
             if (completion) {
                 state.pending_rpcs[rpc_id] = std::move(completion);
             }
+            for (auto& frame : frames) {
+                state.control_write_queue.push_back(std::move(frame));
+            }
         }
-        WriteFramesAsync(connection, control_path, std::move(frames));
+        ScheduleControlPump(device_id);
         if (timeout_ms > 0) {
-            auto* ctx = new RpcTimeoutCtx{this, device_id, rpc_id};
+            auto* ctx = new RpcTimeoutCtx{this, alive_token, device_id, rpc_id};
             g_timeout_add(timeout_ms, [](gpointer user_data) -> gboolean {
-                auto* ctx = static_cast<RpcTimeoutCtx*>(user_data);
+                std::unique_ptr<RpcTimeoutCtx> ctx(static_cast<RpcTimeoutCtx*>(user_data));
                 RpcCallback cb;
-                if (ctx->impl->alive) {
+                if (ctx->alive_token->load()) {
                     std::lock_guard lock(ctx->impl->mutex);
                     auto state_it = ctx->impl->proto_states.find(ctx->device_id);
                     if (state_it != ctx->impl->proto_states.end()) {
@@ -498,25 +775,75 @@ struct BleCentralBluez::Impl {
                         }
                     }
                 }
-                delete ctx;
                 if (cb) cb(std::nullopt);
                 return G_SOURCE_REMOVE;
             }, ctx);
         }
     }
 
-    void ProbeLegacyDeviceInfo(const std::string& device_id) {
-        std::string control_path;
+    void WriteDisplay(const std::string& device_id, const std::string& scene, const std::string& text,
+                      std::uint64_t request, bool retry) {
+        SendRpc(device_id, [scene, text](std::uint32_t id) {
+            return BleProtocol::RpcDisplaySet(id, scene, text);
+        }, [this, device_id, scene, text, request, retry](std::optional<ControlRpcResponse> reply) {
+            if (reply && !reply->is_error) return;
+            {
+                std::lock_guard lock(mutex);
+                auto it = proto_states.find(device_id);
+                if (!alive || it == proto_states.end() || it->second.display_request != request) return;
+                if (reply || !retry) {
+                    it->second.last_display_scene.reset();
+                    it->second.last_display_text.reset();
+                    return;
+                }
+            }
+            // display.set is idempotent. Only repeat the latest desired scene.
+            WriteDisplay(device_id, scene, text, request, false);
+        }, 8000);
+    }
+
+    void SendControlNotification(const std::string& device_id, std::string_view json) {
+        bool queued = false;
         {
             std::lock_guard lock(mutex);
-            auto it = control_paths.find(device_id);
-            if (it == control_paths.end()) return;
-            control_path = it->second;
+            if (!alive || !control_paths.contains(device_id)) return;
+            auto& state = proto_states[device_id];
+            auto frames = BleProtocol::EncodeControlFrames(json, state.max_write_len, state.next_control_msg_id);
+            for (auto& frame : frames) {
+                state.control_write_queue.push_back(std::move(frame));
+                queued = true;
+            }
         }
-        WriteFramesAsync(connection, control_path, {
-            BleProtocol::LegacyGetDeviceInfoPayload(),
-            BleProtocol::LegacyUiStateReadyPayload(),
-        });
+        if (queued) ScheduleControlPump(device_id);
+    }
+
+    bool EnsureLegacyReadySent(const std::string& device_id) {
+        {
+            std::lock_guard lock(mutex);
+            if (!alive || !control_paths.contains(device_id)) return false;
+            auto state_it = proto_states.find(device_id);
+            if (state_it == proto_states.end()) return false;
+            if (state_it->second.legacy_ready_sent_at_us != 0) return false;
+            state_it->second.legacy_ready_sent_at_us = g_get_monotonic_time();
+            state_it->second.control_write_queue.push_back(BleProtocol::LegacyUiStateReadyPayload());
+        }
+        ScheduleControlPump(device_id);
+        return true;
+    }
+
+    void ProbeLegacyDeviceInfo(const std::string& device_id) {
+        {
+            std::lock_guard lock(mutex);
+            if (!alive || !control_paths.contains(device_id)) return;
+            auto state_it = proto_states.find(device_id);
+            if (state_it == proto_states.end()) return;
+            state_it->second.control_write_queue.push_back(BleProtocol::LegacyGetDeviceInfoPayload());
+            if (state_it->second.legacy_ready_sent_at_us == 0) {
+                state_it->second.legacy_ready_sent_at_us = g_get_monotonic_time();
+                state_it->second.control_write_queue.push_back(BleProtocol::LegacyUiStateReadyPayload());
+            }
+        }
+        ScheduleControlPump(device_id);
         LogBle("Legacy get_device_info + ready sent to " + device_id);
     }
 
@@ -537,6 +864,9 @@ struct BleCentralBluez::Impl {
                 proto_states[device_id].info = info;
             }
             if (owner && owner->on_device_info) owner->on_device_info(device_id, info);
+            if (info.battery && owner && owner->on_battery_changed) {
+                owner->on_battery_changed(device_id, *info.battery);
+            }
 
             SendRpc(device_id, [](std::uint32_t rpc_id) {
                 return BleProtocol::RpcDeviceReset(rpc_id);
@@ -565,7 +895,7 @@ struct BleCentralBluez::Impl {
                     if (owner && owner->on_device_ready) owner->on_device_ready(device_id, info);
                 });
             });
-        }, 1500);
+        });
     }
 
     void HandleControlMessage(const std::string& device_id, ControlMessage message) {
@@ -586,6 +916,12 @@ struct BleCentralBluez::Impl {
             return;
         }
         const auto& ev = message.control_event;
+        if (ev.event == "battery.changed" && ev.battery) {
+            if (owner && owner->on_battery_changed) {
+                owner->on_battery_changed(device_id, *ev.battery);
+            }
+            return;
+        }
         if (ev.event == "stream.closed" && ev.stream_id) {
             {
                 std::lock_guard lock(mutex);
@@ -593,6 +929,10 @@ struct BleCentralBluez::Impl {
                 if (state_it != proto_states.end()) {
                     if (state_it->second.audio_in_stream_id == *ev.stream_id) {
                         state_it->second.audio_in_stream_id = 0;
+                        state_it->second.audio_in_mode.reset();
+                    }
+                    if (state_it->second.imu_stream_id == *ev.stream_id) {
+                        state_it->second.imu_stream_id = 0;
                     }
                     if (state_it->second.input_stream_id == *ev.stream_id) {
                         state_it->second.input_stream_id = 0;
@@ -638,7 +978,8 @@ struct BleCentralBluez::Impl {
         }
     }
 
-    bool SubscribeGatt(const std::string& device_id, const std::string& device_path) {
+    bool SubscribeGatt(const std::string& device_id, const std::string& device_path,
+                       bool* auth_error_out = nullptr) {
         GError* error = nullptr;
         auto* result = g_dbus_connection_call_sync(
             connection, kBluez, "/", "org.freedesktop.DBus.ObjectManager",
@@ -662,7 +1003,9 @@ struct BleCentralBluez::Impl {
         std::string control_rx;
         std::string ota_rx;
         std::string ota_state;
+        std::string authorized_char;
         std::size_t control_mtu = 20;
+        std::size_t ota_mtu = 0;
         while (g_variant_iter_next(&iter, "{&o@a{sa{sv}}}", &path, &ifaces)) {
             if (std::string(path).rfind(device_path, 0) != 0) {
                 g_variant_unref(ifaces);
@@ -681,8 +1024,15 @@ struct BleCentralBluez::Impl {
                             control_mtu = static_cast<std::size_t>(mtu) - 3;
                         }
                     }
-                    if (UuidMatch(uuid, kOtaRxUuid)) ota_rx = path;
+                    if (UuidMatch(uuid, kOtaRxUuid)) {
+                        ota_rx = path;
+                        guint16 mtu = 0;
+                        if (g_variant_lookup(props, "MTU", "q", &mtu) && mtu > 3) {
+                            ota_mtu = static_cast<std::size_t>(mtu) - 3;
+                        }
+                    }
                     if (UuidMatch(uuid, kOtaStateUuid)) ota_state = path;
+                    if (UuidMatch(uuid, kAuthorizedUuid)) authorized_char = path;
                 }
                 g_variant_unref(props);
             }
@@ -694,14 +1044,38 @@ struct BleCentralBluez::Impl {
             LogBle("Missing VoiceStick characteristics on " + device_id);
             return false;
         }
+        if (!authorized_char.empty()) {
+            std::string read_err;
+            const auto auth_bytes = ReadCharacteristic(connection, authorized_char, &read_err);
+            if (!auth_bytes || auth_bytes->size() != 1 || (*auth_bytes)[0] != 1) {
+                LogBle("Host not authorized for " + device_id +
+                       (read_err.empty() ? "" : (": " + read_err)));
+                if (auth_error_out && IsAuthOrBondError(read_err)) {
+                    *auth_error_out = true;
+                }
+                return false;
+            }
+        }
+        auto* control_proxy = MakeProxy(connection, control_rx.c_str(), kGattCharIface);
+        if (!control_proxy) {
+            LogBle("Failed to create control_rx proxy for " + device_id);
+            return false;
+        }
+        GDBusProxy* old_control_proxy = nullptr;
         {
             std::lock_guard lock(mutex);
             control_paths[device_id] = control_rx;
+            if (auto prev = control_proxies.find(device_id); prev != control_proxies.end()) {
+                old_control_proxy = prev->second;
+            }
+            control_proxies[device_id] = control_proxy;
             ota_rx_paths[device_id] = ota_rx;
             DeviceProtocolState state;
             state.max_write_len = std::max<std::size_t>(control_mtu, 20);
+            state.ota_max_write_len = ota_mtu > 0 ? ota_mtu : state.max_write_len;
             proto_states[device_id] = std::move(state);
         }
+        if (old_control_proxy) g_object_unref(old_control_proxy);
         StartNotify(device_id, control_tx, false);
         StartNotify(device_id, stream_tx, true);
         if (!ota_state.empty()) StartNotify(device_id, ota_state, false);
@@ -738,6 +1112,7 @@ struct BleCentralBluez::Impl {
                                     it->second.audio_in_stream_id != frame->stream_id) {
                                     accept = false;
                                 } else if (it != impl->proto_states.end() && frame->IsStart()) {
+                                    it->second.display_request = 0;
                                     it->second.last_display_scene = "recording";
                                     it->second.last_display_text = "";
                                 }
@@ -758,6 +1133,24 @@ struct BleCentralBluez::Impl {
                                 }, impl);
                             }
                         }
+                    } else if (payload[1] == BleProtocol::type_imu) {
+                        if (auto frame = BleProtocol::ParseImuStreamFrame(payload)) {
+                            bool accept = false;
+                            {
+                                std::lock_guard lock(impl->mutex);
+                                auto it = impl->proto_states.find(dev_id);
+                                if (it != impl->proto_states.end() &&
+                                    it->second.imu_stream_id != 0 &&
+                                    it->second.imu_stream_id == frame->stream_id) {
+                                    accept = true;
+                                }
+                            }
+                            if (accept) {
+                                RunOnUiThread([owner, dev_id, f = *frame] {
+                                    if (owner->on_imu_frame) owner->on_imu_frame(dev_id, f);
+                                });
+                            }
+                        }
                     } else if (payload[1] == BleProtocol::type_input) {
                         if (auto frame = BleProtocol::ParseInputStreamFrame(payload)) {
                             RunOnUiThread([impl, dev_id, f = *frame] {
@@ -768,16 +1161,7 @@ struct BleCentralBluez::Impl {
                 } else if (UuidMatch(uuid, kControlTxUuid)) {
                     if (payload.size() >= 4 && payload[0] == 1 && payload[1] == 0x10) {
                         if (auto legacy = BleProtocol::ParseLegacyDeviceInfo(payload)) {
-                            std::string control_path;
-                            {
-                                std::lock_guard lock(impl->mutex);
-                                auto it = impl->control_paths.find(dev_id);
-                                if (it != impl->control_paths.end()) control_path = it->second;
-                            }
-                            if (!control_path.empty()) {
-                                WriteFramesAsync(impl->connection, control_path,
-                                                 {BleProtocol::LegacyUiStateReadyPayload()});
-                            }
+                            impl->EnsureLegacyReadySent(dev_id);
                             RunOnUiThread([owner, dev_id, info = std::move(*legacy)] {
                                 if (owner->on_legacy_device_info) owner->on_legacy_device_info(dev_id, info);
                             });
@@ -815,14 +1199,26 @@ struct BleCentralBluez::Impl {
         if (!alive) return;
         std::vector<std::pair<std::string, std::string>> active;
         std::vector<std::string> missing;
+        std::vector<std::pair<std::string, std::string>> removed;
         {
             std::lock_guard lock(mutex);
-            for (const auto& [id, path] : sessions) active.emplace_back(id, path);
+            for (const auto& [id, path] : sessions) {
+                if (!paired_ids.contains(id)) {
+                    removed.emplace_back(id, path);
+                } else {
+                    active.emplace_back(id, path);
+                }
+            }
             for (const auto& id : paired_ids) {
-                if (!sessions.contains(id) && !connecting.contains(id) && !cancelled.contains(id)) {
+                if (!sessions.contains(id) && !connecting.contains(id) &&
+                    !cancelled.contains(id) && !stale_bond_ids.contains(id)) {
                     missing.push_back(id);
                 }
             }
+        }
+        for (const auto& [id, path] : removed) {
+            DropSession(id, "unpaired");
+            DisconnectPathAsync(path);
         }
         for (const auto& [id, path] : active) {
             auto* device = MakeProxy(connection, path.c_str(), kDeviceIface);
@@ -830,10 +1226,22 @@ struct BleCentralBluez::Impl {
             if (device) g_object_unref(device);
             if (!connected) DropSession(id, "connection lost");
         }
-        if (!missing.empty()) {
+        if (!pairing_scan && !missing.empty()) {
             EnsureDiscovery();
             RefreshKnownDevices();
         }
+    }
+
+    void DisconnectPathAsync(const std::string& path) {
+        if (!connection || path.empty()) return;
+        auto* conn = static_cast<GDBusConnection*>(g_object_ref(connection));
+        std::thread([conn, path] {
+            if (auto* device = MakeProxy(conn, path.c_str(), kDeviceIface)) {
+                Call(device, "Disconnect");
+                g_object_unref(device);
+            }
+            g_object_unref(conn);
+        }).detach();
     }
 
     std::string DeviceIdForProxy(GDBusProxy* proxy) const {
@@ -846,19 +1254,53 @@ struct BleCentralBluez::Impl {
     std::uint32_t ota_written = 0;
 
     void HandleOtaState(const FirmwareOtaStateEvent& event) {
-        if (event.written) ota_written = *event.written;
-        if (ota_progress) {
-            FirmwareUpdateProgress progress;
-            progress.written_bytes = static_cast<int>(ota_written);
-            progress.is_device_confirmed = event.written.has_value();
-            ota_progress(progress);
+        std::function<void(FirmwareUpdateProgress)> progress_cb;
+        std::function<void(bool, std::string)> done_cb;
+        FirmwareUpdateProgress progress;
+        bool has_progress = false;
+        bool finished = false;
+        bool ok = false;
+        std::string error_message;
+        {
+            std::lock_guard lock(mutex);
+            if (ota_transfer_id != 0 && event.transfer_id && *event.transfer_id != ota_transfer_id) {
+                return;
+            }
+            if (event.written) ota_written = *event.written;
+            if (ota_progress) {
+                progress.written_bytes = static_cast<int>(ota_written);
+                progress.total_bytes = static_cast<int>(event.size.value_or(ota_total_bytes));
+                progress.is_device_confirmed = event.written.has_value();
+                progress_cb = ota_progress;
+                has_progress = true;
+            }
+            if (event.event == "done" || event.event == "end") {
+                finished = true;
+                ok = true;
+                done_cb = std::move(ota_done);
+                ota_done = {};
+                ota_progress = {};
+                ota_active_device_id.clear();
+                ota_transfer_id = 0;
+                ota_total_bytes = 0;
+            } else if (event.event == "error" || event.event == "abort") {
+                finished = true;
+                ok = false;
+                error_message = event.code.empty() ? "OTA failed" : event.code;
+                done_cb = std::move(ota_done);
+                ota_done = {};
+                ota_progress = {};
+                ota_active_device_id.clear();
+                ota_transfer_id = 0;
+                ota_total_bytes = 0;
+            }
         }
-        if (event.event == "done" || event.event == "end") {
-            if (ota_done) ota_done(true, {});
-            ota_done = {};
-        } else if (event.event == "error" || event.event == "abort") {
-            if (ota_done) ota_done(false, event.code.empty() ? "OTA failed" : event.code);
-            ota_done = {};
+        if (has_progress || finished) {
+            RunOnUiThread([progress_cb = std::move(progress_cb), progress, has_progress,
+                           done_cb = std::move(done_cb), finished, ok, error_message]() mutable {
+                if (has_progress && progress_cb) progress_cb(progress);
+                if (finished && done_cb) done_cb(ok, error_message);
+            });
         }
     }
 
@@ -946,8 +1388,13 @@ void BleCentralBluez::Start() {
            GVariant* parameters, gpointer data) {
             auto* impl = static_cast<Impl*>(data);
             const gchar* path = nullptr;
-            g_variant_get(parameters, "(&oa{sa{sv}})", &path, nullptr);
-            if (path) impl->HandleDevice(path);
+            GVariant* interfaces = nullptr;
+            g_variant_get(parameters, "(&o@a{sa{sv}})", &path, &interfaces);
+            if (auto* device = g_variant_lookup_value(interfaces, kDeviceIface, G_VARIANT_TYPE_VARDICT)) {
+                impl->HandleDevice(path, HasAdvertisingUpdate(device));
+                g_variant_unref(device);
+            }
+            g_variant_unref(interfaces);
         },
         impl_.get(), nullptr);
 
@@ -967,6 +1414,16 @@ void BleCentralBluez::Start() {
                 while (g_variant_iter_next(&iter, "&s", &iface)) {
                     if (g_strcmp0(iface, kDeviceIface) == 0 && path) {
                         impl->DropSessionByPath(path, "device removed");
+                        bool removed;
+                        {
+                            std::lock_guard lock(impl->mutex);
+                            const auto matches = [path](const auto& entry) {
+                                return entry.second.object_path == path;
+                            };
+                            std::erase_if(impl->scanned, matches);
+                            removed = std::erase_if(impl->pairing_scanned, matches) != 0;
+                        }
+                        if (removed && impl->pairing_scan) impl->PublishScan();
                     }
                 }
                 g_variant_unref(ifaces);
@@ -984,13 +1441,14 @@ void BleCentralBluez::Start() {
             GVariant* changed = nullptr;
             g_variant_get(parameters, "(&s@a{sv}@as)", nullptr, &changed, nullptr);
             if (changed) {
+                const bool advertising_update = HasAdvertisingUpdate(changed);
                 gboolean connected = FALSE;
                 if (g_variant_lookup(changed, "Connected", "b", &connected) && !connected) {
                     impl->DropSessionByPath(object_path, "bluez disconnected");
                 }
                 g_variant_unref(changed);
+                impl->HandleDevice(object_path, advertising_update);
             }
-            impl->HandleDevice(object_path);
         },
         impl_.get(), nullptr);
 
@@ -1033,8 +1491,30 @@ void BleCentralBluez::Start() {
 }
 
 void BleCentralBluez::UpdatePairedDeviceIds(const std::vector<std::string>& ids) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->paired_ids = std::set<std::string>(ids.begin(), ids.end());
+    std::vector<std::pair<std::string, std::string>> removed;
+    {
+        std::lock_guard lock(impl_->mutex);
+        std::set<std::string> updated(ids.begin(), ids.end());
+        for (const auto& [id, path] : impl_->sessions) {
+            if (!updated.contains(id)) {
+                removed.emplace_back(id, path);
+            }
+        }
+        impl_->paired_ids = std::move(updated);
+        impl_->stale_bond_ids.clear();
+        for (const auto& id : ids) {
+            impl_->cancelled.erase(id);
+        }
+    }
+    for (const auto& [id, path] : removed) {
+        impl_->DropSession(id, "unpaired");
+        impl_->DisconnectPathAsync(path);
+    }
+    if (impl_->connection && impl_->adapter) {
+        impl_->EnsureDiscovery();
+        impl_->RefreshKnownDevices();
+        impl_->MaybeStopDiscovery();
+    }
 }
 
 void BleCentralBluez::ConnectPairedDevice(const std::string& device_id,
@@ -1045,6 +1525,7 @@ void BleCentralBluez::ConnectPairedDevice(const std::string& device_id,
     {
         std::lock_guard lock(impl_->mutex);
         impl_->cancelled.erase(device_id);
+        impl_->stale_bond_ids.erase(device_id);
         impl_->paired_ids.insert(device_id);
     }
     if (bluetooth_address != 0) {
@@ -1088,31 +1569,18 @@ void BleCentralBluez::SetDisplay(const std::string& scene,
         }
     }
     for (const auto& id : targets) {
+        std::uint64_t request;
         {
             std::lock_guard lock(impl_->mutex);
             auto it = impl_->proto_states.find(id);
             if (it == impl_->proto_states.end()) continue;
-            if (it->second.last_display_scene == scene && it->second.last_display_text == trimmed) {
-                continue;
-            }
-            it->second.last_display_scene = scene;
-            it->second.last_display_text = trimmed;
+            auto& state = it->second;
+            if (state.last_display_scene == scene && state.last_display_text == trimmed) continue;
+            state.last_display_scene = scene;
+            state.last_display_text = trimmed;
+            state.display_request = request = ++impl_->next_display_request;
         }
-        impl_->SendRpc(id, [scene, trimmed](std::uint32_t rpc_id) {
-            return BleProtocol::RpcDisplaySet(rpc_id, scene, trimmed);
-        }, [impl = impl_.get(), id, scene, trimmed](std::optional<ControlRpcResponse> resp) {
-            if (!impl->alive) return;
-            if (!resp || resp->is_error) {
-                std::lock_guard lock(impl->mutex);
-                auto it = impl->proto_states.find(id);
-                if (it != impl->proto_states.end() &&
-                    it->second.last_display_scene == scene &&
-                    it->second.last_display_text == trimmed) {
-                    it->second.last_display_scene.reset();
-                    it->second.last_display_text.reset();
-                }
-            }
-        });
+        impl_->WriteDisplay(id, scene, trimmed, request, true);
     }
 }
 
@@ -1122,22 +1590,40 @@ void BleCentralBluez::StartAudioIn(const std::string& device_id, InteractionMode
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->proto_states.find(device_id);
         if (it == impl_->proto_states.end() || !it->second.initialized) return;
+        if (it->second.audio_in_in_flight && it->second.audio_in_mode == mode) return;
+        if (it->second.audio_in_stream_id != 0 && it->second.audio_in_mode == mode) return;
         previous_stream_id = it->second.audio_in_stream_id;
         it->second.audio_in_stream_id = 0;
+        it->second.audio_in_mode = mode;
+        it->second.audio_in_in_flight = true;
     }
     const std::string trigger = mode == InteractionMode::kHoldToTalk ? "button_hold" : "button_toggle";
-    auto start_new = [this, device_id, trigger] {
+    auto start_new = [this, device_id, trigger, mode] {
         impl_->SendRpc(device_id, [trigger](std::uint32_t rpc_id) {
             return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger);
-        }, [this, device_id](std::optional<ControlRpcResponse> resp) {
-            if (!impl_->alive || !resp || resp->is_error || !resp->stream_id) {
-                LogBle("stream.start(audio_in) failed for " + device_id);
-                return;
+        }, [this, device_id, mode](std::optional<ControlRpcResponse> resp) {
+            if (!impl_->alive) return;
+            std::uint16_t stale_id = 0;
+            {
+                std::lock_guard lock(impl_->mutex);
+                auto it = impl_->proto_states.find(device_id);
+                if (it == impl_->proto_states.end()) return;
+                it->second.audio_in_in_flight = false;
+                if (!resp || resp->is_error || !resp->stream_id) {
+                    if (it->second.audio_in_mode == mode) it->second.audio_in_mode.reset();
+                    LogBle("stream.start(audio_in) failed for " + device_id);
+                    return;
+                }
+                if (it->second.audio_in_mode != mode) {
+                    stale_id = *resp->stream_id;
+                } else {
+                    it->second.audio_in_stream_id = *resp->stream_id;
+                }
             }
-            std::lock_guard lock(impl_->mutex);
-            auto it = impl_->proto_states.find(device_id);
-            if (it != impl_->proto_states.end()) {
-                it->second.audio_in_stream_id = *resp->stream_id;
+            if (stale_id != 0) {
+                impl_->SendRpc(device_id, [stale_id](std::uint32_t rpc_id) {
+                    return BleProtocol::RpcStreamStop(rpc_id, stale_id);
+                });
             }
         });
     };
@@ -1160,6 +1646,112 @@ void BleCentralBluez::StopAudioIn(const std::string& device_id) {
         if (it == impl_->proto_states.end() || !it->second.initialized) return;
         stream_id = it->second.audio_in_stream_id;
         it->second.audio_in_stream_id = 0;
+        it->second.audio_in_mode.reset();
+        it->second.audio_in_in_flight = false;
+    }
+    if (stream_id != 0) {
+        impl_->SendRpc(device_id, [stream_id](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStop(rpc_id, stream_id);
+        });
+    }
+}
+
+void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) {
+    std::uint16_t previous_stream_id = 0;
+    std::uint16_t renew_stream_id = 0;
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto it = impl_->proto_states.find(device_id);
+        if (it == impl_->proto_states.end() || !it->second.initialized ||
+            !it->second.info || !it->second.info->imu) {
+            return;
+        }
+        if (it->second.imu_stream_id != 0 &&
+            it->second.imu_include_gyro == include_gyro &&
+            it->second.imu_rate_hz == rate_hz) {
+            renew_stream_id = it->second.imu_stream_id;
+        } else {
+            if (it->second.imu_in_flight &&
+                it->second.imu_include_gyro == include_gyro &&
+                it->second.imu_rate_hz == rate_hz) {
+                return;
+            }
+            previous_stream_id = it->second.imu_stream_id;
+            it->second.imu_stream_id = 0;
+            it->second.imu_in_flight = true;
+            it->second.imu_include_gyro = include_gyro;
+            it->second.imu_rate_hz = rate_hz;
+        }
+    }
+    if (renew_stream_id != 0) {
+        impl_->SendControlNotification(device_id, BleProtocol::RpcStreamRenewNotification(renew_stream_id));
+        return;
+    }
+    const std::string axes = include_gyro ? "6axis" : "3axis";
+    auto start_new = [this, device_id, axes, rate_hz, lease_ms] {
+        impl_->SendRpc(device_id, [axes, rate_hz, lease_ms](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms);
+        }, [this, device_id](std::optional<ControlRpcResponse> resp) {
+            if (!impl_->alive) return;
+            std::uint16_t stale_id = 0;
+            {
+                std::lock_guard lock(impl_->mutex);
+                auto it = impl_->proto_states.find(device_id);
+                if (it == impl_->proto_states.end()) return;
+                const bool wanted = it->second.imu_in_flight;
+                it->second.imu_in_flight = false;
+                if (!resp || resp->is_error || !resp->stream_id) {
+                    LogBle("stream.start(imu) failed for " + device_id);
+                    return;
+                }
+                if (!wanted) {
+                    stale_id = *resp->stream_id;
+                } else {
+                    it->second.imu_stream_id = *resp->stream_id;
+                }
+            }
+            if (stale_id != 0) {
+                impl_->SendRpc(device_id, [stale_id](std::uint32_t rpc_id) {
+                    return BleProtocol::RpcStreamStop(rpc_id, stale_id);
+                });
+            }
+        });
+    };
+    if (previous_stream_id != 0) {
+        impl_->SendRpc(device_id, [previous_stream_id](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStop(rpc_id, previous_stream_id);
+        }, [start_new = std::move(start_new)](std::optional<ControlRpcResponse>) {
+            start_new();
+        });
+    } else {
+        start_new();
+    }
+}
+
+void BleCentralBluez::RenewImu(const std::string& device_id) {
+    std::uint16_t stream_id = 0;
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto it = impl_->proto_states.find(device_id);
+        if (it == impl_->proto_states.end() || !it->second.initialized) return;
+        stream_id = it->second.imu_stream_id;
+    }
+    if (stream_id != 0) {
+        impl_->SendControlNotification(device_id, BleProtocol::RpcStreamRenewNotification(stream_id));
+    }
+}
+
+void BleCentralBluez::StopImu(const std::string& device_id) {
+    std::uint16_t stream_id = 0;
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto it = impl_->proto_states.find(device_id);
+        if (it == impl_->proto_states.end() || !it->second.initialized) return;
+        stream_id = it->second.imu_stream_id;
+        it->second.imu_stream_id = 0;
+        it->second.imu_in_flight = false;
+        it->second.imu_include_gyro = false;
+        it->second.imu_rate_hz = 0;
     }
     if (stream_id != 0) {
         impl_->SendRpc(device_id, [stream_id](std::uint32_t rpc_id) {
@@ -1177,52 +1769,114 @@ std::vector<std::string> BleCentralBluez::ConnectedReadyDeviceIds() const {
     return ids;
 }
 
+bool BleCentralBluez::SupportsFirmwareUpdate(const std::string& device_id) const {
+    std::lock_guard lock(impl_->mutex);
+    auto it = impl_->ota_rx_paths.find(device_id);
+    return impl_->sessions.contains(device_id) && it != impl_->ota_rx_paths.end() && !it->second.empty();
+}
+
 void BleCentralBluez::UpdateFirmware(ByteVector image,
                                      const std::string& device_id,
                                      std::function<void(FirmwareUpdateProgress)> progress,
                                      std::function<void(bool, std::string)> completion) {
     std::string ota_path;
+    std::size_t ota_max_write_len = 172;
+    bool is_legacy = false;
+    gint64 legacy_ready_sent_at_us = 0;
+    std::uint32_t transfer_id = 1;
     {
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->ota_rx_paths.find(device_id);
-        if (it == impl_->ota_rx_paths.end() || it->second.empty()) {
+        if (!impl_->sessions.contains(device_id) || it == impl_->ota_rx_paths.end() || it->second.empty()) {
             completion(false, "Device does not support firmware update");
             return;
         }
         ota_path = it->second;
+        auto state_it = impl_->proto_states.find(device_id);
+        if (state_it != impl_->proto_states.end()) {
+            ota_max_write_len = state_it->second.ota_max_write_len;
+            if (state_it->second.info && state_it->second.info->hardware == "voicestick_sf32") {
+                ota_max_write_len = std::min<std::size_t>(ota_max_write_len, 244);
+            }
+            is_legacy = !state_it->second.info.has_value();
+            legacy_ready_sent_at_us = state_it->second.legacy_ready_sent_at_us;
+        }
+        const auto chunk_size_opt = BleProtocol::OtaChunkSize(ota_max_write_len);
+        if (!chunk_size_opt) {
+            completion(false, "Bluetooth write size is too small for firmware update");
+            return;
+        }
+        transfer_id = impl_->ota_next_transfer_id++;
+        if (impl_->ota_next_transfer_id == 0) impl_->ota_next_transfer_id = 1;
         impl_->firmware_cancel = false;
         impl_->ota_progress = std::move(progress);
         impl_->ota_done = std::move(completion);
         impl_->ota_written = 0;
+        impl_->ota_active_device_id = device_id;
+        impl_->ota_transfer_id = transfer_id;
+        impl_->ota_total_bytes = static_cast<std::uint32_t>(image.size());
     }
-    std::thread([this, image = std::move(image), ota_path, device_id]() {
-        const std::uint32_t transfer_id = 1;
-        WriteCharacteristic(impl_->connection, ota_path,
-                            BleProtocol::OtaBeginPayload(static_cast<std::uint32_t>(image.size()), transfer_id));
-        constexpr std::size_t kChunk = 160;
-        for (std::size_t offset = 0; offset < image.size(); offset += kChunk) {
-            if (impl_->firmware_cancel) {
-                WriteCharacteristic(impl_->connection, ota_path, BleProtocol::OtaAbortPayload(transfer_id));
-                RunOnUiThread([this] {
-                    if (impl_->ota_done) impl_->ota_done(false, "Cancelled");
-                    impl_->ota_done = {};
-                });
-                return;
-            }
-            const auto end = std::min(offset + kChunk, image.size());
-            WriteCharacteristic(impl_->connection, ota_path,
-                                BleProtocol::OtaDataPayload(transfer_id, static_cast<std::uint32_t>(offset),
-                                                            std::span(image.data() + offset, end - offset)));
-            if (impl_->ota_progress) {
-                FirmwareUpdateProgress progress;
-                progress.written_bytes = static_cast<int>(end);
-                progress.total_bytes = static_cast<int>(image.size());
-                impl_->ota_progress(progress);
+    if (is_legacy && legacy_ready_sent_at_us == 0) {
+        if (impl_->EnsureLegacyReadySent(device_id)) {
+            std::lock_guard lock(impl_->mutex);
+            auto state_it = impl_->proto_states.find(device_id);
+            if (state_it != impl_->proto_states.end()) {
+                legacy_ready_sent_at_us = state_it->second.legacy_ready_sent_at_us;
             }
         }
-        WriteCharacteristic(impl_->connection, ota_path,
-                            BleProtocol::OtaEndPayload(transfer_id, static_cast<std::uint32_t>(image.size())));
-        (void)device_id;
+    }
+    const std::size_t chunk_size = BleProtocol::OtaChunkSize(ota_max_write_len).value_or(160);
+    std::thread([this, image = std::move(image), ota_path, device_id, transfer_id,
+                 chunk_size, is_legacy, legacy_ready_sent_at_us]() {
+        if (is_legacy && legacy_ready_sent_at_us != 0) {
+            const gint64 elapsed_us = g_get_monotonic_time() - legacy_ready_sent_at_us;
+            constexpr gint64 kSettleUs = 800 * 1000;
+            constexpr gint64 kMinSleepUs = 50 * 1000;
+            if (elapsed_us < kSettleUs - kMinSleepUs) {
+                g_usleep(static_cast<gulong>(kSettleUs - elapsed_us));
+            }
+        }
+        if (impl_->firmware_cancel || !impl_->alive) {
+            impl_->FailOta("Cancelled");
+            return;
+        }
+        if (!WriteCharacteristic(impl_->connection, ota_path,
+                                 BleProtocol::OtaBeginPayload(static_cast<std::uint32_t>(image.size()), transfer_id))) {
+            impl_->FailOta("Failed to start firmware transfer");
+            return;
+        }
+        for (std::size_t offset = 0; offset < image.size(); offset += chunk_size) {
+            if (impl_->firmware_cancel || !impl_->alive) {
+                WriteCharacteristic(impl_->connection, ota_path, BleProtocol::OtaAbortPayload(transfer_id));
+                impl_->FailOta("Cancelled");
+                return;
+            }
+            const auto end = std::min(offset + chunk_size, image.size());
+            if (!WriteCharacteristic(impl_->connection, ota_path,
+                                     BleProtocol::OtaDataPayload(transfer_id, static_cast<std::uint32_t>(offset),
+                                                                 std::span(image.data() + offset, end - offset)))) {
+                impl_->FailOta("Failed while writing firmware data");
+                return;
+            }
+            std::function<void(FirmwareUpdateProgress)> progress_cb;
+            {
+                std::lock_guard lock(impl_->mutex);
+                progress_cb = impl_->ota_progress;
+            }
+            if (progress_cb) {
+                FirmwareUpdateProgress p;
+                p.written_bytes = static_cast<int>(end);
+                p.total_bytes = static_cast<int>(image.size());
+                RunOnUiThread([progress_cb = std::move(progress_cb), p]() mutable {
+                    progress_cb(p);
+                });
+            }
+        }
+        if (!WriteCharacteristic(impl_->connection, ota_path,
+                                 BleProtocol::OtaEndPayload(transfer_id, static_cast<std::uint32_t>(image.size())))) {
+            impl_->FailOta("Failed to finalize firmware transfer");
+            return;
+        }
     }).detach();
 }
 
@@ -1242,6 +1896,16 @@ void BleCentralBluez::CancelPendingConnect(const std::string& device_id) {
 
 void BleCentralBluez::Shutdown() {
     impl_->alive = false;
+    impl_->alive_token->store(false);
+    std::vector<GDBusProxy*> control_proxies_to_unref;
+    {
+        std::lock_guard lock(impl_->mutex);
+        for (auto& [_, proxy] : impl_->control_proxies) {
+            if (proxy) control_proxies_to_unref.push_back(proxy);
+        }
+        impl_->control_proxies.clear();
+    }
+    for (auto* proxy : control_proxies_to_unref) g_object_unref(proxy);
     if (impl_->watch_timeout) {
         g_source_remove(impl_->watch_timeout);
         impl_->watch_timeout = 0;
@@ -1277,21 +1941,205 @@ void BleCentralBluez::Shutdown() {
 }
 
 void BleCentralBluez::StartPairingScan() {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->pairing_scanned.clear();
+        impl_->last_scan_publish_us = 0;
+    }
     impl_->pairing_scan = true;
     impl_->EnsureDiscovery();
+    // Include an existing live bond for Restore, even when it no longer advertises.
     impl_->RefreshKnownDevices();
     impl_->PublishScan();
 }
 
 void BleCentralBluez::StopPairingScan() {
     impl_->pairing_scan = false;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->pairing_scanned.clear();
+    }
+    CancelPairingAttempt();
     impl_->MaybeStopDiscovery();
+}
+
+void BleCentralBluez::CancelPairingAttempt() {
+    impl_->pairing_generation.fetch_add(1);
+}
+
+void BleCentralBluez::PairScannedDevice(const ScannedBleDevice& device,
+                                        std::function<void(std::string)> on_status,
+                                        std::function<void(PairingAttemptResult)> on_complete) {
+    if (!impl_->connection || device.object_path.empty()) {
+        if (on_complete) {
+            on_complete(PairingAttemptResult{
+                false, false, "Press the main voice button while disconnected and try again"});
+        }
+        return;
+    }
+    const auto gen = impl_->pairing_generation.fetch_add(1) + 1;
+    if (on_status) on_status(device.restore_connection ? "Checking device authorization…"
+                                                       : "Connecting to " + device.name + "…");
+    auto* conn = static_cast<GDBusConnection*>(g_object_ref(impl_->connection));
+    std::thread([this, conn, device, gen, on_status = std::move(on_status),
+                 on_complete = std::move(on_complete)]() mutable {
+        auto status = [&](std::string message) {
+            if (!on_status) return;
+            RunOnUiThread([this, alive = impl_->alive_token, gen, on_status, message = std::move(message)] {
+                if (alive->load() && impl_->pairing_generation.load() == gen) on_status(message);
+            });
+        };
+        auto finish = [&](PairingAttemptResult result) {
+            g_object_unref(conn);
+            if (!impl_->alive || impl_->pairing_generation.load() != gen) return;
+            RunOnUiThread([on_complete = std::move(on_complete), result = std::move(result)]() mutable {
+                if (on_complete) on_complete(result);
+            });
+        };
+
+        auto* dev_proxy = MakeProxy(conn, device.object_path.c_str(), kDeviceIface);
+        if (!dev_proxy) {
+            finish(PairingAttemptResult{
+                false, false, "Press the main voice button while disconnected and try again"});
+            return;
+        }
+        const auto advertisement = GetPairingAdvertisement(
+            dev_proxy, PropertyOptionalInt16(dev_proxy, "RSSI").value_or(0));
+        if (device.restore_connection && !IsConnectedVoiceStickBond(dev_proxy)) {
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{false, false, "System connection changed. Select the device again."});
+            return;
+        }
+        if (!device.restore_connection && advertisement == PairingAdvertisement::None) {
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{
+                false, false, "Pairing window closed. Press the main voice button and try again"});
+            return;
+        }
+        if (advertisement == PairingAdvertisement::Legacy && !device.requires_authorization) {
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{true, false, ""});
+            return;
+        }
+        std::string last_error;
+        bool peer_removed = false;
+        const bool had_bond = PropertyBool(dev_proxy, "Paired") || PropertyBool(dev_proxy, "Bonded");
+        if (!device.restore_connection && !had_bond) status("Confirm the Bluetooth prompt if shown");
+        if (!device.restore_connection && !had_bond && !PairVoiceStick(dev_proxy, &last_error) &&
+            Lower(last_error).find("alreadyexists") == std::string::npos) {
+            if (PropertyBool(dev_proxy, "Connected")) Call(dev_proxy, "Disconnect");
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{false, false,
+                "Pairing with " + device.name + " failed. Press its main voice button while disconnected, then try again."});
+            return;
+        }
+        if (!device.restore_connection && !PropertyBool(dev_proxy, "Connected")) {
+            if (!CallWithError(dev_proxy, "Connect", nullptr, &last_error, 15000)) {
+                peer_removed = had_bond && IsAuthOrBondError(last_error);
+                g_object_unref(dev_proxy);
+                finish(PairingAttemptResult{
+                    false, peer_removed,
+                    peer_removed ? ("Forget " + device.name + " in Bluetooth settings")
+                                 : "Press the main voice button while disconnected and try again"});
+                return;
+            }
+        }
+        const gint64 deadline_us = g_get_monotonic_time() + 45LL * 1000 * 1000;
+        if (!PropertyBool(dev_proxy, "ServicesResolved")) {
+            status("Connected to " + device.name + ". Waiting for Bluetooth services…");
+        }
+        bool saw_connection = false;
+        while (impl_->alive && impl_->pairing_generation.load() == gen &&
+               g_get_monotonic_time() < deadline_us &&
+               !PropertyBool(dev_proxy, "ServicesResolved")) {
+            const bool connected = PropertyBool(dev_proxy, "Connected");
+            if (saw_connection && !connected) break;
+            saw_connection = connected;
+            g_usleep(100 * 1000);
+        }
+        if (!impl_->alive || impl_->pairing_generation.load() != gen) {
+            if (!device.restore_connection) Call(dev_proxy, "Disconnect");
+            g_object_unref(dev_proxy);
+            g_object_unref(conn);
+            return;
+        }
+        if (!PropertyBool(dev_proxy, "ServicesResolved")) {
+            const bool connected = PropertyBool(dev_proxy, "Connected");
+            if (connected && !device.restore_connection) Call(dev_proxy, "Disconnect");
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{
+                false, false, connected ? "Bluetooth service discovery did not finish for " + device.name + ". Try connecting again."
+                                        : device.name + " disconnected before Bluetooth service discovery finished."});
+            return;
+        }
+
+        // Locate the authorized characteristic (...5108) under device.object_path
+        std::string authorized_path;
+        GError* om_err = nullptr;
+        auto* om = g_dbus_connection_call_sync(
+            conn, kBluez, "/", "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects", nullptr, G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
+            G_DBUS_CALL_FLAGS_NONE, 8000, nullptr, &om_err);
+        if (om_err) g_error_free(om_err);
+        if (om) {
+            GVariant* objects = nullptr;
+            g_variant_get(om, "(@a{oa{sa{sv}}})", &objects);
+            GVariantIter iter;
+            g_variant_iter_init(&iter, objects);
+            const gchar* path = nullptr;
+            GVariant* ifaces = nullptr;
+            while (g_variant_iter_next(&iter, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+                if (std::string(path).rfind(device.object_path, 0) == 0) {
+                    GVariant* props = nullptr;
+                    if (g_variant_lookup(ifaces, kGattCharIface, "@a{sv}", &props)) {
+                        const gchar* uuid = nullptr;
+                        if (g_variant_lookup(props, "UUID", "&s", &uuid) && uuid &&
+                            UuidMatch(uuid, kAuthorizedUuid)) {
+                            authorized_path = path;
+                        }
+                        g_variant_unref(props);
+                    }
+                }
+                g_variant_unref(ifaces);
+            }
+            g_variant_unref(objects);
+            g_variant_unref(om);
+        }
+
+        if (authorized_path.empty()) {
+            LogBle("Bluetooth service discovery did not expose the authorization characteristic for " + device.name);
+            if (!device.restore_connection) Call(dev_proxy, "Disconnect");
+            g_object_unref(dev_proxy);
+            finish(PairingAttemptResult{false, false,
+                "Bluetooth did not find the VoiceStick authorization service on " + device.name + ". Try connecting again."});
+            return;
+        }
+        std::string read_err;
+        const auto bytes = ReadCharacteristic(conn, authorized_path, &read_err);
+        const bool authorized = bytes && bytes->size() == 1 && (*bytes)[0] == 1;
+        peer_removed = had_bond && IsAuthOrBondError(read_err);
+        if (!device.restore_connection) Call(dev_proxy, "Disconnect");
+        g_object_unref(dev_proxy);
+        if (authorized) {
+            {
+                std::lock_guard lock(impl_->mutex);
+                impl_->stale_bond_ids.erase(device.device_id);
+            }
+            finish(PairingAttemptResult{true, false, ""});
+            return;
+        }
+        finish(PairingAttemptResult{
+            false, peer_removed,
+            peer_removed ? ("Forget " + device.name + " in Bluetooth settings")
+                : device.restore_connection ? "The device could not confirm this computer as its owner."
+                                            : "Press the main voice button while disconnected and try again"});
+    }).detach();
 }
 
 std::vector<ScannedBleDevice> BleCentralBluez::ScannedDevices() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<ScannedBleDevice> devices;
-    for (const auto& [_, device] : impl_->scanned) devices.push_back(device);
+    for (const auto& [_, device] : impl_->pairing_scanned) devices.push_back(device);
     return devices;
 }
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "app_config.h"
+#include "secondary_button_clicks.h"
 
 #include <gtk/gtk.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -18,12 +20,25 @@ public:
 
     void SetThemeColor(OverlayThemeColor color);
     void SetPosition(OverlayPosition position);
+    void SetDeviceStatus(std::string device_id, std::optional<int> battery_percent);
+    void SetOutputMode(std::string mode_text);
     void ShowListening();
     void ShowPartial(const std::string& text);
     void ShowFinalCountdown(const std::string& text, int duration_ms, std::function<void()> on_complete);
     void ShowPausedFinal(const std::string& text);
+    void ShowPausedConfirmation(
+        std::uint64_t confirmation_id,
+        const std::string& text,
+        const ConfirmationShortcuts& shortcuts,
+        std::function<void(std::uint64_t, std::string, bool)> on_send,
+        std::function<void(std::uint64_t)> on_cancel);
+    void UpdateConfirmationShortcuts(const ConfirmationShortcuts& shortcuts);
+    void ShowConfirmationSendFailure();
+    std::optional<std::string> CurrentConfirmationDraft() const;
+    void ShowOutputModeToast(const std::string& text);
     void ShowError(const std::string& text, std::function<void()> on_complete);
     void ShowMessage(const std::string& text);
+    void HideShortRecording();
     void Hide(std::function<void()> on_hidden = {});
 
 private:

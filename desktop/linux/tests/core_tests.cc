@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -35,22 +37,35 @@ public:
             AnnounceV2("6B85");
         }
     }
-    void AnnounceV2(const std::string& device_id, bool supported = true) {
+    void AnnounceV2(const std::string& device_id, bool supported = true, bool with_imu = false,
+                    std::string hardware = "m5stack_stick_s3") {
         if (supported) {
             DeviceInfoResult info;
             info.protocol_versions = {2};
-            info.hardware = "m5stack_stick_s3";
+            info.hardware = std::move(hardware);
             info.firmware_version = "0.5.0";
             info.buttons = {"primary", "secondary"};
             info.has_audio_in = true;
             info.has_display = true;
+            if (with_imu) {
+                DeviceImuCapabilities imu;
+                imu.accel_lsb_per_g = 4096;
+                imu.has_accel = true;
+                imu.has_gyro = true;
+                imu.rates_hz = {50, 100};
+                imu.max_rate_hz = 100;
+                imu.max_lease_ms = 5000;
+                info.imu = imu;
+            }
+            connected_device_ids.insert(device_id);
             ready_device_ids.insert(device_id);
             if (on_device_info) on_device_info(device_id, info);
             if (on_device_ready) on_device_ready(device_id, info);
         } else {
             LegacyDeviceInfo legacy;
-            legacy.hardware = "m5stack_stick_s3";
+            legacy.hardware = std::move(hardware);
             legacy.firmware_version = "0.4.2";
+            connected_device_ids.insert(device_id);
             ready_device_ids.erase(device_id);
             if (on_legacy_device_info) on_legacy_device_info(device_id, legacy);
         }
@@ -74,6 +89,17 @@ public:
     void StopAudioIn(const std::string& device_id) override {
         stopped_audio_in.push_back(device_id);
     }
+    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) override {
+        started_imu.emplace_back(device_id, rate_hz);
+        (void)include_gyro;
+        (void)lease_ms;
+    }
+    void RenewImu(const std::string& device_id) override {
+        renewed_imu.push_back(device_id);
+    }
+    void StopImu(const std::string& device_id) override {
+        stopped_imu.push_back(device_id);
+    }
     std::vector<std::string> ConnectedReadyDeviceIds() const override {
         return std::vector<std::string>(ready_device_ids.begin(), ready_device_ids.end());
     }
@@ -94,6 +120,9 @@ public:
     std::vector<SentDisplay> sent_displays;
     std::vector<std::pair<std::string, InteractionMode>> started_audio_in;
     std::vector<std::string> stopped_audio_in;
+    std::vector<std::pair<std::string, int>> started_imu;
+    std::vector<std::string> renewed_imu;
+    std::vector<std::string> stopped_imu;
 };
 
 class FakeAsrClient : public AsrClient {
@@ -134,6 +163,10 @@ public:
     void SetDeviceInfo(const DeviceInfo& info) override {
         device_infos.push_back(info);
     }
+    void SetDeviceBatteryStatus(const std::string& device_id,
+                                std::optional<DeviceBatteryStatus> status) override {
+        battery_updates.emplace_back(device_id, status);
+    }
     void SetFirmwareInfo(const std::map<std::string, DeviceFirmwareInfo>& info_by_device_id) override {
         firmware_info_by_device_id = info_by_device_id;
     }
@@ -146,6 +179,14 @@ public:
                                   bool is_below_minimum) override {
         firmware_update_prompts.push_back(device_id + ":" + current_version + ":" + latest_version +
                                           (is_below_minimum ? ":minimum" : ":latest"));
+    }
+    void ShowFirmwareRequirement(const std::string& device_id,
+                                 const DeviceFirmwareInfo&,
+                                 bool) override {
+        shown_firmware_requirements.push_back(device_id);
+    }
+    void HideFirmwareRequirement(const std::string& device_id) override {
+        hidden_firmware_requirements.push_back(device_id);
     }
     void SetPairedDeviceIds(const std::vector<std::string>& ids) override {
         paired_device_ids = ids;
@@ -167,6 +208,17 @@ public:
     }
     void ShowPausedFinal(const std::string& text, const std::optional<std::string>&) override {
         paused_finals.push_back(text);
+    }
+    void ShowPausedConfirmation(std::uint64_t confirmation_id,
+                                const std::string& text,
+                                const std::optional<std::string>& device_id,
+                                const ConfirmationShortcuts& shortcuts) override {
+        last_confirmation_id = confirmation_id;
+        last_confirmation_shortcuts = shortcuts;
+        ShowPausedFinal(text, device_id);
+    }
+    void ShowConfirmationSendFailure(const std::optional<std::string>&) override {
+        ++send_failure_count;
     }
     void ShowError(const std::string& text,
                    const std::optional<std::string>&,
@@ -195,9 +247,12 @@ public:
     std::vector<std::string> statuses;
     std::vector<ConnectedDevice> connected_devices;
     std::vector<DeviceInfo> device_infos;
+    std::vector<std::pair<std::string, std::optional<DeviceBatteryStatus>>> battery_updates;
     std::map<std::string, DeviceFirmwareInfo> firmware_info_by_device_id;
     std::vector<std::string> pairing_errors;
     std::vector<std::string> firmware_update_prompts;
+    std::vector<std::string> shown_firmware_requirements;
+    std::vector<std::string> hidden_firmware_requirements;
     std::vector<std::string> paired_device_ids;
     std::vector<std::string> partials;
     std::vector<std::string> cloud_upgrades;
@@ -207,6 +262,9 @@ public:
     std::vector<std::string> subtitles;
     std::function<void()> final_countdown_completion;
     std::function<void()> error_completion;
+    std::uint64_t last_confirmation_id = 0;
+    ConfirmationShortcuts last_confirmation_shortcuts;
+    int send_failure_count = 0;
     bool has_recoverable_input_set = false;
     int show_listening_count = 0;
     int hide_overlay_count = 0;
@@ -215,17 +273,21 @@ public:
 
 class FakeInputInjector : public InputInjector {
 public:
-    void Paste(const std::string& text, bool press_enter) override {
+    bool Paste(const std::string& text, bool press_enter) override {
         pasted_text = text;
         pasted_enter = press_enter;
+        return paste_result;
     }
 
+    bool paste_result = true;
     std::string pasted_text;
     bool pasted_enter = false;
 };
 
 AudioStreamFrame AudioStartFrame(std::uint16_t stream_id = 1, std::uint32_t seq = 0) {
     AudioStreamFrame frame;
+    frame.timestamp_ms = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     frame.stream_id = stream_id;
     frame.seq = seq;
     frame.flags = 0x01;
@@ -234,6 +296,8 @@ AudioStreamFrame AudioStartFrame(std::uint16_t stream_id = 1, std::uint32_t seq 
 
 AudioStreamFrame AudioDataFrame(std::uint16_t stream_id, std::uint32_t seq, bool is_end = false) {
     AudioStreamFrame frame;
+    frame.timestamp_ms = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     frame.stream_id = stream_id;
     frame.seq = seq;
     frame.flags = is_end ? 0x02 : 0;
@@ -243,6 +307,8 @@ AudioStreamFrame AudioDataFrame(std::uint16_t stream_id, std::uint32_t seq, bool
 
 AudioStreamFrame EmptyEndFrame(std::uint16_t stream_id, std::uint32_t seq) {
     AudioStreamFrame frame;
+    frame.timestamp_ms = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     frame.stream_id = stream_id;
     frame.seq = seq;
     frame.flags = 0x02;
@@ -339,6 +405,15 @@ void TestControlParsingAndChunkingV2() {
         assembled = reassembler.Push(chunk);
     }
     assert(assembled && *assembled == long_rpc);
+
+    const std::string full_message(1024, 'a');
+    const auto large_mtu_chunks = BleProtocol::EncodeControlFrames(full_message, 514, next_msg_id);
+    assert(large_mtu_chunks.size() == 5);
+    for (const auto& chunk : large_mtu_chunks) {
+        assert(chunk.size() <= 244);
+        assembled = reassembler.Push(chunk);
+    }
+    assert(assembled && *assembled == full_message);
 }
 
 void TestOggMuxer() {
@@ -422,11 +497,13 @@ void TestAsrProtocol() {
     options.hotwords = {"VoiceStick"};
     options.show_utterances = true;
     options.result_type = AsrResultType::kSingle;
+    options.cloud_text_profile = OutputProfile{OutputTarget::kFocusedApp, TextTransform::kPolish, "en"};
     const std::string utterance_session_id = "utterance-session";
-    auto utterance_request = AsrProtocol::MakeStartSessionFrame(config, utterance_session_id, options);
+    auto utterance_request = AsrProtocol::MakeStartSessionFrame(config, utterance_session_id, options, true);
     const auto utterance_payload = event_payload(utterance_request, utterance_session_id);
     assert(utterance_payload.find("\"show_utterances\":true") != std::string::npos);
     assert(utterance_payload.find("\"result_type\":\"single\"") != std::string::npos);
+    assert(utterance_payload.find("\"voicestick_text\":{\"operation\":\"refine\"}") != std::string::npos);
 
     const std::string segment_json =
         "{\"result\":{\"text\":\"hello world\",\"utterances\":["
@@ -452,9 +529,13 @@ void TestAppConfig() {
     cloud.voicestick_cloud_url = "  wss://example.test/asr?token=1  ";
     assert(cloud.ActiveWebsocketUrl() == "wss://example.test/asr?token=1");
 
-    AppConfig volcengine = AppConfig::Defaults();
-    volcengine.asr_provider = AsrProvider::kVolcengine;
-    assert(volcengine.ActiveWebsocketUrl().starts_with("wss://openspeech.bytedance.com/"));
+    AppConfig openai = AppConfig::Defaults();
+    openai.asr_provider = AsrProvider::kOpenAI;
+    openai.openai_api_key = "sk-test";
+    assert(openai.ActiveApiKey() == "sk-test");
+    assert(openai.ActiveWebsocketUrl() == "wss://api.openai.com/v1/realtime?intent=transcription");
+    assert(TextTransformFromName("polish") == TextTransform::kPolish);
+    assert(TextTransformDisplayName(TextTransform::kPolish) == "Refine");
 
     PairedDeviceEntry entry;
     entry.device_id = "5A74";
@@ -563,9 +644,17 @@ void TestCoordinatorCancelsShortPrimaryPress() {
     VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::move(asr), &ui, &input);
     coordinator.Start();
 
-    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 1));
+    auto start = AudioStartFrame();
+    auto data = AudioDataFrame(1, 1);
+    data.timestamp_ms = start.timestamp_ms + 60;
+    auto end = EmptyEndFrame(1, 2);
+    end.timestamp_ms = start.timestamp_ms + 155;
+    ble_ptr->on_audio_frame("5A74", start);
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->on_audio_frame("5A74", data);
+    ble_ptr->on_audio_frame("5A74", end);
 
+    assert(!asr_ptr->started);
     assert(asr_ptr->cancelled);
     assert(ui.show_listening_count == 1);
     assert(ui.hide_overlay_count == 1);
@@ -583,10 +672,16 @@ void TestCoordinatorPrimaryDuringFinalizingRefreshesThinking() {
     VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::move(asr), &ui, &input);
     coordinator.Start();
 
-    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
-    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(520));
-    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    // The SF32 can deliver an entire utterance in one connection event.
+    auto start = AudioStartFrame(1, 0);
+    start.timestamp_ms = UINT32_MAX - 199;
+    auto data = AudioDataFrame(1, 1);
+    data.timestamp_ms = start.timestamp_ms;
+    auto end = EmptyEndFrame(1, 2);
+    end.timestamp_ms = start.timestamp_ms + 706;
+    ble_ptr->on_audio_frame("5A74", start);
+    ble_ptr->on_audio_frame("5A74", data);
+    ble_ptr->on_audio_frame("5A74", end);
     assert(asr_ptr->started);
     assert(asr_ptr->last_chunk_was_final);
 
@@ -657,7 +752,7 @@ void TestCoordinatorPrimaryPausesPendingConfirmation() {
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
-    asr_ptr->on_final("hello");
+    asr_ptr->on_final(AsrFinalResult{"hello", false});
 
     assert(!ble_ptr->stopped_audio_in.empty() && ble_ptr->stopped_audio_in.back() == "5A74");
     ble_ptr->on_button_event("5A74", "primary", true, 2000);
@@ -686,7 +781,7 @@ void TestCoordinatorZeroCountdownHidesOverlayAndPastes() {
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
     const int hides_before = ui.hide_overlay_count;
-    asr_ptr->on_final("hello");
+    asr_ptr->on_final(AsrFinalResult{"hello", false});
 
     assert(ui.final_countdowns.empty());
     assert(ui.hide_overlay_count > hides_before);
@@ -706,8 +801,9 @@ void TestCoordinatorDisconnectDuringRecordingPausesConfirmation() {
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->connected_device_ids.erase("5A74");
     ble_ptr->on_connection_change({});
-    asr_ptr->on_final("hello");
+    asr_ptr->on_final(AsrFinalResult{"hello", false});
 
     assert(ui.paused_finals.size() == 1);
     assert(ui.paused_finals.back() == "hello");
@@ -774,7 +870,7 @@ void TestCoordinatorSubtitleOutputSkipsPaste() {
     subtitle_asr_ptr->on_partial("interim subtitle");
     assert(!ui.partials.empty());
     assert(ui.partials.back() == "interim subtitle");
-    subtitle_asr_ptr->on_final("hello subtitle");
+    subtitle_asr_ptr->on_final(AsrFinalResult{"hello subtitle", false});
 
     assert(input.pasted_text.empty());
     assert(!ui.subtitles.empty());
@@ -824,7 +920,7 @@ void TestCoordinatorSubtitleFinalDoesNotBlockNextSession() {
     assert(subtitle_asrs.size() == 2);
     assert(ble_ptr->sent_displays.back().scene == "recording");
 
-    subtitle_asrs[0]->on_final("first late subtitle");
+    subtitle_asrs[0]->on_final(AsrFinalResult{"first late subtitle", false});
     assert(!ui.subtitles.empty());
     assert(ui.subtitles.back() == "5A74:first late subtitle:blue");
     const auto idle_count_after_late_final = std::count_if(
@@ -925,7 +1021,7 @@ void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
-    asr_ptr->on_error("ASR 44002: VoiceStick Cloud API key is invalid.");
+    asr_ptr->on_error("ASR 44002: VoiceStick Cloud API key is invalid.", "");
     asr_ptr->on_upgrade_url("https://example.test/upgrade",
                             "ASR 44002: VoiceStick Cloud API key is invalid.");
 
@@ -934,9 +1030,305 @@ void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
     assert(!ui.cloud_upgrades.empty());
 }
 
+void TestBleProtocolOtaChunkSizeAndImuCapabilities() {
+    assert(!BleProtocol::OtaChunkSize(12).has_value());
+    assert(BleProtocol::OtaChunkSize(172) == std::optional<std::size_t>(160));
+    assert(BleProtocol::OtaChunkSize(512) == std::optional<std::size_t>(244));
+
+    const auto renew = BleProtocol::RpcStreamRenewNotification(7);
+    assert(renew.find("\"id\"") == std::string::npos);
+    assert(renew.find("\"stream.renew\"") != std::string::npos);
+    assert(renew.find("\"stream_id\":7") != std::string::npos);
+
+    const auto rpc = BleProtocol::ParseControlMessage(
+        R"({"id":1,"result":{"protocol_version":2,"hardware":"magiclick_2p5","firmware_version":"0.5.1",)"
+        R"("buttons":["primary"],)"
+        R"("streams":{"imu":{"channels":["accel","gyro"],"rates_hz":[50,100],"accel_lsb_per_g":4096,"gyro_lsb_per_dps":16.4,"max_lease_ms":5000}},)"
+        R"("battery":{"percent":82,"charging":true,"usb_powered":true}}})");
+    assert(rpc && rpc->rpc_response.device_info);
+    const auto& info = *rpc->rpc_response.device_info;
+    assert(info.imu && info.imu->has_accel && info.imu->has_gyro);
+    assert((info.imu->rates_hz == std::vector<std::uint32_t>{50, 100}));
+    assert(info.imu->max_lease_ms == 5000);
+    assert(info.battery && info.battery->percent == 82 && info.battery->charging);
+}
+
+void TestAppConfigConfirmationModesAndReminders() {
+    AppConfig config = AppConfig::Defaults();
+    config.paired_device_ids = {"5A74"};
+    config.confirmation_countdown_ms = AppConfig::kManualConfirmationCountdownMs;
+    config.RecordFirmwareUpdateReminder("5A74", "0.5.1");
+    config.Save();
+
+    AppConfig loaded = AppConfig::Load();
+    assert(loaded.confirmation_countdown_ms == AppConfig::kManualConfirmationCountdownMs);
+    assert(loaded.RemindedFirmwareVersion("5A74") == "0.5.1");
+
+    const auto toggled = loaded.ToggleDeviceTranslation("5A74");
+    assert(toggled.transform == TextTransform::kTranslate);
+    const auto toggled_back = loaded.ToggleDeviceTranslation("5A74");
+    assert(toggled_back.transform == TextTransform::kOriginal);
+
+    loaded.confirmation_countdown_ms = 15000;
+    loaded.Save();
+    assert(AppConfig::Load().confirmation_countdown_ms == 15000);
+}
+
+void TestCoordinatorAsrErrorKeepsPartialText() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::move(asr), &ui, &input);
+    coordinator.Start();
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+
+    asr_ptr->on_error("ASR connection closed", "partial transcript");
+    asr_ptr->on_upgrade_url("https://example.test/upgrade", "quota");
+
+    assert(ui.errors.empty());
+    assert(ui.cloud_upgrades.empty());
+    assert(ui.paused_finals.size() == 1 && ui.paused_finals.back() == "partial transcript");
+    assert(ui.has_recoverable_input_set);
+    assert(!ui.statuses.empty() && ui.statuses.back() == "Awaiting confirmation");
+}
+
+void TestCoordinatorManualConfirmationAndSendFailureRecovery() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    input.paste_result = false;
+    AppConfig config = AppConfig::Defaults();
+    config.confirmation_countdown_ms = AppConfig::kManualConfirmationCountdownMs;
+    config.auto_enter = true;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.Start();
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    asr_ptr->on_final(AsrFinalResult{"draft", false});
+
+    assert(ui.final_countdowns.empty());
+    assert(ui.paused_finals.size() == 1 && ui.paused_finals.back() == "draft");
+    const auto id1 = ui.last_confirmation_id;
+    assert(id1 > 0);
+
+    coordinator.ConfirmPendingPaste(id1, "edited draft", false);
+    assert(ui.send_failure_count == 1);
+    const auto id2 = ui.last_confirmation_id;
+    assert(id2 > id1);
+
+    input.paste_result = true;
+    coordinator.ConfirmPendingPaste(id2, "edited draft", true);
+    assert(input.pasted_text == "edited draft");
+    assert(!input.pasted_enter);
+}
+
+void TestCoordinatorShakeCancelDuringPausedConfirmation() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->announce_v2 = false;
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    AppConfig config = AppConfig::Defaults();
+    config.confirmation_countdown_ms = AppConfig::kManualConfirmationCountdownMs;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.Start();
+    ble_ptr->AnnounceV2("5A74", true, true, "magiclick_2p5");
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    asr_ptr->on_final(AsrFinalResult{"shake me", false});
+
+    assert(!ble_ptr->started_imu.empty() && ble_ptr->started_imu.back().first == "5A74");
+    assert(ui.last_confirmation_shortcuts.cancel == "Shake");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(170));
+    auto send_imu = [&](std::uint32_t ts_ms, std::int16_t ax) {
+        ImuStreamFrame f;
+        f.stream_id = 3;
+        f.timestamp_ms = ts_ms;
+        f.ax = ax;
+        ble_ptr->on_imu_frame("5A74", f);
+    };
+    send_imu(1000, 0);
+    send_imu(1100, 6000);
+    send_imu(1200, -6000);
+    send_imu(1300, 6000);
+
+    assert(!ble_ptr->stopped_imu.empty() && ble_ptr->stopped_imu.back() == "5A74");
+    assert(ui.hide_overlay_count > 0);
+}
+
+void TestCoordinatorSecondaryDoubleClickAndWraparound() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble),
+                                      std::make_unique<FakeAsrClient>(), &ui, &input);
+    std::vector<std::function<void()>> scheduled;
+    coordinator.SetUiTimerScheduler([&](std::chrono::milliseconds, std::function<void()> fn) {
+        scheduled.push_back(std::move(fn));
+    });
+    std::vector<std::string> toggled;
+    coordinator.on_toggle_translation_mode = [&](const std::string& id) {
+        toggled.push_back(id);
+    };
+    coordinator.Start();
+
+    // Double-click across 32-bit wraparound boundary
+    ble_ptr->on_button_event("5A74", "secondary", true, 0xFFFFFFE0u);
+    ble_ptr->on_button_event("5A74", "secondary", false, 0xFFFFFFF0u);
+    ble_ptr->on_button_event("5A74", "secondary", true, 0x00000020u);
+    ble_ptr->on_button_event("5A74", "secondary", false, 0x00000040u);
+    assert((toggled == std::vector<std::string>{"5A74"}));
+    for (auto& fn : scheduled) fn();
+    assert(ui.paused_finals.empty());
+}
+
+void TestCoordinatorBatteryAndFirmwareRequirementAndShortcuts() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->announce_v2 = false;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble),
+                                      std::make_unique<FakeAsrClient>(), &ui, &input);
+    coordinator.Start();
+
+    ble_ptr->AnnounceV2("5A74", false);
+    assert(!ui.shown_firmware_requirements.empty() && ui.shown_firmware_requirements.back() == "5A74");
+
+    ble_ptr->AnnounceV2("5A74", true);
+    assert(!ui.hidden_firmware_requirements.empty() && ui.hidden_firmware_requirements.back() == "5A74");
+
+    ble_ptr->on_battery_changed("5A74", DeviceBatteryStatus{77, true, true});
+    assert(!ui.battery_updates.empty() && ui.battery_updates.back().first == "5A74");
+    assert(ui.battery_updates.back().second && ui.battery_updates.back().second->percent == 77);
+
+    ble_ptr->connected_device_ids.erase("5A74");
+    ble_ptr->on_connection_change({});
+    assert(ui.battery_updates.back().first == "5A74" && !ui.battery_updates.back().second.has_value());
+
+    const auto c3 = ConfirmationShortcuts::ForDevice("voicestick_c3", {"primary", "secondary"});
+    assert(c3.cancel == "Side" && c3.send == "Main");
+    const auto mc = ConfirmationShortcuts::ForDevice("magiclick_2p5", {"primary"});
+    assert(mc.cancel == "Shake" && mc.send == "Main");
+}
+
+void TestMotionInputAndBridgeProtocol() {
+    // Origin normalization and trust rules
+    assert(NormalizeMotionOrigin("HTTPS://78.GitHub.io/voicestick-games/") == "https://78.github.io");
+    assert(NormalizeMotionOrigin("http://127.0.0.1:47891/index.html") == "http://127.0.0.1:47891");
+    assert(NormalizeMotionOrigin("http://localhost:8080") == "http://localhost:8080");
+    assert(NormalizeMotionOrigin("null").empty());
+    assert(IsStructurallyValidMotionOrigin(""));
+    assert(IsStructurallyValidMotionOrigin("https://78.github.io"));
+    assert(!IsStructurallyValidMotionOrigin("file://local"));
+    assert(IsLoopbackMotionOrigin("http://127.0.0.1:47891"));
+    assert(IsLoopbackMotionOrigin("http://localhost:3000"));
+    assert(!IsLoopbackMotionOrigin("https://78.github.io"));
+
+    // MotionUuid + 36-byte MotionWire binary sample
+    const auto uuid1 = MotionUuidForDevice("5A74");
+    const auto uuid2 = MotionUuidForDevice("5A74");
+    assert(uuid1 == uuid2 && uuid1.text.size() == 36);
+    const auto parsed_uuid = ParseMotionUuid(uuid1.text);
+    assert(parsed_uuid.has_value() && *parsed_uuid == uuid1);
+
+    ImuStreamFrame imu;
+    imu.seq = 42;
+    imu.timestamp_ms = 123456;
+    imu.ax = 100;
+    imu.ay = -200;
+    imu.az = 4096;
+    imu.gx = 500;
+    imu.gy = -600;
+    imu.gz = 700;
+    const auto wire = EncodeMotionWireSample(imu, uuid1.bytes);
+    assert(wire.has_value() && wire->size() == 36);
+    assert((*wire)[0] == 0x01 && (*wire)[1] == 0x11);
+    assert(ReadLe16(std::span(*wire).subspan(2, 2)) == 42);
+    assert(ReadLe32(std::span(*wire).subspan(4, 4)) == 123456);
+    assert(static_cast<std::int16_t>(ReadLe16(std::span(*wire).subspan(8, 2))) == 100);
+    assert(static_cast<std::int16_t>(ReadLe16(std::span(*wire).subspan(18, 2))) == 700);
+    assert(std::equal(uuid1.bytes.begin(), uuid1.bytes.end(), wire->begin() + 20));
+
+    // SwingProbeDetector: quiet >= 100ms then sustained turn >= 135 dps for >= 30ms
+    SwingProbeDetector probe;
+    assert(!probe.Sample(0, 0, 0, 16.4, 1'000'000));
+    assert(!probe.Sample(0, 0, 0, 16.4, 1'060'000));
+    assert(!probe.Sample(0, 0, 0, 16.4, 1'120'000)); // now armed
+    assert(!probe.Sample(3000, 0, 0, 16.4, 1'140'000)); // ~183 dps, 0ms duration
+    assert(probe.Sample(3000, 0, 0, 16.4, 1'180'000));  // 40ms >= 30ms -> triggered!
+
+    // SwingJoin sequential two-hand binding
+    SwingJoin join({MotionRole::kLeftHand, MotionRole::kRightHand});
+    const auto u_left = MotionUuidForDevice("1111").text;
+    const auto u_right = MotionUuidForDevice("2222").text;
+    const std::set<std::string> avail{u_left, u_right};
+    join.Update(avail, false, 10.0);
+    assert(join.Prompt().phase == SwingPromptPhase::kListening);
+    assert(join.Prompt().role == MotionRole::kLeftHand);
+    assert(join.Report(u_left, join.Token(), 10.1));
+    join.Update(avail, false, 10.5);
+    assert(join.Prompt().phase == SwingPromptPhase::kListening);
+    assert(join.Prompt().role == MotionRole::kRightHand);
+    assert(join.Report(u_right, join.Token(), 10.6));
+    join.Update(avail, false, 11.0);
+    assert(join.Prompt().phase == SwingPromptPhase::kJoined);
+    assert(join.Chosen().at("leftHand") == u_left);
+    assert(join.Chosen().at("rightHand") == u_right);
+
+    // MotionBindings + JSON request/roster roundtrip
+    MotionDevice d1{"5A74", uuid1, "VS-5A74", 16.4, true};
+    auto req = ParseMotionInputRequest("{\"roles\":[\"racket\"],\"swingToJoin\":true}");
+    assert(req.has_value() && req->roles.size() == 1 && req->swing_to_join == true);
+    MotionBindings bindings;
+    assert(bindings.Apply(*req, {d1}));
+    assert(bindings.Assignments().empty());
+
+    auto assign_req = ParseMotionInputRequest(
+        "{\"roles\":[\"racket\"],\"assignments\":{\"racket\":\"" + uuid1.text + "\"}}");
+    assert(assign_req.has_value());
+    assert(bindings.Apply(*assign_req, {d1}));
+    assert(bindings.RoleForUuid(uuid1.text) == MotionRole::kRacket);
+
+    // Authorized motion origins persistence in config.toml
+    AppConfig cfg = AppConfig::Defaults();
+    cfg.AddAuthorizedMotionOrigin("https://78.github.io");
+    cfg.AddAuthorizedMotionOrigin("https://78.github.io");
+    cfg.Save();
+    AppConfig reloaded = AppConfig::Load();
+    assert(reloaded.authorized_motion_origins.size() == 1);
+    assert(reloaded.authorized_motion_origins[0] == "https://78.github.io");
+    reloaded.ClearAuthorizedMotionOrigins();
+    reloaded.Save();
+    assert(AppConfig::Load().authorized_motion_origins.empty());
+}
+
 } // namespace
 
 int main() {
+    char directory[] = "/tmp/voicestick-linux-tests-XXXXXX";
+    if (!mkdtemp(directory) || setenv("XDG_CONFIG_HOME", directory, 1) != 0 ||
+        setenv("XDG_DATA_HOME", directory, 1) != 0) return 1;
     TestDeviceIds();
     TestAudioAndInputFrameParsingV2();
     TestControlParsingAndChunkingV2();
@@ -960,5 +1352,14 @@ int main() {
     TestCoordinatorMainPartialSentToDeviceOnlyAfterFinalAudio();
     TestCoordinatorShowsDetailedAsrStartError();
     TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError();
+    TestBleProtocolOtaChunkSizeAndImuCapabilities();
+    TestAppConfigConfirmationModesAndReminders();
+    TestCoordinatorAsrErrorKeepsPartialText();
+    TestCoordinatorManualConfirmationAndSendFailureRecovery();
+    TestCoordinatorShakeCancelDuringPausedConfirmation();
+    TestCoordinatorSecondaryDoubleClickAndWraparound();
+    TestCoordinatorBatteryAndFirmwareRequirementAndShortcuts();
+    TestMotionInputAndBridgeProtocol();
+    std::filesystem::remove_all(directory);
     return 0;
 }

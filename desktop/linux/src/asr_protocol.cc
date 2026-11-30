@@ -115,8 +115,9 @@ ByteVector AsrProtocol::MakeFinishConnectionFrame(const AppConfig& config,
 
 ByteVector AsrProtocol::MakeStartSessionFrame(const AppConfig& config,
                                               std::string_view session_id,
-                                              const AsrSessionOptions& options) {
-    const auto payload = SessionPayload(config, options);
+                                              const AsrSessionOptions& options,
+                                              bool include_cloud_text) {
+    const auto payload = SessionPayload(config, options, include_cloud_text);
     return MakeEventFrame(0x01, AsrEvent::kStartSession, session_id, 0x01,
                           ByteVector(payload.begin(), payload.end()));
 }
@@ -284,7 +285,20 @@ std::string AsrProtocol::SegmentKey(const AsrSegment& segment) {
            std::to_string(segment.end_time.value_or(-1)) + ":" + segment.text;
 }
 
-std::string AsrProtocol::SessionPayload(const AppConfig& config, const AsrSessionOptions& options) {
+std::string AsrProtocol::SessionPayload(const AppConfig& config,
+                                        const AsrSessionOptions& options,
+                                        bool include_cloud_text) {
+    std::string cloud_text_field;
+    if (include_cloud_text && options.cloud_text_profile.has_value() &&
+        options.cloud_text_profile->transform != TextTransform::kOriginal) {
+        if (options.cloud_text_profile->transform == TextTransform::kTranslate) {
+            cloud_text_field =
+                ",\"voicestick_text\":{\"operation\":\"translate\",\"target_language\":\"" +
+                JsonEscape(options.cloud_text_profile->translation_target) + "\"}";
+        } else {
+            cloud_text_field = ",\"voicestick_text\":{\"operation\":\"refine\"}";
+        }
+    }
     return "{\"user\":{\"uid\":\"voice-stick-local\"},"
            "\"audio\":{\"format\":\"ogg\",\"codec\":\"opus\",\"rate\":16000,\"bits\":16,\"channel\":1},"
            "\"request\":{\"model_name\":\"bigmodel\",\"enable_nonstream\":true,"
@@ -294,7 +308,8 @@ std::string AsrProtocol::SessionPayload(const AppConfig& config, const AsrSessio
            AsrResultTypeName(options.result_type) +
            "\",\"enable_ddc\":true,"
            "\"resource_id\":\"" +
-           JsonEscape(config.resource_id) + "\"" + HotwordsCorpusJson(config, options) + "}}";
+           JsonEscape(config.resource_id) + "\"" + HotwordsCorpusJson(config, options) + "}" +
+           cloud_text_field + "}";
 }
 
 std::string AsrProtocol::ConnectionPayload(const AppConfig& config, const AsrSessionOptions& options) {

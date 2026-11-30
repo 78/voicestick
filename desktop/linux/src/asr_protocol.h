@@ -52,6 +52,12 @@ struct AsrSessionOptions {
     std::vector<std::string> hotwords;
     AsrResultType result_type = AsrResultType::kFull;
     bool show_utterances = false;
+    std::optional<OutputProfile> cloud_text_profile;
+};
+
+struct AsrFinalResult {
+    std::string text;
+    bool handled_by_cloud = false;
 };
 
 struct AsrSegment {
@@ -69,7 +75,8 @@ public:
                                                 const AsrSessionOptions& options = {});
     static ByteVector MakeStartSessionFrame(const AppConfig& config,
                                             std::string_view session_id,
-                                            const AsrSessionOptions& options = {});
+                                            const AsrSessionOptions& options = {},
+                                            bool include_cloud_text = false);
     static ByteVector MakeFinishSessionFrame(const AppConfig& config,
                                              std::string_view session_id,
                                              const AsrSessionOptions& options = {});
@@ -88,7 +95,9 @@ public:
     static std::string SegmentKey(const AsrSegment& segment);
 
 private:
-    static std::string SessionPayload(const AppConfig& config, const AsrSessionOptions& options);
+    static std::string SessionPayload(const AppConfig& config,
+                                      const AsrSessionOptions& options,
+                                      bool include_cloud_text = false);
     static std::string ConnectionPayload(const AppConfig& config, const AsrSessionOptions& options);
     static ByteVector MakeEventFrame(std::uint8_t message_type,
                                       AsrEvent event,

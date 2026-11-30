@@ -20,7 +20,7 @@ namespace voicestick {
 
 namespace {
 
-constexpr const char* kVolcengineUrl = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
+constexpr const char* kOpenAIRealtimeUrl = "wss://api.openai.com/v1/realtime?intent=transcription";
 
 std::filesystem::path HomeDirectory() {
     if (const char* home = std::getenv("HOME"); home && *home) {
@@ -83,7 +83,8 @@ std::string Unquote(std::string value) {
 }
 
 int ClampConfirmationCountdownMs(int ms) {
-    return std::clamp(ms, 0, 10000);
+    if (ms < 0) return AppConfig::kManualConfirmationCountdownMs;
+    return std::clamp(ms, 0, 15000);
 }
 
 std::optional<int> TomlInt(const toml::table& table, std::string_view key) {
@@ -260,7 +261,8 @@ void ApplyConfigValue(AppConfig& config, const std::string& key, const std::stri
     if (key == "asr_provider") config.asr_provider = AsrProviderFromName(value);
     if (key == "voicestick_api_key") config.voicestick_api_key = value;
     if (key == "voicestick_cloud_url") config.voicestick_cloud_url = value;
-    if (key == "volcengine_api_key" || key == "api_key") config.volcengine_api_key = value;
+    if (key == "openai_api_key") config.openai_api_key = value;
+    if (key == "volcengine_api_key" || key == "api_key") config.legacy_volcengine_api_key = value;
     if (key == "llm_base_url") config.llm_base_url = value;
     if (key == "llm_api_key") config.llm_api_key = value;
     if (key == "llm_model") config.llm_model = value;
@@ -331,8 +333,9 @@ AppConfig AppConfig::Load() {
         if (auto value = TomlString(table, "asr_provider")) config.asr_provider = AsrProviderFromName(*value);
         if (auto value = TomlString(table, "voicestick_api_key")) config.voicestick_api_key = *value;
         if (auto value = TomlString(table, "voicestick_cloud_url")) config.voicestick_cloud_url = *value;
-        if (auto value = TomlString(table, "volcengine_api_key")) config.volcengine_api_key = *value;
-        if (auto value = TomlString(table, "api_key")) config.volcengine_api_key = *value;
+        if (auto value = TomlString(table, "openai_api_key")) config.openai_api_key = *value;
+        if (auto value = TomlString(table, "volcengine_api_key")) config.legacy_volcengine_api_key = *value;
+        if (auto value = TomlString(table, "api_key")) config.legacy_volcengine_api_key = *value;
         if (auto value = TomlString(table, "llm_base_url")) config.llm_base_url = *value;
         if (auto value = TomlString(table, "llm_api_key")) config.llm_api_key = *value;
         if (auto value = TomlString(table, "llm_model")) config.llm_model = *value;
@@ -376,6 +379,27 @@ AppConfig AppConfig::Load() {
         if (auto value = TomlInt(table, "confirmation_countdown_ms")) {
             config.confirmation_countdown_ms = ClampConfirmationCountdownMs(*value);
         }
+        if (const auto* reminders = table["firmware_reminders"].as_table()) {
+            for (const auto& [key, node] : *reminders) {
+                const auto device_id = BleProtocol::NormalizeDeviceId(std::string_view(key.str()));
+                if (device_id.size() != 4) continue;
+                if (auto ver = node.value<std::string>(); ver && !ver->empty()) {
+                    config.firmware_update_reminded_versions[device_id] = Trim(*ver);
+                }
+            }
+        }
+        if (const auto* motion = table["motion"].as_table()) {
+            for (const auto& origin : TomlStringArray(*motion, "authorized_origins")) {
+                const auto cleaned = Trim(origin);
+                if (!cleaned.empty() &&
+                    std::find(config.authorized_motion_origins.begin(),
+                              config.authorized_motion_origins.end(),
+                              cleaned) == config.authorized_motion_origins.end()) {
+                    config.authorized_motion_origins.push_back(cleaned);
+                }
+            }
+            std::sort(config.authorized_motion_origins.begin(), config.authorized_motion_origins.end());
+        }
         if (auto value = TomlBool(table, "debug_audio_cache")) config.debug_audio_cache = *value;
         if (auto value = TomlString(table, "debug_audio_dir"); value && !value->empty()) {
             config.debug_audio_directory = std::filesystem::path(*value);
@@ -406,7 +430,10 @@ void AppConfig::Save() const {
     output << "asr_provider = \"" << AsrProviderName(asr_provider) << "\"\n";
     output << "voicestick_api_key = \"" << TomlEscape(voicestick_api_key) << "\"\n";
     output << "voicestick_cloud_url = \"" << TomlEscape(voicestick_cloud_url) << "\"\n";
-    output << "volcengine_api_key = \"" << TomlEscape(volcengine_api_key) << "\"\n";
+    output << "openai_api_key = \"" << TomlEscape(openai_api_key) << "\"\n";
+    if (!legacy_volcengine_api_key.empty()) {
+        output << "volcengine_api_key = \"" << TomlEscape(legacy_volcengine_api_key) << "\"\n";
+    }
     output << "llm_base_url = \"" << TomlEscape(llm_base_url) << "\"\n";
     output << "llm_api_key = \"" << TomlEscape(llm_api_key) << "\"\n";
     output << "llm_model = \"" << TomlEscape(llm_model) << "\"\n";
@@ -450,14 +477,39 @@ void AppConfig::Save() const {
         output << "transform = \"" << TextTransformName(profile.transform) << "\"\n";
         output << "translation_target = \"" << TomlEscape(profile.translation_target) << "\"\n";
     }
+    if (!firmware_update_reminded_versions.empty()) {
+        bool wrote_header = false;
+        for (const auto& [device_id, version] : firmware_update_reminded_versions) {
+            if (version.empty()) continue;
+            if (std::find(paired_device_ids.begin(), paired_device_ids.end(), device_id) ==
+                paired_device_ids.end()) {
+                continue;
+            }
+            if (!wrote_header) {
+                output << "\n[firmware_reminders]\n";
+                wrote_header = true;
+            }
+            output << device_id << " = \"" << TomlEscape(version) << "\"\n";
+        }
+    }
+    if (!authorized_motion_origins.empty()) {
+        output << "\n[motion]\n";
+        output << "authorized_origins = [\n";
+        for (const auto& origin : authorized_motion_origins) {
+            if (!origin.empty()) {
+                output << "  \"" << TomlEscape(origin) << "\",\n";
+            }
+        }
+        output << "]\n";
+    }
 }
 
 std::string AppConfig::ActiveApiKey() const {
-    return asr_provider == AsrProvider::kVoiceStickCloud ? voicestick_api_key : volcengine_api_key;
+    return asr_provider == AsrProvider::kOpenAI ? openai_api_key : voicestick_api_key;
 }
 
 std::string AppConfig::ActiveWebsocketUrl() const {
-    if (asr_provider == AsrProvider::kVolcengine) return kVolcengineUrl;
+    if (asr_provider == AsrProvider::kOpenAI) return kOpenAIRealtimeUrl;
     auto url = Trim(voicestick_cloud_url);
     return url.empty() ? AppConfig{}.voicestick_cloud_url : url;
 }
@@ -518,6 +570,7 @@ void AppConfig::RemovePairedDevice(const std::string& device_id) {
     device_theme_colors.erase(device_id);
     device_overlay_positions.erase(device_id);
     device_output_profiles.erase(device_id);
+    firmware_update_reminded_versions.erase(device_id);
     Save();
 }
 
@@ -531,12 +584,52 @@ OutputProfile AppConfig::OutputProfileForDevice(const std::optional<std::string>
     return profile;
 }
 
+OutputProfile AppConfig::ToggleDeviceTranslation(const std::string& device_id) {
+    const auto normalized = BleProtocol::NormalizeDeviceId(device_id);
+    OutputProfile profile = OutputProfileForDevice(normalized);
+    profile.transform = (profile.transform == TextTransform::kTranslate)
+                            ? TextTransform::kOriginal
+                            : TextTransform::kTranslate;
+    if (normalized.size() == 4) {
+        device_output_profiles[normalized] = profile;
+    } else {
+        default_output_profile.transform = profile.transform;
+    }
+    return profile;
+}
+
+void AppConfig::RecordFirmwareUpdateReminder(const std::string& device_id, const std::string& version) {
+    const auto normalized = BleProtocol::NormalizeDeviceId(device_id);
+    if (normalized.size() != 4 || version.empty()) return;
+    firmware_update_reminded_versions[normalized] = version;
+}
+
+std::string AppConfig::RemindedFirmwareVersion(const std::string& device_id) const {
+    const auto normalized = BleProtocol::NormalizeDeviceId(device_id);
+    auto it = firmware_update_reminded_versions.find(normalized);
+    return it == firmware_update_reminded_versions.end() ? std::string() : it->second;
+}
+
+void AppConfig::AddAuthorizedMotionOrigin(const std::string& origin) {
+    const auto cleaned = Trim(origin);
+    if (cleaned.empty()) return;
+    if (std::find(authorized_motion_origins.begin(), authorized_motion_origins.end(), cleaned) ==
+        authorized_motion_origins.end()) {
+        authorized_motion_origins.push_back(cleaned);
+        std::sort(authorized_motion_origins.begin(), authorized_motion_origins.end());
+    }
+}
+
+void AppConfig::ClearAuthorizedMotionOrigins() {
+    authorized_motion_origins.clear();
+}
+
 std::string AsrProviderName(AsrProvider provider) {
-    return provider == AsrProvider::kVoiceStickCloud ? "voicestick_cloud" : "volcengine";
+    return provider == AsrProvider::kOpenAI ? "openai" : "voicestick_cloud";
 }
 
 AsrProvider AsrProviderFromName(std::string_view name) {
-    return name == "voicestick_cloud" ? AsrProvider::kVoiceStickCloud : AsrProvider::kVolcengine;
+    return name == "openai" ? AsrProvider::kOpenAI : AsrProvider::kVoiceStickCloud;
 }
 
 std::string InteractionModeName(InteractionMode mode) {
@@ -627,15 +720,29 @@ std::string OutputTargetDisplayName(OutputTarget target) {
 }
 
 std::string TextTransformName(TextTransform transform) {
-    return transform == TextTransform::kTranslate ? "translate" : "original";
+    switch (transform) {
+    case TextTransform::kPolish: return "polish";
+    case TextTransform::kTranslate: return "translate";
+    case TextTransform::kOriginal:
+    default:
+        return "original";
+    }
 }
 
 TextTransform TextTransformFromName(std::string_view name) {
-    return name == "translate" ? TextTransform::kTranslate : TextTransform::kOriginal;
+    if (name == "polish") return TextTransform::kPolish;
+    if (name == "translate") return TextTransform::kTranslate;
+    return TextTransform::kOriginal;
 }
 
 std::string TextTransformDisplayName(TextTransform transform) {
-    return transform == TextTransform::kTranslate ? "Translate" : "Original";
+    switch (transform) {
+    case TextTransform::kPolish: return "Refine";
+    case TextTransform::kTranslate: return "Translate";
+    case TextTransform::kOriginal:
+    default:
+        return "Original";
+    }
 }
 
 std::vector<std::string> ParseDeviceIdList(std::string_view text) {

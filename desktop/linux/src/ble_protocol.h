@@ -55,6 +55,9 @@ struct DeviceImuCapabilities {
     std::uint32_t accel_lsb_per_g = 0;
     double gyro_lsb_per_dps = 0.0;
     std::uint32_t max_rate_hz = 0;
+    std::vector<std::uint32_t> rates_hz;
+    std::uint32_t max_lease_ms = 0;
+    bool has_accel = true;
     bool has_gyro = false;
 };
 
@@ -144,7 +147,11 @@ public:
     static constexpr const wchar_t* control_rx_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5103";
     static constexpr const wchar_t* ota_rx_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5104";
     static constexpr const wchar_t* ota_state_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5105";
+    static constexpr const wchar_t* pairing_advertisement_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5106";
+    static constexpr const wchar_t* reconnect_advertisement_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107";
+    static constexpr const wchar_t* authorized_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5108";
     static constexpr const wchar_t* stream_rx_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5109";
+    static constexpr std::size_t ota_data_header_length = 12;
 
     static constexpr std::uint8_t type_nop = 0x00;
     static constexpr std::uint8_t type_audio_in = 0x01;
@@ -178,11 +185,13 @@ public:
     static std::string RpcStreamStartImu(std::uint32_t id, std::string_view axes,
                                          int rate_hz, int lease_ms);
     static std::string RpcStreamRenew(std::uint32_t id, std::uint16_t stream_id, int lease_ms);
+    static std::string RpcStreamRenewNotification(std::uint16_t stream_id);
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();
 
+    static std::optional<std::size_t> OtaChunkSize(std::size_t max_write_len);
     static ByteVector OtaBeginPayload(std::uint32_t image_size, std::uint32_t transfer_id);
     static ByteVector OtaDataPayload(std::uint32_t transfer_id, std::uint32_t offset, std::span<const std::uint8_t> chunk);
     static ByteVector OtaEndPayload(std::uint32_t transfer_id, std::uint32_t image_size);

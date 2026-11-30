@@ -20,6 +20,14 @@ bool IsFirmwareManifestCompatible(const DeviceFirmwareInfo& info, const Firmware
     return IsFirmwareHardwareCompatible(info.hardware, info.current_version, manifest.hardware);
 }
 
+std::string TrimWhitespace(std::string_view text) {
+    auto begin = text.begin();
+    auto end = text.end();
+    while (begin != end && std::isspace(static_cast<unsigned char>(*begin))) ++begin;
+    while (begin != end && std::isspace(static_cast<unsigned char>(*(end - 1)))) --end;
+    return std::string(begin, end);
+}
+
 std::string AsrStartFailureMessage(const AsrClient& asr) {
     const auto message = asr.LastStartError();
     return message.empty() ? "Failed to start ASR" : message;
@@ -53,9 +61,6 @@ VoiceStickCoordinator::VoiceStickCoordinator(AppConfig config,
 VoiceStickCoordinator::~VoiceStickCoordinator() {
     alive_->store(false);
     Shutdown();
-    if (firmware_manifest_thread_.joinable()) {
-        firmware_manifest_thread_.join();
-    }
 }
 
 void VoiceStickCoordinator::Start() {
@@ -66,18 +71,57 @@ void VoiceStickCoordinator::Start() {
                 return device.id == entry.first;
             });
         };
-        std::erase_if(secondary_down_ms_, is_disconnected);
-        std::erase_if(active_capture_utterance_, is_disconnected);
+        std::vector<std::string> disconnected_ids;
         {
             std::lock_guard lock(firmware_mutex_);
             for (auto& entry : firmware_info_by_device_id_) {
-                if (is_disconnected(entry)) entry.second.reported_on_connection = false;
+                if (is_disconnected(entry)) {
+                    if (entry.second.reported_on_connection) {
+                        disconnected_ids.push_back(entry.first);
+                    }
+                    entry.second.reported_on_connection = false;
+                }
             }
+            for (auto it = active_firmware_requirement_device_ids_.begin();
+                 it != active_firmware_requirement_device_ids_.end();) {
+                const bool still_connected = std::any_of(
+                    devices.begin(), devices.end(),
+                    [&](const ConnectedDevice& d) { return d.id == *it; });
+                if (!still_connected) {
+                    disconnected_ids.push_back(*it);
+                    it = active_firmware_requirement_device_ids_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        std::sort(disconnected_ids.begin(), disconnected_ids.end());
+        disconnected_ids.erase(std::unique(disconnected_ids.begin(), disconnected_ids.end()),
+                               disconnected_ids.end());
+        for (const auto& id : disconnected_ids) {
+            secondary_clicks_.RemoveDevice(id);
+            ui_->SetDeviceBatteryStatus(id, std::nullopt);
+            ui_->HideFirmwareRequirement(id);
+            if (shake_device_id_ == id) StopShakeCancellation();
+        }
+        std::erase_if(secondary_down_ms_, is_disconnected);
+        std::erase_if(active_capture_utterance_, is_disconnected);
+        std::erase_if(device_imu_caps_, is_disconnected);
+        std::erase_if(device_reported_uuids_, is_disconnected);
+        connected_device_names_.clear();
+        for (const auto& device : devices) {
+            connected_device_names_[device.id] = device.name;
         }
         ui_->SetConnectedDevices(devices);
         CancelActiveCycleIfDeviceDisconnected();
+        RefreshConfirmationShortcuts();
         RefreshFirmwareAvailability();
-        ui_->SetStatus(paired_device_ids_.empty() ? "Pair a VoiceStick" : "Ready");
+        if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
+        if (session_state_ == SessionState::kPausedConfirmation) {
+            ui_->SetStatus("Awaiting confirmation");
+        } else {
+            ui_->SetStatus(paired_device_ids_.empty() ? "Pair a VoiceStick" : "Ready");
+        }
     };
     ble_->on_connection_error = [this](std::string device_id, std::string message) {
         if (is_shutdown_) return;
@@ -100,6 +144,10 @@ void VoiceStickCoordinator::Start() {
         if (is_shutdown_) return;
         HandleLegacyDeviceInfo(info, device_id);
     };
+    ble_->on_battery_changed = [this](std::string device_id, DeviceBatteryStatus status) {
+        if (is_shutdown_) return;
+        ui_->SetDeviceBatteryStatus(device_id, status);
+    };
     ble_->on_button_event = [this](std::string device_id, std::string button, bool is_down, std::uint32_t timestamp_ms) {
         if (is_shutdown_) return;
         HandleButtonEvent(device_id, button, is_down, timestamp_ms);
@@ -107,10 +155,15 @@ void VoiceStickCoordinator::Start() {
     ble_->on_input_gap = [this](std::string device_id) {
         if (is_shutdown_) return;
         secondary_down_ms_.erase(device_id);
+        secondary_clicks_.RemoveDevice(device_id);
     };
     ble_->on_audio_frame = [this](std::string device_id, AudioStreamFrame frame) {
         if (is_shutdown_) return;
         HandleAudioFrame(frame, device_id);
+    };
+    ble_->on_imu_frame = [this](std::string device_id, ImuStreamFrame frame) {
+        if (is_shutdown_) return;
+        HandleImuFrame(device_id, frame);
     };
     ble_->on_stream_closed = [this](std::string device_id, std::uint16_t stream_id, std::string reason) {
         if (is_shutdown_) return;
@@ -137,10 +190,14 @@ void VoiceStickCoordinator::Shutdown() {
     ble_->on_device_info = nullptr;
     ble_->on_device_ready = nullptr;
     ble_->on_legacy_device_info = nullptr;
+    ble_->on_battery_changed = nullptr;
     ble_->on_button_event = nullptr;
     ble_->on_input_gap = nullptr;
     ble_->on_audio_frame = nullptr;
+    ble_->on_imu_frame = nullptr;
     ble_->on_stream_closed = nullptr;
+    secondary_clicks_.CancelAll();
+    StopShakeCancellation();
     asr_->Cancel();
     for (auto& [_, cycle] : subtitle_cycles_) {
         if (cycle->asr) cycle->asr->Cancel();
@@ -153,7 +210,7 @@ void VoiceStickCoordinator::Shutdown() {
     CancelAudioEndTimeout();
     active_session_id_.reset();
     active_device_id_.reset();
-    active_session_started_at_ = {};
+    capture_clock_ = {};
     pending_paste_state_ = {};
     debug_audio_recorder_.Discard();
     ble_->Shutdown();
@@ -236,6 +293,16 @@ void VoiceStickCoordinator::RemovePairedDevice(const std::string& device_id) {
     if (it == paired_device_ids_.end()) return;
     paired_device_ids_.erase(it);
     config_.paired_device_ids = paired_device_ids_;
+    secondary_clicks_.RemoveDevice(device_id);
+    device_imu_caps_.erase(device_id);
+    if (shake_device_id_ == device_id) StopShakeCancellation();
+    {
+        std::lock_guard lock(firmware_mutex_);
+        firmware_info_by_device_id_.erase(device_id);
+        active_firmware_requirement_device_ids_.erase(device_id);
+    }
+    ui_->SetDeviceBatteryStatus(device_id, std::nullopt);
+    ui_->HideFirmwareRequirement(device_id);
     if (active_device_id_.has_value() && *active_device_id_ == device_id) {
         // The active recording cycle was tied to the device we just forgot;
         // reset transient session state so a stale frame can't run the rest
@@ -250,6 +317,7 @@ void VoiceStickCoordinator::RemovePairedDevice(const std::string& device_id) {
     LogCoordinatorLine("forget paired device VS-" + device_id);
     ui_->SetPairedDeviceIds(paired_device_ids_);
     ble_->UpdatePairedDeviceIds(paired_device_ids_);
+    RefreshFirmwareAvailability();
     ui_->SetStatus(paired_device_ids_.empty() ? "Pair a VoiceStick" : "Ready");
 }
 
@@ -257,17 +325,172 @@ bool VoiceStickCoordinator::RestoreLastInputConfirmation() {
     return RestoreLastInputConfirmation(last_recoverable_device_id_);
 }
 
+void VoiceStickCoordinator::ConfirmPendingPaste(std::uint64_t confirmation_id,
+                                                const std::string& edited_text,
+                                                bool use_current_field) {
+    if (pending_paste_state_.kind != PendingPasteKind::kPaused ||
+        pending_paste_state_.confirmation_id != confirmation_id) {
+        return;
+    }
+    if (TrimWhitespace(edited_text).empty()) return;
+    pending_paste_state_.text = edited_text;
+    ui_->HideOverlay([this, edited_text, use_current_field] {
+        CommitPendingPaste(edited_text, use_current_field);
+    });
+}
+
+void VoiceStickCoordinator::DismissPendingConfirmation(std::uint64_t confirmation_id) {
+    if (pending_paste_state_.IsIdle() ||
+        (confirmation_id != 0 && pending_paste_state_.confirmation_id != confirmation_id)) {
+        return;
+    }
+    StopShakeCancellation();
+    pending_paste_state_ = {};
+    FinishRecognitionCycle();
+    EnterReady("dismiss_confirmation");
+}
+
+void VoiceStickCoordinator::HandleAsyncPasteFailure(const std::string& text) {
+    if (is_shutdown_ || TrimWhitespace(text).empty()) return;
+    if (session_state_ != SessionState::kReady || !pending_paste_state_.IsIdle()) return;
+    active_device_id_ = last_recoverable_device_id_;
+    RememberInput(text);
+    EnterPausedConfirmation(text, "async_paste_failed");
+    ui_->ShowConfirmationSendFailure(active_device_id_);
+}
+
 void VoiceStickCoordinator::CheckFirmwareUpdatesNow() {
     CheckFirmwareUpdatesIfNeeded(true, true);
 }
 
-void VoiceStickCoordinator::CheckFirmwareAfterPairing(const std::string& device_id) {
+void VoiceStickCoordinator::CheckFirmwareUpdatesNow(
+    const std::string& device_id,
+    std::function<void(FirmwareCheckResult)> completion) {
+    std::string hardware;
+    std::string current_version;
     {
         std::lock_guard lock(firmware_mutex_);
-        pending_firmware_update_prompt_device_ids_.insert(device_id);
+        auto it = firmware_info_by_device_id_.find(device_id);
+        if (it != firmware_info_by_device_id_.end()) {
+            hardware = it->second.hardware;
+            current_version = it->second.current_version;
+        }
     }
+    if (hardware.empty() || current_version.empty()) {
+        if (completion) {
+            FirmwareCheckResult result;
+            result.error_message = "Connect VS-" + device_id + " first to check its firmware version.";
+            completion(result);
+        }
+        return;
+    }
+    const auto url = FirmwareManifestClient::ManifestUrlForHardware(hardware);
+    if (url.empty()) {
+        if (completion) {
+            FirmwareCheckResult result;
+            result.error_message = "Firmware updates are not configured for this device model.";
+            completion(result);
+        }
+        return;
+    }
+    CheckFirmwareFeedForHardware(hardware, true, true, [this, device_id, url, completion = std::move(completion)]() mutable {
+        if (!completion) return;
+        FirmwareCheckResult result;
+        std::string remind_version;
+        {
+            std::lock_guard lock(firmware_mutex_);
+            auto dev_it = firmware_info_by_device_id_.find(device_id);
+            if (dev_it != firmware_info_by_device_id_.end()) {
+                result.current_version = dev_it->second.current_version;
+                result.required_app_version = dev_it->second.required_app_version;
+            }
+            auto feed_it = firmware_feeds_by_url_.find(url);
+            if (feed_it != firmware_feeds_by_url_.end() && feed_it->second.manifest) {
+                result.ok = true;
+                result.latest_version = feed_it->second.manifest->version;
+                if (dev_it != firmware_info_by_device_id_.end() && dev_it->second.update_available) {
+                    remind_version = result.latest_version;
+                }
+            } else if (feed_it != firmware_feeds_by_url_.end() && !feed_it->second.error_message.empty()) {
+                result.error_message = feed_it->second.error_message;
+            } else {
+                result.error_message = "Failed to check for firmware updates.";
+            }
+        }
+        if (!remind_version.empty()) {
+            config_.RecordFirmwareUpdateReminder(device_id, remind_version);
+            try { config_.Save(); } catch (...) {}
+        }
+        completion(result);
+    });
+}
+
+void VoiceStickCoordinator::CheckFirmwareAfterPairing(const std::string& device_id) {
+    (void)device_id;
     CheckFirmwareUpdatesIfNeeded(true, false);
     RefreshFirmwareAvailability();
+}
+
+bool VoiceStickCoordinator::IsDeviceConnected(const std::string& device_id) const {
+    return ble_ && ble_->IsConnected(device_id);
+}
+
+bool VoiceStickCoordinator::SupportsFirmwareUpdate(const std::string& device_id) const {
+    return ble_ && ble_->SupportsFirmwareUpdate(device_id);
+}
+
+void VoiceStickCoordinator::SetFirmwareUpdateWindowOpen(bool open) {
+    firmware_update_window_open_ = open;
+    if (!open) {
+        ShowFirmwareUpdatePromptIfReady();
+    }
+}
+
+void VoiceStickCoordinator::SetUiTimerScheduler(SecondaryButtonClicks::Scheduler scheduler) {
+    secondary_clicks_.SetScheduler(std::move(scheduler));
+}
+
+void VoiceStickCoordinator::SetMotionBridge(MotionBridge* bridge) {
+    motion_bridge_ = bridge;
+    if (motion_bridge_) {
+        motion_bridge_->on_device_released = [this](const std::string& device_id) {
+            if (!is_shutdown_) RestoreVoiceMode(device_id);
+        };
+    }
+}
+
+std::vector<MotionDevice> VoiceStickCoordinator::ConnectedMotionDevices() const {
+    std::vector<MotionDevice> devices;
+    if (!ble_) return devices;
+    for (const auto& id : ble_->ConnectedReadyDeviceIds()) {
+        auto cap_it = device_imu_caps_.find(id);
+        if (cap_it == device_imu_caps_.end() || !cap_it->second.has_gyro || cap_it->second.gyro_lsb_per_dps <= 0.0) {
+            continue;
+        }
+        MotionDevice dev;
+        dev.device_id = id;
+        auto uuid_it = device_reported_uuids_.find(id);
+        dev.uuid = MotionUuidForDevice(id, uuid_it != device_reported_uuids_.end() ? uuid_it->second : "");
+        auto name_it = connected_device_names_.find(id);
+        dev.name = (name_it != connected_device_names_.end() && !name_it->second.empty())
+                       ? name_it->second
+                       : ("VS-" + id);
+        dev.has_gyro = cap_it->second.has_gyro;
+        dev.gyro_lsb_per_dps = cap_it->second.gyro_lsb_per_dps;
+        devices.push_back(std::move(dev));
+    }
+    std::sort(devices.begin(), devices.end(), [](const MotionDevice& a, const MotionDevice& b) {
+        return a.device_id < b.device_id;
+    });
+    return devices;
+}
+
+bool VoiceStickCoordinator::IsVoiceBusy() const {
+    return session_state_ != SessionState::kReady ||
+           active_session_id_.has_value() ||
+           !pending_paste_state_.IsIdle() ||
+           !subtitle_cycles_.empty() ||
+           firmware_update_window_open_;
 }
 
 void VoiceStickCoordinator::UpdateFirmwareFromLatest(
@@ -282,12 +505,13 @@ void VoiceStickCoordinator::UpdateFirmwareFromLatest(
         if (info != firmware_info_by_device_id_.end() && info->second.reported_on_connection) {
             const auto& device = info->second;
             manifest_url = FirmwareManifestClient::ManifestUrlForHardware(device.hardware);
-            const auto feed = firmware_manifests_by_url_.find(manifest_url);
-            if (feed != firmware_manifests_by_url_.end() && IsFirmwareManifestCompatible(device, feed->second) &&
-                FirmwareVersion::IsOlderThan(device.current_version, feed->second.version) &&
+            const auto feed = firmware_feeds_by_url_.find(manifest_url);
+            if (feed != firmware_feeds_by_url_.end() && feed->second.manifest &&
+                IsFirmwareManifestCompatible(device, *feed->second.manifest) &&
+                FirmwareVersion::IsOlderThan(device.current_version, feed->second.manifest->version) &&
                 (!device.requires_input_firmware || !FirmwareVersion::IsOlderThan(
-                    feed->second.version, AppConfig::minimum_compatible_firmware_version))) {
-                manifest = feed->second;
+                    feed->second.manifest->version, AppConfig::minimum_compatible_firmware_version))) {
+                manifest = feed->second.manifest;
             }
         }
     }
@@ -311,6 +535,15 @@ void VoiceStickCoordinator::UpdateFirmwareFromLatest(
             completion(false, error.empty() ? "Failed to download firmware." : error);
             return;
         }
+        {
+            std::lock_guard lock(firmware_mutex_);
+            const auto info = firmware_info_by_device_id_.find(device_id);
+            if (info == firmware_info_by_device_id_.end() || !info->second.reported_on_connection ||
+                !IsFirmwareManifestCompatible(info->second, manifest)) {
+                completion(false, "Connected device no longer matches the downloaded firmware.");
+                return;
+            }
+        }
         ble_->UpdateFirmware(std::move(*image), device_id, std::move(progress), std::move(completion));
     }).detach();
 }
@@ -321,18 +554,33 @@ void VoiceStickCoordinator::CancelFirmwareUpdate() {
 
 void VoiceStickCoordinator::ConfigureAsrCallbacks() {
     asr_->on_partial = [this](std::string text) {
+        if (pasted_final_text_ ||
+            (session_state_ != SessionState::kRecording && session_state_ != SessionState::kFinalizing)) {
+            return;
+        }
         ui_->ShowPartial(text, active_device_id_);
+        if (ShouldSendPartialToDevice()) {
+            SendUiStateForActiveDevice("thinking", text);
+        }
     };
     asr_->on_segment = [this](AsrSegment segment) {
+        if (!asr_started_ || pasted_final_text_) return;
         HandleDefiniteSegment(segment);
     };
-    asr_->on_final = [this](std::string text) {
-        FinishWithFinalText(text);
+    asr_->on_final = [this](AsrFinalResult result) {
+        if (!asr_started_ || pasted_final_text_) return;
+        FinishWithFinalText(result);
     };
-    asr_->on_error = [this](std::string message) {
-        FinishWithAsrError(message);
+    asr_->on_error = [this](std::string message, std::string partial_text) {
+        if (pasted_final_text_ || session_state_ == SessionState::kReady ||
+            session_state_ == SessionState::kPausedConfirmation ||
+            session_state_ == SessionState::kPendingConfirmation) {
+            return;
+        }
+        FinishWithAsrError(message, partial_text);
     };
     asr_->on_upgrade_url = [this](std::string url, std::string message) {
+        if (!is_showing_asr_error_) return;
         const auto device_id = active_device_id_;
         RecoverFromAsrError(false);
         ui_->ShowCloudUpgrade(message, url, device_id);
@@ -352,10 +600,10 @@ void VoiceStickCoordinator::ConfigureSubtitleAsrCallbacks(SubtitleCycle* cycle) 
         if (!IsActiveSubtitleCycle(device_id, session_id)) return;
         HandleSubtitleDefiniteSegment(segment, device_id);
     };
-    cycle->asr->on_final = [this, device_id, session_id](std::string text) {
-        FinishSubtitleCycleWithFinalText(device_id, session_id, text);
+    cycle->asr->on_final = [this, device_id, session_id](AsrFinalResult result) {
+        FinishSubtitleCycleWithFinalText(device_id, session_id, result);
     };
-    cycle->asr->on_error = [this, device_id, session_id](std::string message) {
+    cycle->asr->on_error = [this, device_id, session_id](std::string message, std::string) {
         FinishSubtitleCycleWithError(device_id, session_id, message);
     };
     cycle->asr->on_upgrade_url = [this, device_id](std::string url, std::string message) {
@@ -365,20 +613,45 @@ void VoiceStickCoordinator::ConfigureSubtitleAsrCallbacks(SubtitleCycle* cycle) 
 }
 
 void VoiceStickCoordinator::HandleDeviceInfo(const DeviceInfoResult& info, const std::string& device_id) {
+    if (info.imu) {
+        device_imu_caps_[device_id] = *info.imu;
+    } else {
+        device_imu_caps_.erase(device_id);
+    }
+    if (!info.device_uuid.empty()) {
+        device_reported_uuids_[device_id] = info.device_uuid;
+    } else {
+        device_reported_uuids_.erase(device_id);
+    }
     ui_->SetDeviceInfo(DeviceInfo{device_id, info.hardware, info.firmware_version});
-    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, !info.SupportsProtocolV2(), device_id);
+    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, info.buttons,
+                             !info.SupportsProtocolV2(), device_id);
+    RefreshConfirmationShortcuts();
+    if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
 void VoiceStickCoordinator::HandleLegacyDeviceInfo(const LegacyDeviceInfo& info, const std::string& device_id) {
+    device_imu_caps_.erase(device_id);
+    device_reported_uuids_.erase(device_id);
     ui_->SetDeviceInfo(DeviceInfo{device_id, info.hardware, info.firmware_version});
-    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, true, device_id);
+    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, {}, true, device_id);
+    RefreshConfirmationShortcuts();
+    if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
 void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std::string& device_id) {
     RestoreVoiceMode(device_id);
+    RefreshConfirmationShortcuts();
+    if (session_state_ == SessionState::kPausedConfirmation && active_device_id_ == device_id) {
+        StartShakeCancellationIfSupported(device_id);
+    }
+    if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
 void VoiceStickCoordinator::RestoreVoiceMode(const std::string& device_id) {
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) {
+        return;
+    }
     if ((session_state_ == SessionState::kPendingConfirmation ||
          session_state_ == SessionState::kPausedConfirmation) &&
         active_device_id_ == device_id) {
@@ -397,13 +670,37 @@ bool VoiceStickCoordinator::CanUseDeviceInput(const std::string& device_id) {
            !info->second.requires_input_firmware;
 }
 
+bool VoiceStickCoordinator::CanDoubleClickSecondary(const std::string& device_id) const {
+    return session_state_ == SessionState::kReady &&
+           !active_session_id_.has_value() &&
+           pending_paste_state_.IsIdle() &&
+           !HasActiveSubtitleSession(device_id);
+}
+
 void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
                                               const std::string& button,
                                               bool is_down,
                                               std::uint32_t timestamp_ms) {
     if (!CanUseDeviceInput(device_id)) return;
+    std::optional<std::uint32_t> secondary_held_ms;
+    if (button == "secondary") {
+        if (is_down) {
+            secondary_down_ms_[device_id] = timestamp_ms;
+        } else if (const auto press = secondary_down_ms_.extract(device_id); !press.empty()) {
+            secondary_held_ms = static_cast<std::uint32_t>(timestamp_ms - press.mapped());
+        }
+    }
+
+    const bool web_owns_button = motion_bridge_ &&
+                                 motion_bridge_->HandleButton(device_id, button, is_down, timestamp_ms);
+    if (motion_bridge_ && button == "secondary" && secondary_held_ms.has_value() && *secondary_held_ms < 3000) {
+        motion_bridge_->Identify(device_id);
+    }
+    if (web_owns_button) return;
+
     if (button == "primary") {
         if (is_down) {
+            secondary_clicks_.CancelAll();
             if (!HandleFrontButtonDuringPendingPaste(device_id) &&
                 session_state_ != SessionState::kReady &&
                 !active_capture_utterance_.contains(device_id)) {
@@ -412,11 +709,17 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
         }
     } else if (button == "secondary") {
         if (is_down) {
-            secondary_down_ms_[device_id] = timestamp_ms;
-        } else if (const auto press = secondary_down_ms_.extract(device_id);
-                   !press.empty() && timestamp_ms >= press.mapped() &&
-                   timestamp_ms - press.mapped() < 3000) {
-            HandleSecondaryButtonClick(device_id);
+            secondary_clicks_.Press(device_id, timestamp_ms, CanDoubleClickSecondary(device_id));
+        } else if (secondary_held_ms.has_value()) {
+            secondary_clicks_.Release(
+                device_id,
+                timestamp_ms,
+                *secondary_held_ms,
+                [this, device_id] { return CanDoubleClickSecondary(device_id); },
+                [this, device_id] { HandleSecondaryButtonClick(device_id); },
+                [this, device_id] {
+                    if (on_toggle_translation_mode) on_toggle_translation_mode(device_id);
+                });
         }
     }
 }
@@ -435,9 +738,10 @@ void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device
 }
 
 void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t> session_id,
-                                                       const std::string& device_id) {
+                                                       const std::string& device_id, std::uint32_t start_ms) {
+    secondary_clicks_.CancelAll();
     if (config_.default_output_profile.target == OutputTarget::kSubtitle) {
-        HandleSubtitlePrimaryButtonDown(session_id, device_id);
+        HandleSubtitlePrimaryButtonDown(session_id, device_id, start_ms);
         return;
     }
     if (HandleFrontButtonDuringPendingPaste(device_id)) return;
@@ -454,7 +758,7 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t>
         std::lock_guard lock(audio_mutex_);
         active_session_id_ = session_id;
         active_device_id_ = device_id;
-        active_session_started_at_ = std::chrono::steady_clock::now();
+        capture_clock_ = {start_ms, 0};
         received_audio_frames_ = 0;
         last_audio_seq_.reset();
         buffered_ogg_chunks_.clear();
@@ -478,7 +782,7 @@ void VoiceStickCoordinator::HandlePrimaryButtonUp(std::uint32_t session_id, cons
     }
     std::lock_guard lock(audio_mutex_);
     if (active_session_id_ != session_id || active_device_id_ != device_id) return;
-    const double duration = CurrentRecordingDurationSeconds();
+    const double duration = capture_clock_.SecondsWithoutEnd();
     if (duration < kMinimumRecordingDurationSeconds) {
         CancelShortRecording();
     } else {
@@ -494,7 +798,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
         std::uint32_t utterance_id = next_utterance_id_++;
         if (next_utterance_id_ == 0) next_utterance_id_ = 1;
         active_capture_utterance_[device_id] = utterance_id;
-        HandlePrimaryButtonDown(utterance_id, device_id);
+        HandlePrimaryButtonDown(utterance_id, device_id, frame.timestamp_ms);
         if (frame.payload.empty() && !frame.IsEnd()) return;
     }
 
@@ -513,9 +817,10 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     if (!active_session_id_.has_value() || utterance_id != *active_session_id_ || active_device_id_ != device_id) {
         return;
     }
+    capture_clock_.Observe(frame.timestamp_ms);
     if (frame.IsEnd() && frame.payload.empty()) {
         CancelAudioEndTimeout();
-        SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
+        SendFinalOggChunkIfNeeded(capture_clock_.Seconds());
         return;
     }
     if (frame.payload.empty()) return;
@@ -529,12 +834,15 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     ++received_audio_frames_;
     auto ogg_chunk = ogg_muxer_.Append(frame.payload, frame.IsEnd());
     debug_audio_recorder_.Append(ogg_chunk);
-    const double duration = CurrentRecordingDurationSeconds();
+    const double duration = capture_clock_.Seconds();
     SendOrBufferOggChunk(
         ogg_chunk,
         frame.IsEnd(),
         duration >= kMinimumRecordingDurationSeconds &&
             (!waiting_for_audio_end_.load() || frame.IsEnd()));
+    if (!active_session_id_.has_value() || *active_session_id_ != utterance_id) {
+        return;
+    }
     if (frame.IsEnd()) {
         CancelAudioEndTimeout();
         sent_final_audio_chunk_ = true;
@@ -544,6 +852,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
         }
         active_session_id_.reset();
         debug_audio_recorder_.Finish();
+        if (!asr_started_) return;
         EnterFinalizing("audio_end");
     }
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -555,12 +864,66 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     }
 }
 
+void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const ImuStreamFrame& frame) {
+    if (session_state_ == SessionState::kPausedConfirmation &&
+        shake_device_id_.has_value() && *shake_device_id_ == device_id &&
+        pending_paste_state_.kind == PendingPasteKind::kPaused &&
+        std::chrono::steady_clock::now() >= shake_ready_at_) {
+        auto it = device_imu_caps_.find(device_id);
+        if (it != device_imu_caps_.end() && it->second.accel_lsb_per_g != 0) {
+            const std::int64_t ts_us = static_cast<std::int64_t>(frame.timestamp_ms) * 1000;
+            if (shake_detector_.Sample(frame.ax, frame.ay, frame.az, it->second.accel_lsb_per_g, ts_us)) {
+                LogCoordinatorLine("shake cancel detected on VS-" + device_id);
+                DismissPendingConfirmation(pending_paste_state_.confirmation_id);
+                return;
+            }
+        }
+    }
+    if (motion_bridge_) {
+        motion_bridge_->ReceiveImuFrame(device_id, frame);
+    }
+}
+
+void VoiceStickCoordinator::StartShakeCancellationIfSupported(const std::string& device_id) {
+    auto it = device_imu_caps_.find(device_id);
+    if (it == device_imu_caps_.end() || !it->second.has_accel || it->second.accel_lsb_per_g == 0) {
+        return;
+    }
+    if (!ble_->IsConnected(device_id)) return;
+    StopShakeCancellation();
+    shake_device_id_ = device_id;
+    shake_detector_.Reset();
+    shake_ready_at_ = std::chrono::steady_clock::now() + kShakeWarmupDelay;
+    const auto generation = shake_generation_.fetch_add(1) + 1;
+    ble_->StartImu(device_id, false, kShakeImuRateHz, kShakeImuLeaseMs);
+    std::thread([this, alive = alive_, device_id, generation] {
+        while (alive->load() && shake_generation_.load() == generation) {
+            std::this_thread::sleep_for(kShakeImuRenewInterval);
+            if (!alive->load() || shake_generation_.load() != generation) return;
+            ble_->RenewImu(device_id);
+        }
+    }).detach();
+}
+
+void VoiceStickCoordinator::StopShakeCancellation() {
+    shake_generation_.fetch_add(1);
+    shake_detector_.Reset();
+    if (shake_device_id_.has_value()) {
+        const auto id = *shake_device_id_;
+        shake_device_id_.reset();
+        ble_->StopImu(id);
+    }
+}
+
 void VoiceStickCoordinator::HandleStreamClosed(const std::string& device_id,
                                                std::uint16_t stream_id,
                                                const std::string& reason) {
     LogCoordinatorLine("stream closed dev=VS-" + device_id +
                        " stream_id=" + std::to_string(stream_id) +
                        " reason=" + reason);
+    if (shake_device_id_ == device_id && reason == "lease_expired") {
+        StopShakeCancellation();
+    }
     if (const auto it = active_capture_utterance_.find(device_id); it != active_capture_utterance_.end()) {
         const auto utterance_id = it->second;
         active_capture_utterance_.erase(it);
@@ -569,7 +932,7 @@ void VoiceStickCoordinator::HandleStreamClosed(const std::string& device_id,
 }
 
 void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::optional<std::uint32_t> session_id,
-                                                            const std::string& device_id) {
+                                                            const std::string& device_id, std::uint32_t start_ms) {
     if (!session_id.has_value() || *session_id == 0) {
         SendDisplayState("ready", "", device_id);
         return;
@@ -592,7 +955,7 @@ void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::optional<std::u
     auto cycle = std::make_unique<SubtitleCycle>();
     cycle->device_id = device_id;
     cycle->session_id = *session_id;
-    cycle->started_at = std::chrono::steady_clock::now();
+    cycle->capture_clock = {start_ms, 0};
     cycle->asr = asr_factory_(config_);
     cycle->debug_audio_recorder = DebugAudioRecorder(config_.debug_audio_cache, config_.debug_audio_directory);
     ConfigureSubtitleAsrCallbacks(cycle.get());
@@ -606,8 +969,7 @@ void VoiceStickCoordinator::HandleSubtitlePrimaryButtonDown(std::optional<std::u
 void VoiceStickCoordinator::HandleSubtitlePrimaryButtonUp(const std::string& device_id) {
     auto* cycle = FindActiveSubtitleCycle(device_id);
     if (!cycle) return;
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
+    const double duration = cycle->capture_clock.SecondsWithoutEnd();
     if (duration < kMinimumRecordingDurationSeconds) {
         CancelSubtitleCycle(device_id, "short_recording");
     } else {
@@ -621,6 +983,7 @@ void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& fra
                                                      const std::string& device_id) {
     auto* cycle = FindSubtitleCycle(device_id, utterance_id);
     if (!cycle) return;
+    cycle->capture_clock.Observe(frame.timestamp_ms);
     if (frame.IsEnd() && frame.payload.empty()) {
         CancelSubtitleAudioEndTimeout(cycle);
         SendSubtitleFinalOggChunkIfNeeded(device_id, utterance_id);
@@ -635,8 +998,7 @@ void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& fra
     }
     cycle->last_audio_seq = frame.seq;
     ++cycle->received_audio_frames;
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
+    const double duration = cycle->capture_clock.Seconds();
     auto ogg_chunk = cycle->ogg_muxer.Append(frame.payload, frame.IsEnd());
     cycle->debug_audio_recorder.Append(ogg_chunk);
     SendOrBufferSubtitleOggChunk(cycle, ogg_chunk, frame.IsEnd(),
@@ -711,8 +1073,7 @@ void VoiceStickCoordinator::SendSubtitleFinalOggChunkIfNeeded(const std::string&
     if (cycle->sent_final_audio_chunk) return;
     cycle->sent_final_audio_chunk = true;
     CancelSubtitleAudioEndTimeout(cycle);
-    const double duration = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - cycle->started_at).count();
+    const double duration = cycle->capture_clock.Seconds();
     if (!cycle->asr_started && duration < kMinimumRecordingDurationSeconds) {
         const bool was_active = IsActiveSubtitleCycle(device_id, session_id);
         ClearActiveSubtitleSession(device_id, session_id);
@@ -723,7 +1084,7 @@ void VoiceStickCoordinator::SendSubtitleFinalOggChunkIfNeeded(const std::string&
             subtitle_cycles_.erase(it);
         }
         if (was_active) {
-            ui_->HideOverlay();
+            ui_->HideShortRecording(device_id);
             ui_->SetStatus("Ready");
             SendDisplayState("ready", "", device_id);
         }
@@ -769,7 +1130,12 @@ bool VoiceStickCoordinator::StartSubtitleAsrAndFlushBufferedChunks(SubtitleCycle
     if (cycle->asr_started) return true;
     AsrSessionOptions options;
     options.hotwords = config_.asr_hotwords;
-    const bool use_definite_segments = ShouldUseDefiniteSegments(OutputProfileForDevice(cycle->device_id));
+    const auto profile = OutputProfileForDevice(cycle->device_id);
+    if (config_.asr_provider == AsrProvider::kVoiceStickCloud &&
+        profile.transform != TextTransform::kOriginal) {
+        options.cloud_text_profile = profile;
+    }
+    const bool use_definite_segments = ShouldUseDefiniteSegments(profile);
     options.show_utterances = use_definite_segments;
     options.result_type = use_definite_segments ? AsrResultType::kSingle : AsrResultType::kFull;
     const auto device_id = cycle->device_id;
@@ -810,6 +1176,7 @@ void VoiceStickCoordinator::SendFinalOggChunkIfNeeded(double recording_duration_
     debug_audio_recorder_.Finish();
     active_session_id_.reset();
     SendOrBufferOggChunk(final_chunk, true, true);
+    if (!asr_started_) return;
     EnterFinalizing("final_audio_sent");
 }
 
@@ -829,6 +1196,10 @@ bool VoiceStickCoordinator::StartAsrAndFlushBufferedChunks(bool last_chunk_is_fi
     AsrSessionOptions options;
     options.hotwords = config_.asr_hotwords;
     const auto profile = OutputProfileForDevice(active_device_id_);
+    if (config_.asr_provider == AsrProvider::kVoiceStickCloud &&
+        profile.transform != TextTransform::kOriginal) {
+        options.cloud_text_profile = profile;
+    }
     const bool use_definite_segments = ShouldUseDefiniteSegments(profile);
     options.show_utterances = use_definite_segments;
     options.result_type = use_definite_segments ? AsrResultType::kSingle : AsrResultType::kFull;
@@ -847,22 +1218,26 @@ bool VoiceStickCoordinator::StartAsrAndFlushBufferedChunks(bool last_chunk_is_fi
 
 void VoiceStickCoordinator::CancelShortRecording() {
     active_session_id_.reset();
-    active_session_started_at_ = {};
+    capture_clock_ = {};
     CancelAudioEndTimeout();
     buffered_ogg_chunks_.clear();
     asr_->Cancel();
     debug_audio_recorder_.Discard();
     FinishRecognitionCycle();
-    EnterReady("short_recording");
+    if (active_device_id_) ui_->HideShortRecording(*active_device_id_);
+    EnterReady("short_recording", false);
 }
 
-void VoiceStickCoordinator::FinishWithFinalText(const std::string& text) {
+void VoiceStickCoordinator::FinishWithFinalText(const AsrFinalResult& result) {
     if (pasted_final_text_) return;
     pasted_final_text_ = true;
+    const std::string& text = result.text;
     const auto profile = OutputProfileForDevice(active_device_id_);
     if (profile.target == OutputTarget::kSubtitle) {
         if (!text.empty() && active_device_id_.has_value()) {
-            ShowSubtitleText(text, profile, *active_device_id_);
+            OutputProfile effective = profile;
+            if (result.handled_by_cloud) effective.transform = TextTransform::kOriginal;
+            ShowSubtitleText(text, effective, *active_device_id_);
         }
         pending_paste_state_ = {};
         FinishRecognitionCycle();
@@ -876,28 +1251,36 @@ void VoiceStickCoordinator::FinishWithFinalText(const std::string& text) {
         EnterReady("empty_final_done", false);
         return;
     }
-    if (profile.transform == TextTransform::kTranslate) {
-        ui_->SetStatus("Translating");
-        TransformText(text, profile, [this](bool ok, std::string result) {
-            if (ok) {
-                last_recoverable_text_ = result;
-                last_recoverable_device_id_ = active_device_id_;
-                ui_->SetHasRecoverableInput(true);
-                if (pause_confirmation_on_final_) {
-                    pause_confirmation_on_final_ = false;
-                    EnterPausedConfirmation(result, "disconnect_paused");
+    if (!result.handled_by_cloud && profile.transform != TextTransform::kOriginal) {
+        const auto transform_id = ++pending_text_transform_id_;
+        if (profile.transform == TextTransform::kPolish) {
+            ui_->SetStatus("Refining");
+            ui_->ShowPartial(text, active_device_id_);
+        } else {
+            ui_->SetStatus("Translating");
+        }
+        TransformText(text, profile, [this, transform_id, raw = text, transform = profile.transform](
+                                         bool ok, std::string output_text) {
+            if (is_shutdown_ || pending_text_transform_id_ != transform_id) return;
+            if (!ok) {
+                if (transform == TextTransform::kPolish) {
+                    output_text = raw;
                 } else {
-                    EnterPendingConfirmation(result, "translation_final");
+                    FinishWithAsrError(output_text);
+                    return;
                 }
+            }
+            RememberInput(output_text);
+            if (pause_confirmation_on_final_) {
+                pause_confirmation_on_final_ = false;
+                EnterPausedConfirmation(output_text, "disconnect_paused");
             } else {
-                FinishWithAsrError(result);
+                EnterPendingConfirmation(output_text, "transform_final");
             }
         });
         return;
     }
-    last_recoverable_text_ = text;
-    last_recoverable_device_id_ = active_device_id_;
-    ui_->SetHasRecoverableInput(true);
+    RememberInput(text);
     if (pause_confirmation_on_final_) {
         pause_confirmation_on_final_ = false;
         EnterPausedConfirmation(text, "disconnect_paused");
@@ -925,13 +1308,14 @@ void VoiceStickCoordinator::HandleSubtitleDefiniteSegment(const AsrSegment& segm
 
 void VoiceStickCoordinator::FinishSubtitleCycleWithFinalText(const std::string& device_id,
                                                              std::uint32_t session_id,
-                                                             const std::string& text) {
+                                                             const AsrFinalResult& result) {
     auto it = subtitle_cycles_.find({device_id, session_id});
     if (it == subtitle_cycles_.end() || it->second->finished_final_text) return;
     it->second->finished_final_text = true;
-    const auto profile = OutputProfileForDevice(device_id);
-    if (!text.empty()) {
-        ShowSubtitleText(text, profile, device_id, [this, device_id, session_id](bool did_show_subtitle) {
+    auto profile = OutputProfileForDevice(device_id);
+    if (result.handled_by_cloud) profile.transform = TextTransform::kOriginal;
+    if (!result.text.empty()) {
+        ShowSubtitleText(result.text, profile, device_id, [this, device_id, session_id](bool did_show_subtitle) {
             FinishSubtitleCycle(
                 device_id,
                 session_id,
@@ -1083,11 +1467,11 @@ void VoiceStickCoordinator::ShowSubtitleText(const std::string& text,
 void VoiceStickCoordinator::TransformText(const std::string& text,
                                           const OutputProfile& profile,
                                           std::function<void(bool, std::string)> completion) {
-    if (profile.transform != TextTransform::kTranslate) {
+    if (profile.transform == TextTransform::kOriginal) {
         completion(true, text);
         return;
     }
-    translator_.Translate(text, profile.translation_target, config_.asr_hotwords, std::move(completion));
+    translator_.Transform(text, profile, config_.asr_hotwords, std::move(completion));
 }
 
 void VoiceStickCoordinator::BeginWaitingForAudioEnd(std::string_view reason) {
@@ -1113,7 +1497,7 @@ void VoiceStickCoordinator::ScheduleAudioEndTimeout(std::optional<std::uint32_t>
             return;
         }
         LogCoordinatorLine("audio END timeout; finalizing buffered audio");
-        SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
+        SendFinalOggChunkIfNeeded(capture_clock_.SecondsWithoutEnd());
     }).detach();
 }
 
@@ -1122,13 +1506,21 @@ void VoiceStickCoordinator::CancelAudioEndTimeout() {
     audio_end_wait_generation_.fetch_add(1);
 }
 
-void VoiceStickCoordinator::FinishWithAsrError(const std::string& message) {
+void VoiceStickCoordinator::FinishWithAsrError(const std::string& message,
+                                               const std::string& partial_text) {
     CancelAudioEndTimeout();
     asr_->Cancel();
     pending_paste_state_ = {};
     active_session_id_.reset();
     debug_audio_recorder_.Discard();
     FinishRecognitionCycle();
+    const auto profile = OutputProfileForDevice(active_device_id_);
+    if (active_device_id_.has_value() && profile.target == OutputTarget::kFocusedApp &&
+        !TrimWhitespace(partial_text).empty()) {
+        RememberInput(partial_text);
+        EnterPausedConfirmation(partial_text, "asr_error_partial");
+        return;
+    }
     EnterError(message, "asr_error");
 }
 
@@ -1138,16 +1530,44 @@ void VoiceStickCoordinator::RecoverFromAsrError(bool hide_overlay) {
     EnterReady("error_recovered", hide_overlay);
 }
 
-void VoiceStickCoordinator::CommitPendingPaste(const std::string& text) {
-    if (pending_paste_state_.text == text) CompletePendingPaste(text);
+void VoiceStickCoordinator::RememberInput(const std::string& text) {
+    last_recoverable_text_ = text;
+    last_recoverable_device_id_ = active_device_id_;
+    ui_->SetHasRecoverableInput(true);
 }
 
-void VoiceStickCoordinator::CompletePendingPaste(const std::string& text) {
-    const bool should_press_enter = config_.auto_enter;
+void VoiceStickCoordinator::CommitPendingPaste(const std::string& text, bool use_current_field) {
+    if (pending_paste_state_.text == text) CompletePendingPaste(text, use_current_field);
+}
+
+void VoiceStickCoordinator::CompletePendingPaste(const std::string& text, bool use_current_field) {
+    const bool should_press_enter = use_current_field ? false : config_.auto_enter;
+    RememberInput(text);
+    const bool pasted = input_injector_->Paste(text, should_press_enter);
+    if (!pasted) {
+        EnterPausedConfirmation(text, "paste_failed");
+        ui_->ShowConfirmationSendFailure(active_device_id_);
+        return;
+    }
+    StopShakeCancellation();
     pending_paste_state_ = {};
     FinishRecognitionCycle();
     EnterReady("paste_complete", false);
-    input_injector_->Paste(text, should_press_enter);
+}
+
+ConfirmationShortcuts VoiceStickCoordinator::ShortcutsForDevice(const std::optional<std::string>& device_id) {
+    if (!device_id.has_value() || !IsDeviceConnected(*device_id)) {
+        return {};
+    }
+    std::lock_guard lock(firmware_mutex_);
+    auto it = firmware_info_by_device_id_.find(*device_id);
+    if (it == firmware_info_by_device_id_.end()) return {};
+    return ConfirmationShortcuts::ForDevice(it->second.hardware, it->second.buttons);
+}
+
+void VoiceStickCoordinator::RefreshConfirmationShortcuts() {
+    if (session_state_ != SessionState::kPausedConfirmation) return;
+    ui_->SetConfirmationShortcuts(active_device_id_, ShortcutsForDevice(active_device_id_));
 }
 
 bool VoiceStickCoordinator::RestoreLastInputConfirmation(std::optional<std::string> device_id) {
@@ -1167,7 +1587,13 @@ bool VoiceStickCoordinator::HandleFrontButtonDuringPendingPaste(const std::strin
         EnterPausedConfirmation(pending_paste_state_.text, "pause_pending_paste");
         return true;
     }
-    ui_->HideOverlay([this, text = pending_paste_state_.text] { CommitPendingPaste(text); });
+    std::string text = pending_paste_state_.text;
+    if (auto edited = ui_->CurrentConfirmationDraft(active_device_id_); edited.has_value()) {
+        if (TrimWhitespace(*edited).empty()) return true;
+        text = std::move(*edited);
+        pending_paste_state_.text = text;
+    }
+    ui_->HideOverlay([this, text] { CommitPendingPaste(text); });
     return true;
 }
 
@@ -1188,14 +1614,17 @@ void VoiceStickCoordinator::CancelPendingPaste(const std::string& device_id) {
         return;
     }
     if (active_device_id_ != device_id) return;
+    StopShakeCancellation();
     pending_paste_state_ = {};
     FinishRecognitionCycle();
     EnterReady("cancel_pending_paste");
 }
 
 void VoiceStickCoordinator::CancelRecognitionInProgress() {
+    ++pending_text_transform_id_;
+    StopShakeCancellation();
     active_session_id_.reset();
-    active_session_started_at_ = {};
+    capture_clock_ = {};
     CancelAudioEndTimeout();
     asr_->Cancel();
     pending_paste_state_ = {};
@@ -1221,7 +1650,7 @@ void VoiceStickCoordinator::CancelActiveCycleIfDeviceDisconnected() {
         if (waiting_for_audio_end_.load() || session_state_ == SessionState::kRecording) {
             LogCoordinatorLine("device disconnected; finalize buffered audio");
             pause_confirmation_on_final_ = true;
-            SendFinalOggChunkIfNeeded(CurrentRecordingDurationSeconds());
+            SendFinalOggChunkIfNeeded(capture_clock_.SecondsWithoutEnd());
             return;
         }
         if (!pending_paste_state_.IsIdle() || session_state_ == SessionState::kFinalizing) {
@@ -1247,10 +1676,12 @@ void VoiceStickCoordinator::FinishRecognitionCycle() {
 
 void VoiceStickCoordinator::UpdateDeviceFirmwareInfo(const std::string& hardware,
                                                      const std::string& firmware_version,
+                                                     const std::vector<std::string>& buttons,
                                                      bool requires_update,
                                                      const std::string& device_id) {
     std::string hardware_to_save;
     std::string version_to_save;
+    std::string resolved_hardware;
     {
         std::lock_guard lock(firmware_mutex_);
         auto& info = firmware_info_by_device_id_[device_id];
@@ -1262,76 +1693,97 @@ void VoiceStickCoordinator::UpdateDeviceFirmwareInfo(const std::string& hardware
             info.current_version = firmware_version;
             version_to_save = firmware_version;
         }
-        if (requires_update && (!info.reported_on_connection || !info.requires_input_firmware)) {
-            pending_firmware_update_prompt_device_ids_.insert(device_id);
+        if (!buttons.empty()) {
+            info.buttons = buttons;
         }
         info.reported_on_connection = true;
         info.requires_input_firmware = requires_update;
         info.error_message.clear();
+        resolved_hardware = info.hardware;
     }
     if (!hardware_to_save.empty() || !version_to_save.empty()) {
         config_.SavePairedDeviceInfo(device_id, hardware_to_save, version_to_save);
     }
     RefreshFirmwareAvailability();
+    if (!resolved_hardware.empty()) {
+        CheckFirmwareFeedForHardware(resolved_hardware, false, false);
+    }
 }
 
 void VoiceStickCoordinator::CheckFirmwareUpdatesIfNeeded(bool force, bool show_errors) {
     if (paired_device_ids_.empty() && !force) return;
-    std::unique_lock lock(firmware_mutex_);
-    if (firmware_manifest_check_in_flight_) return;
-    if (!force && has_last_firmware_manifest_check_at_ &&
-        std::chrono::steady_clock::now() - last_firmware_manifest_check_at_ < kFirmwareManifestCacheDuration) {
-        lock.unlock();
-        RefreshFirmwareAvailability();
+    for (auto hardware : FirmwareManifestClient::supported_hardware) {
+        CheckFirmwareFeedForHardware(std::string(hardware), force, show_errors);
+    }
+}
+
+void VoiceStickCoordinator::CheckFirmwareFeedForHardware(const std::string& hardware,
+                                                         bool force,
+                                                         bool show_errors,
+                                                         std::function<void()> on_done) {
+    const auto url = FirmwareManifestClient::ManifestUrlForHardware(hardware);
+    if (url.empty()) {
+        if (on_done) on_done();
         return;
     }
-
-    firmware_manifest_check_in_flight_ = true;
-    SetFirmwareChecking(true);
-    auto previous = std::move(firmware_manifest_thread_);
-    lock.unlock();
-    if (previous.joinable()) previous.join();
-    lock.lock();
-    firmware_manifest_thread_ = std::thread([this, alive = alive_, show_errors] {
-        std::map<std::string, FirmwareManifest> manifests;
-        std::map<std::string, std::string> errors;
-        for (auto hardware : FirmwareManifestClient::supported_hardware) {
-            const auto url = FirmwareManifestClient::ManifestUrlForHardware(hardware);
-            std::string error;
-            auto manifest = FirmwareManifestClient(url).FetchManifestSync(error);
-            if (!alive->load()) return;
-            if (manifest && IsFirmwareHardwareCompatible(hardware, {}, manifest->hardware)) {
-                manifests.emplace(url, std::move(*manifest));
-            } else {
-                errors.emplace(url, error.empty() ? "Firmware manifest does not match the device model." : error);
+    {
+        std::lock_guard lock(firmware_mutex_);
+        auto& feed = firmware_feeds_by_url_[url];
+        if (feed.in_flight) {
+            if (on_done) on_done();
+            return;
+        }
+        if (!force && feed.has_checked && feed.manifest.has_value() &&
+            std::chrono::steady_clock::now() - feed.last_checked_at < kFirmwareManifestCacheDuration) {
+            // Already cached and fresh.
+            if (on_done) on_done();
+            return;
+        }
+        feed.in_flight = true;
+        for (auto& [_, info] : firmware_info_by_device_id_) {
+            if (FirmwareManifestClient::ManifestUrlForHardware(info.hardware) == url) {
+                info.is_checking = true;
+                if (show_errors) info.error_message.clear();
             }
         }
+    }
+    RefreshFirmwareAvailability();
+    std::thread([this, alive = alive_, hardware, url, show_errors, on_done = std::move(on_done)]() mutable {
+        std::string error;
+        auto manifest = FirmwareManifestClient(url).FetchManifestSync(error);
+        if (!alive->load()) return;
         {
-            std::lock_guard callback_lock(firmware_mutex_);
-            firmware_manifest_check_in_flight_ = false;
-            for (auto& [url, manifest] : manifests) {
-                firmware_manifests_by_url_.insert_or_assign(url, std::move(manifest));
-            }
-            if (!manifests.empty()) {
-                last_firmware_manifest_check_at_ = std::chrono::steady_clock::now();
-                has_last_firmware_manifest_check_at_ = true;
+            std::lock_guard lock(firmware_mutex_);
+            auto& feed = firmware_feeds_by_url_[url];
+            feed.in_flight = false;
+            feed.last_checked_at = std::chrono::steady_clock::now();
+            feed.has_checked = true;
+            if (manifest && IsFirmwareHardwareCompatible(hardware, {}, manifest->hardware)) {
+                feed.manifest = std::move(*manifest);
+                feed.error_message.clear();
+            } else {
+                feed.error_message = error.empty() ? "Firmware manifest does not match the device model." : error;
             }
             for (auto& [_, info] : firmware_info_by_device_id_) {
-                info.is_checking = false;
-                const auto url = FirmwareManifestClient::ManifestUrlForHardware(info.hardware);
-                auto error = errors.find(url);
-                if (error != errors.end() && (show_errors || !firmware_manifests_by_url_.contains(url))) {
-                    info.error_message = error->second;
+                if (FirmwareManifestClient::ManifestUrlForHardware(info.hardware) == url) {
+                    info.is_checking = false;
+                    if (!feed.error_message.empty() && show_errors) {
+                        info.error_message = feed.error_message;
+                    } else if (feed.manifest.has_value()) {
+                        info.error_message.clear();
+                    }
                 }
             }
         }
         RefreshFirmwareAvailability();
-    });
+        if (on_done) on_done();
+    }).detach();
 }
 
 void VoiceStickCoordinator::RefreshFirmwareAvailability() {
     std::map<std::string, DeviceFirmwareInfo> snapshot;
-    std::vector<std::tuple<std::string, std::string, std::string, bool>> update_prompts;
+    std::vector<std::pair<std::string, DeviceFirmwareInfo>> requirements_to_show;
+    std::vector<std::string> requirements_to_hide;
     {
         std::lock_guard lock(firmware_mutex_);
         for (auto& [device_id, info] : firmware_info_by_device_id_) {
@@ -1339,9 +1791,9 @@ void VoiceStickCoordinator::RefreshFirmwareAvailability() {
             info.required_app_version.clear();
             info.update_available = false;
             const auto url = FirmwareManifestClient::ManifestUrlForHardware(info.hardware);
-            const auto feed = firmware_manifests_by_url_.find(url);
-            if (feed != firmware_manifests_by_url_.end() && !info.current_version.empty()) {
-                const auto& manifest = feed->second;
+            const auto feed = firmware_feeds_by_url_.find(url);
+            if (feed != firmware_feeds_by_url_.end() && feed->second.manifest && !info.current_version.empty()) {
+                const auto& manifest = *feed->second.manifest;
                 info.latest_version = manifest.version;
                 if (!manifest.SupportsLinuxAppVersion(VOICESTICK_VERSION_STR)) {
                     info.required_app_version = manifest.minimum_linux_app_version;
@@ -1349,35 +1801,63 @@ void VoiceStickCoordinator::RefreshFirmwareAvailability() {
                     info.update_available = FirmwareVersion::IsOlderThan(info.current_version, manifest.version) &&
                         (!info.requires_input_firmware || !FirmwareVersion::IsOlderThan(
                             manifest.version, AppConfig::minimum_compatible_firmware_version));
-                    if (ShouldShowFirmwareUpdatePromptAfterPairing(device_id, info)) {
-                        update_prompts.emplace_back(device_id, info.current_version, info.latest_version,
-                                                    info.requires_input_firmware);
-                    }
                 }
+            }
+            if (info.reported_on_connection && info.requires_input_firmware) {
+                active_firmware_requirement_device_ids_.insert(device_id);
+                requirements_to_show.emplace_back(device_id, info);
+            } else if (active_firmware_requirement_device_ids_.erase(device_id) > 0) {
+                requirements_to_hide.push_back(device_id);
             }
             snapshot[device_id] = info;
         }
     }
     ui_->SetFirmwareInfo(snapshot);
-    for (const auto& [device_id, current_version, latest_version, is_below_minimum] : update_prompts) {
-        ui_->ShowFirmwareUpdatePrompt(device_id, current_version, latest_version, is_below_minimum);
+    for (const auto& id : requirements_to_hide) {
+        ui_->HideFirmwareRequirement(id);
     }
+    for (const auto& [device_id, info] : requirements_to_show) {
+        ui_->ShowFirmwareRequirement(device_id, info, SupportsFirmwareUpdate(device_id));
+    }
+    ShowFirmwareUpdatePromptIfReady();
 }
 
-bool VoiceStickCoordinator::ShouldShowFirmwareUpdatePromptAfterPairing(const std::string& device_id,
-                                                                       const DeviceFirmwareInfo& info) {
-    if (!pending_firmware_update_prompt_device_ids_.contains(device_id) ||
-        info.current_version.empty() || info.latest_version.empty()) {
-        return false;
+bool VoiceStickCoordinator::IsIdleForFirmwarePrompt() const {
+    return session_state_ == SessionState::kReady &&
+           !active_session_id_.has_value() &&
+           pending_paste_state_.IsIdle() &&
+           subtitle_cycles_.empty() &&
+           !firmware_update_window_open_;
+}
+
+void VoiceStickCoordinator::ShowFirmwareUpdatePromptIfReady() {
+    if (is_shutdown_ || !IsIdleForFirmwarePrompt()) return;
+    std::optional<std::tuple<std::string, std::string, std::string>> candidate;
+    {
+        std::lock_guard lock(firmware_mutex_);
+        for (const auto& [device_id, info] : firmware_info_by_device_id_) {
+            if (!info.reported_on_connection || info.requires_input_firmware ||
+                !info.update_available || info.current_version.empty() || info.latest_version.empty()) {
+                continue;
+            }
+            if (config_.RemindedFirmwareVersion(device_id) == info.latest_version) {
+                continue;
+            }
+            candidate = std::make_tuple(device_id, info.current_version, info.latest_version);
+            break;
+        }
     }
-    if (!info.update_available) return false;
-    pending_firmware_update_prompt_device_ids_.erase(device_id);
-    return true;
+    if (!candidate) return;
+    const auto& [device_id, current_version, latest_version] = *candidate;
+    config_.RecordFirmwareUpdateReminder(device_id, latest_version);
+    try { config_.Save(); } catch (...) {}
+    ui_->ShowFirmwareUpdatePrompt(device_id, current_version, latest_version, false);
 }
 
 void VoiceStickCoordinator::SetFirmwareChecking(bool is_checking) {
     std::map<std::string, DeviceFirmwareInfo> snapshot;
     {
+        std::lock_guard lock(firmware_mutex_);
         for (const auto& device_id : paired_device_ids_) {
             auto& info = firmware_info_by_device_id_[device_id];
             info.is_checking = is_checking;
@@ -1413,15 +1893,17 @@ void VoiceStickCoordinator::SetSessionState(SessionState state, std::string_view
 
 void VoiceStickCoordinator::EnterReady(std::string_view reason, bool hide_overlay) {
     pause_confirmation_on_final_ = false;
+    StopShakeCancellation();
     const auto previous_device = active_device_id_;
     SetSessionState(SessionState::kReady, reason);
     ui_->SetStatus("Ready");
-    SendDisplayState("ready", "", previous_device);
     if (previous_device) {
         ble_->StartAudioIn(*previous_device, config_.interaction_mode);
     }
+    SendDisplayState("ready", "", previous_device);
     if (hide_overlay) ui_->HideOverlay();
     active_device_id_.reset();
+    ShowFirmwareUpdatePromptIfReady();
 }
 
 void VoiceStickCoordinator::EnterFinalizing(std::string_view reason) {
@@ -1431,31 +1913,41 @@ void VoiceStickCoordinator::EnterFinalizing(std::string_view reason) {
 }
 
 void VoiceStickCoordinator::EnterPendingConfirmation(const std::string& text, std::string_view reason) {
-    pending_paste_state_ = {PendingPasteKind::kWaitingToPaste, text};
+    if (config_.confirmation_countdown_ms == 0) {
+        pending_paste_state_ = {PendingPasteKind::kWaitingToPaste, next_confirmation_id_++, text};
+        ui_->HideOverlay([this, text] { CommitPendingPaste(text); });
+        return;
+    }
+    if (config_.confirmation_countdown_ms < 0) {
+        EnterPausedConfirmation(text, "manual_confirmation");
+        return;
+    }
+    pending_paste_state_ = {PendingPasteKind::kWaitingToPaste, next_confirmation_id_++, text};
     SetSessionState(SessionState::kPendingConfirmation, reason);
     if (active_device_id_) {
         ble_->StopAudioIn(*active_device_id_);
     }
     SendUiStateForActiveDevice("pending_confirmation");
-    if (config_.confirmation_countdown_ms <= 0) {
-        ui_->HideOverlay([this, text] { CommitPendingPaste(text); });
-        return;
-    }
     ui_->ShowFinalCountdown(text, active_device_id_, [this, text] { CommitPendingPaste(text); });
 }
 
 void VoiceStickCoordinator::EnterPausedConfirmation(const std::string& text, std::string_view reason) {
-    pending_paste_state_ = {PendingPasteKind::kPaused, text};
+    const auto confirmation_id = next_confirmation_id_++;
+    pending_paste_state_ = {PendingPasteKind::kPaused, confirmation_id, text};
     SetSessionState(SessionState::kPausedConfirmation, reason);
+    ui_->SetStatus("Awaiting confirmation");
     if (active_device_id_) {
         ble_->StopAudioIn(*active_device_id_);
+        StartShakeCancellationIfSupported(*active_device_id_);
     }
-    ui_->ShowPausedFinal(text, active_device_id_);
+    ui_->ShowPausedConfirmation(confirmation_id, text, active_device_id_,
+                                ShortcutsForDevice(active_device_id_));
     SendUiStateForActiveDevice("pending_confirmation");
 }
 
 void VoiceStickCoordinator::EnterError(const std::string& message, std::string_view reason) {
     pause_confirmation_on_final_ = false;
+    StopShakeCancellation();
     is_showing_asr_error_ = true;
     SetSessionState(SessionState::kError, reason);
     SendUiStateForActiveDevice("error", message);
@@ -1491,13 +1983,15 @@ void VoiceStickCoordinator::SendDisplayState(const std::string& state,
                                              const std::string& text,
                                              const std::optional<std::string>& device_id) {
     if (state == "ready") {
-        ble_->SetDisplay("idle", "", device_id);
+        const std::string idle_hint =
+            config_.interaction_mode == InteractionMode::kHoldToTalk ? "Hold to Talk" : "Click to Talk";
+        ble_->SetDisplay("idle", idle_hint, device_id);
     } else if (state == "recording") {
         ble_->SetDisplay("recording", "", device_id);
     } else if (state == "thinking") {
         ble_->SetDisplay("busy", text, device_id);
     } else if (state == "pending_confirmation") {
-        ble_->SetDisplay("busy", "Press to send", device_id);
+        ble_->SetDisplay("busy", "Confirm or cancel", device_id);
     } else if (state == "error") {
         ble_->SetDisplay("error", text, device_id);
     } else {
@@ -1519,12 +2013,13 @@ OverlayThemeColor VoiceStickCoordinator::ThemeColorForDevice(const std::string& 
 }
 
 bool VoiceStickCoordinator::ShouldUseDefiniteSegments(const OutputProfile& profile) const {
+    if (profile.transform == TextTransform::kPolish) return false;
+    if (config_.asr_provider == AsrProvider::kVoiceStickCloud &&
+        profile.transform != TextTransform::kOriginal) {
+        return false;
+    }
     return profile.target == OutputTarget::kSubtitle &&
            config_.interaction_mode == InteractionMode::kClickToTalk;
-}
-
-double VoiceStickCoordinator::CurrentRecordingDurationSeconds() const {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - active_session_started_at_).count();
 }
 
 } // namespace voicestick

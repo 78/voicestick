@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace voicestick {
 
@@ -25,6 +26,7 @@ struct FirmwareManifest {
 struct DeviceFirmwareInfo {
     std::string hardware;
     std::string current_version;
+    std::vector<std::string> buttons;
     bool reported_on_connection = false;
     bool requires_input_firmware = false;
     std::string latest_version;
@@ -46,7 +48,7 @@ public:
 
     static std::string DefaultManifestUrl();
     static std::string ManifestUrlForHardware(std::string_view hardware);
-    static constexpr std::string_view supported_hardware[] = {"stick_s3", "voicestick_c3", "magiclick_2p5"};
+    static constexpr std::string_view supported_hardware[] = {"stick_s3", "voicestick_c3", "magiclick_2p5", "voicestick_sf32"};
 
 private:
     std::string manifest_url_;

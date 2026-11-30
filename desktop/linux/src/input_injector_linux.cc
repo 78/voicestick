@@ -5,17 +5,21 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 #include <atspi/atspi.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace voicestick {
@@ -32,8 +36,25 @@ constexpr guint kClipboardSettleMs = 120;
 constexpr guint kPortalFocusMs = 180;
 constexpr guint kEnterAfterPasteMs = 120;
 
-AtspiAccessible* FindFocused(AtspiAccessible* node, int depth) {
-    if (!node || depth > 16) return nullptr;
+bool IsWaylandSession() {
+    if (const char* wd = g_getenv("WAYLAND_DISPLAY"); wd && wd[0] != '\0') return true;
+    if (const char* st = g_getenv("XDG_SESSION_TYPE"); st && std::string_view(st) == "wayland") return true;
+    return false;
+}
+
+struct AtspiBudget {
+    int remaining_nodes = 400;
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+
+    bool Expired() const {
+        return remaining_nodes <= 0 || std::chrono::steady_clock::now() >= deadline;
+    }
+};
+
+AtspiAccessible* FindFocusedInSubtree(AtspiAccessible* node, int depth, AtspiBudget& budget) {
+    if (!node || depth > 12 || budget.Expired()) return nullptr;
+    --budget.remaining_nodes;
     AtspiStateSet* states = atspi_accessible_get_state_set(node);
     const bool focused = states && atspi_state_set_contains(states, ATSPI_STATE_FOCUSED);
     if (states) g_object_unref(states);
@@ -42,12 +63,49 @@ AtspiAccessible* FindFocused(AtspiAccessible* node, int depth) {
         return node;
     }
     const int count = atspi_accessible_get_child_count(node, nullptr);
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < count && !budget.Expired(); ++i) {
         AtspiAccessible* child = atspi_accessible_get_child_at_index(node, i, nullptr);
         if (!child) continue;
-        AtspiAccessible* found = FindFocused(child, depth + 1);
+        AtspiAccessible* found = FindFocusedInSubtree(child, depth + 1, budget);
         g_object_unref(child);
         if (found) return found;
+    }
+    return nullptr;
+}
+
+AtspiAccessible* FindFocused(AtspiAccessible* desktop) {
+    if (!desktop) return nullptr;
+    const guint self_pid = static_cast<guint>(getpid());
+    AtspiBudget budget;
+    const int app_count = atspi_accessible_get_child_count(desktop, nullptr);
+    for (int a = 0; a < app_count && !budget.Expired(); ++a) {
+        AtspiAccessible* app = atspi_accessible_get_child_at_index(desktop, a, nullptr);
+        if (!app) continue;
+        // Never query our own GTK process synchronously over AT-SPI D-Bus,
+        // which would self-deadlock the GLib main loop.
+        GError* pid_err = nullptr;
+        const guint pid = atspi_accessible_get_process_id(app, &pid_err);
+        if (pid_err) g_error_free(pid_err);
+        if (pid == self_pid) {
+            g_object_unref(app);
+            continue;
+        }
+        const int win_count = atspi_accessible_get_child_count(app, nullptr);
+        for (int w = 0; w < win_count && !budget.Expired(); ++w) {
+            AtspiAccessible* win = atspi_accessible_get_child_at_index(app, w, nullptr);
+            if (!win) continue;
+            AtspiStateSet* states = atspi_accessible_get_state_set(win);
+            const bool active = states && atspi_state_set_contains(states, ATSPI_STATE_ACTIVE);
+            if (states) g_object_unref(states);
+            if (active) {
+                AtspiAccessible* found = FindFocusedInSubtree(win, 0, budget);
+                g_object_unref(win);
+                g_object_unref(app);
+                return found;
+            }
+            g_object_unref(win);
+        }
+        g_object_unref(app);
     }
     return nullptr;
 }
@@ -68,7 +126,7 @@ AtspiAccessible* FindEditable(AtspiAccessible* node) {
     return nullptr;
 }
 
-bool InsertAt(AtspiAccessible* node, const std::string& text, bool press_enter) {
+bool InsertAt(AtspiAccessible* node, const std::string& text) {
     AtspiEditableText* editable = atspi_accessible_get_editable_text_iface(node);
     AtspiText* iface = atspi_accessible_get_text_iface(node);
     bool ok = false;
@@ -80,22 +138,24 @@ bool InsertAt(AtspiAccessible* node, const std::string& text, bool press_enter) 
     }
     if (iface) g_object_unref(iface);
     if (editable) g_object_unref(editable);
-    if (ok && press_enter) {
-        atspi_generate_keyboard_event(XK_Return, nullptr, ATSPI_KEY_SYM, nullptr);
-    }
     return ok;
 }
 
-bool InsertWithAtspi(const std::string& text, bool press_enter) {
+bool InsertWithAtspi(const std::string& text) {
+    static bool atspi_initialized = false;
+    if (!atspi_initialized) {
+        atspi_init();
+        atspi_initialized = true;
+    }
     AtspiAccessible* desktop = atspi_get_desktop(0);
     if (!desktop) return false;
-    AtspiAccessible* focused = FindFocused(desktop, 0);
+    AtspiAccessible* focused = FindFocused(desktop);
     g_object_unref(desktop);
     if (!focused) return false;
     AtspiAccessible* editable = FindEditable(focused);
     bool ok = false;
     if (editable) {
-        ok = InsertAt(editable, text, press_enter);
+        ok = InsertAt(editable, text);
         if (editable != focused) g_object_unref(editable);
     }
     g_object_unref(focused);
@@ -230,34 +290,77 @@ void PortalCall(GDBusConnection* connection,
         wait);
 }
 
-bool PortalKeysym(GDBusConnection* connection, const std::string& session, gint32 keysym, bool press) {
+void PortalKeysymAsync(GDBusConnection* connection, const std::string& session, gint32 keysym, bool press) {
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
-    GError* error = nullptr;
-    auto* reply = g_dbus_connection_call_sync(
+    g_dbus_connection_call(
         connection, kPortalName, kPortalPath, kRemoteDesktop, "NotifyKeyboardKeysym",
         g_variant_new("(oa{sv}iu)", session.c_str(), &options, keysym, press ? 1u : 0u),
-        nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &error);
-    if (error) {
-        LogApp(std::string("RemoteDesktop key inject failed: ") + error->message);
-        g_error_free(error);
-        return false;
-    }
-    if (reply) g_variant_unref(reply);
-    return true;
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr,
+        [](GObject* source, GAsyncResult* result, gpointer) {
+            GError* error = nullptr;
+            auto* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+            if (error) {
+                LogApp(std::string("RemoteDesktop key inject failed: ") + error->message);
+                g_error_free(error);
+            }
+            if (reply) g_variant_unref(reply);
+        },
+        nullptr);
 }
+
+struct X11EventSource {
+    GSource source;
+    GPollFD poll_fd;
+    Display* display;
+    std::function<void()>* dispatch_fn;
+};
+
+gboolean X11SourcePrepare(GSource* base, gint* timeout) {
+    auto* src = reinterpret_cast<X11EventSource*>(base);
+    *timeout = -1;
+    return src->display && XPending(src->display) > 0 ? TRUE : FALSE;
+}
+
+gboolean X11SourceCheck(GSource* base) {
+    auto* src = reinterpret_cast<X11EventSource*>(base);
+    if (!src->display) return FALSE;
+    return (XPending(src->display) > 0 || (src->poll_fd.revents & G_IO_IN) != 0) ? TRUE : FALSE;
+}
+
+gboolean X11SourceDispatch(GSource* base, GSourceFunc, gpointer) {
+    auto* src = reinterpret_cast<X11EventSource*>(base);
+    if (src->dispatch_fn && *src->dispatch_fn) (*src->dispatch_fn)();
+    return G_SOURCE_CONTINUE;
+}
+
+void X11SourceFinalize(GSource* base) {
+    auto* src = reinterpret_cast<X11EventSource*>(base);
+    delete src->dispatch_fn;
+    src->dispatch_fn = nullptr;
+}
+
+GSourceFuncs kX11SourceFuncs = {
+    X11SourcePrepare,
+    X11SourceCheck,
+    X11SourceDispatch,
+    X11SourceFinalize,
+    nullptr,
+    nullptr,
+};
 
 } // namespace
 
 InputInjectorLinux::InputInjectorLinux(GtkApplication* application) : application_(application) {
-    atspi_init();
-    EnsureX11Clipboard();
+    if (IsWaylandSession()) {
+        EnsureX11Clipboard();
+    }
 }
 
 InputInjectorLinux::~InputInjectorLinux() {
     if (paste_timeout_) g_source_remove(paste_timeout_);
     if (enter_timeout_) g_source_remove(enter_timeout_);
-    if (x11_watch_) g_source_remove(x11_watch_);
+    if (x11_source_id_) g_source_remove(x11_source_id_);
     HidePortalParentWindow();
     ClosePortalSession();
     auto* display = static_cast<Display*>(x11_display_);
@@ -270,28 +373,39 @@ void InputInjectorLinux::EnsureX11Clipboard() {
     Display* display = XOpenDisplay(nullptr);
     if (!display) return;
     x11_display_ = display;
-    XSetWindowAttributes attrs{};
-    attrs.override_redirect = True;
-    attrs.event_mask = PropertyChangeMask;
-    x11_window_ = XCreateWindow(display, DefaultRootWindow(display), -32, -32, 1, 1, 0,
-                                CopyFromParent, InputOutput, CopyFromParent,
-                                CWOverrideRedirect | CWEventMask, &attrs);
-    x11_watch_ = g_unix_fd_add(ConnectionNumber(display), G_IO_IN,
-        +[](gint, GIOCondition, gpointer data) -> gboolean {
-            static_cast<InputInjectorLinux*>(data)->HandleX11Events();
-            return G_SOURCE_CONTINUE;
-        }, this);
+    x11_atom_clipboard_ = XInternAtom(display, "CLIPBOARD", False);
+    x11_atom_targets_ = XInternAtom(display, "TARGETS", False);
+    x11_atom_utf8_ = XInternAtom(display, "UTF8_STRING", False);
+    x11_atom_text_plain_utf8_ = XInternAtom(display, "text/plain;charset=utf-8", False);
+    x11_atom_text_plain_ = XInternAtom(display, "text/plain", False);
+    if (IsWaylandSession()) {
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        attrs.event_mask = PropertyChangeMask;
+        x11_window_ = XCreateWindow(display, DefaultRootWindow(display), -32, -32, 1, 1, 0,
+                                    CopyFromParent, InputOutput, CopyFromParent,
+                                    CWOverrideRedirect | CWEventMask, &attrs);
+        auto* raw = g_source_new(&kX11SourceFuncs, sizeof(X11EventSource));
+        auto* src = reinterpret_cast<X11EventSource*>(raw);
+        src->display = display;
+        src->dispatch_fn = new std::function<void()>([this] { HandleX11Events(); });
+        src->poll_fd.fd = ConnectionNumber(display);
+        src->poll_fd.events = G_IO_IN;
+        src->poll_fd.revents = 0;
+        g_source_add_poll(raw, &src->poll_fd);
+        x11_source_id_ = g_source_attach(raw, nullptr);
+        g_source_unref(raw);
+    }
 }
 
 void InputInjectorLinux::OfferX11Clipboard(const std::string& text) {
     EnsureX11Clipboard();
     auto* display = static_cast<Display*>(x11_display_);
-    if (!display || !x11_window_) return;
+    if (!display || !x11_window_ || !x11_atom_clipboard_) return;
     x11_clipboard_text_ = text;
-    const Atom clipboard = XInternAtom(display, "CLIPBOARD", False);
-    XSetSelectionOwner(display, clipboard, x11_window_, CurrentTime);
-    XSetSelectionOwner(display, XA_PRIMARY, x11_window_, CurrentTime);
+    XSetSelectionOwner(display, static_cast<Atom>(x11_atom_clipboard_), x11_window_, CurrentTime);
     XFlush(display);
+    HandleX11Events();
 }
 
 void InputInjectorLinux::HandleX11Events() {
@@ -309,42 +423,93 @@ void InputInjectorLinux::ReplySelectionRequest(void* raw_event) {
     auto* event = static_cast<XEvent*>(raw_event);
     if (!display || !event) return;
     const XSelectionRequestEvent& request = event->xselectionrequest;
-    const Atom targets = XInternAtom(display, "TARGETS", False);
-    const Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
-    const Atom text_plain = XInternAtom(display, "text/plain;charset=utf-8", False);
-    const Atom text_plain_utf8 = XInternAtom(display, "text/plain", False);
+    const Atom targets = static_cast<Atom>(x11_atom_targets_);
+    const Atom utf8 = static_cast<Atom>(x11_atom_utf8_);
+    const Atom text_plain_utf8 = static_cast<Atom>(x11_atom_text_plain_utf8_);
+    const Atom text_plain = static_cast<Atom>(x11_atom_text_plain_);
+    const Atom prop = request.property != None ? request.property : request.target;
     XEvent reply{};
     reply.xselection.type = SelectionNotify;
     reply.xselection.display = request.display;
     reply.xselection.requestor = request.requestor;
     reply.xselection.selection = request.selection;
     reply.xselection.target = request.target;
-    reply.xselection.property = request.property;
+    reply.xselection.property = prop;
     reply.xselection.time = request.time;
     if (request.target == targets) {
-        const Atom offered[] = {targets, utf8, XA_STRING, text_plain, text_plain_utf8};
-        XChangeProperty(display, request.requestor, request.property, XA_ATOM, 32,
+        const Atom offered[] = {targets, utf8, XA_STRING, text_plain_utf8, text_plain};
+        XChangeProperty(display, request.requestor, prop, XA_ATOM, 32,
                         PropModeReplace, reinterpret_cast<const unsigned char*>(offered),
                         static_cast<int>(std::size(offered)));
     } else if (request.target == utf8 || request.target == XA_STRING ||
-               request.target == text_plain || request.target == text_plain_utf8) {
-        XChangeProperty(display, request.requestor, request.property, request.target, 8,
+               request.target == text_plain_utf8 || request.target == text_plain) {
+        XChangeProperty(display, request.requestor, prop, request.target, 8,
                         PropModeReplace,
                         reinterpret_cast<const unsigned char*>(x11_clipboard_text_.data()),
                         static_cast<int>(x11_clipboard_text_.size()));
     } else {
         reply.xselection.property = None;
     }
-    XSendEvent(display, request.requestor, True, NoEventMask, &reply);
+    XSendEvent(display, request.requestor, False, NoEventMask, &reply);
     XFlush(display);
 }
 
 void InputInjectorLinux::CopyToClipboard(const std::string& text) {
-    OfferX11Clipboard(text);
+    if (IsWaylandSession()) {
+        OfferX11Clipboard(text);
+    }
     auto* display = gdk_display_get_default();
     if (!display) return;
     auto* clipboard = gdk_display_get_clipboard(display);
     gdk_clipboard_set_text(clipboard, text.c_str());
+}
+
+bool InputInjectorLinux::InjectX11CtrlV() {
+    EnsureX11Clipboard();
+    auto* display = static_cast<Display*>(x11_display_);
+    if (!display) return false;
+    int event_base = 0, error_base = 0, major = 0, minor = 0;
+    if (!XTestQueryExtension(display, &event_base, &error_base, &major, &minor)) {
+        return false;
+    }
+    const KeyCode ctrl = XKeysymToKeycode(display, XK_Control_L);
+    const KeyCode v = XKeysymToKeycode(display, XK_v);
+    if (ctrl == 0 || v == 0) return false;
+    XTestFakeKeyEvent(display, ctrl, True, CurrentTime);
+    XTestFakeKeyEvent(display, v, True, CurrentTime);
+    XTestFakeKeyEvent(display, v, False, CurrentTime);
+    XTestFakeKeyEvent(display, ctrl, False, CurrentTime);
+    XFlush(display);
+    return true;
+}
+
+bool InputInjectorLinux::InjectX11Enter() {
+    auto* display = static_cast<Display*>(x11_display_);
+    if (!display) return false;
+    int event_base = 0, error_base = 0, major = 0, minor = 0;
+    if (!XTestQueryExtension(display, &event_base, &error_base, &major, &minor)) {
+        return false;
+    }
+    const KeyCode ret = XKeysymToKeycode(display, XK_Return);
+    if (ret == 0) return false;
+    XTestFakeKeyEvent(display, ret, True, CurrentTime);
+    XTestFakeKeyEvent(display, ret, False, CurrentTime);
+    XFlush(display);
+    return true;
+}
+
+void InputInjectorLinux::ScheduleX11Enter() {
+    if (enter_timeout_) g_source_remove(enter_timeout_);
+    enter_timeout_ = g_timeout_add(kEnterAfterPasteMs, [](gpointer data) -> gboolean {
+        auto* self = static_cast<InputInjectorLinux*>(data);
+        self->enter_timeout_ = 0;
+        if (self->InjectX11Enter()) {
+            LogApp("XTest Enter sent");
+        } else {
+            LogApp("XTest Enter failed");
+        }
+        return G_SOURCE_REMOVE;
+    }, this);
 }
 
 void InputInjectorLinux::NotifyCopied() {
@@ -578,20 +743,20 @@ void InputInjectorLinux::EnsurePortalKeyboard(std::function<void(bool)> done) {
 bool InputInjectorLinux::InjectPortalCtrlV() {
     auto* connection = static_cast<GDBusConnection*>(portal_connection_);
     if (!connection || portal_session_path_.empty()) return false;
-    if (!PortalKeysym(connection, portal_session_path_, XK_Control_L, true)) return false;
-    if (!PortalKeysym(connection, portal_session_path_, XK_v, true)) return false;
-    if (!PortalKeysym(connection, portal_session_path_, XK_v, false)) return false;
-    if (!PortalKeysym(connection, portal_session_path_, XK_Control_L, false)) return false;
-    PortalKeysym(connection, portal_session_path_, XK_Control_L, false);
+    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, true);
+    PortalKeysymAsync(connection, portal_session_path_, XK_v, true);
+    PortalKeysymAsync(connection, portal_session_path_, XK_v, false);
+    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, false);
     return true;
 }
 
 bool InputInjectorLinux::InjectPortalEnter() {
     auto* connection = static_cast<GDBusConnection*>(portal_connection_);
     if (!connection || portal_session_path_.empty()) return false;
-    PortalKeysym(connection, portal_session_path_, XK_Control_L, false);
-    if (!PortalKeysym(connection, portal_session_path_, XK_Return, true)) return false;
-    return PortalKeysym(connection, portal_session_path_, XK_Return, false);
+    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, false);
+    PortalKeysymAsync(connection, portal_session_path_, XK_Return, true);
+    PortalKeysymAsync(connection, portal_session_path_, XK_Return, false);
+    return true;
 }
 
 void InputInjectorLinux::SchedulePortalEnter() {
@@ -608,7 +773,7 @@ void InputInjectorLinux::SchedulePortalEnter() {
     }, this);
 }
 
-void InputInjectorLinux::Paste(const std::string& text, bool press_enter) {
+bool InputInjectorLinux::Paste(const std::string& text, bool press_enter) {
     pending_text_ = text;
     pending_enter_ = press_enter;
     CopyToClipboard(text);
@@ -616,25 +781,41 @@ void InputInjectorLinux::Paste(const std::string& text, bool press_enter) {
         g_source_remove(enter_timeout_);
         enter_timeout_ = 0;
     }
-    if (paste_timeout_) g_source_remove(paste_timeout_);
+    if (paste_timeout_) {
+        g_source_remove(paste_timeout_);
+        paste_timeout_ = 0;
+    }
     paste_timeout_ = g_timeout_add(kClipboardSettleMs, [](gpointer data) -> gboolean {
         auto* self = static_cast<InputInjectorLinux*>(data);
         self->paste_timeout_ = 0;
         self->FinishPaste();
         return G_SOURCE_REMOVE;
     }, this);
+    return true;
 }
 
 void InputInjectorLinux::FinishPaste() {
-    CopyToClipboard(pending_text_);
-    if (InsertWithAtspi(pending_text_, pending_enter_)) {
-        LogApp("Inserted text through AT-SPI");
-        return;
+    if (!IsWaylandSession()) {
+        if (InjectX11CtrlV()) {
+            LogApp("Pasted through X11 XTest");
+            if (pending_enter_) ScheduleX11Enter();
+            return;
+        }
+    } else {
+        CopyToClipboard(pending_text_);
+        if (InsertWithAtspi(pending_text_)) {
+            LogApp("Inserted text through AT-SPI");
+            if (pending_enter_ && portal_ready_ && !portal_session_path_.empty()) {
+                SchedulePortalEnter();
+            }
+            return;
+        }
     }
     EnsurePortalKeyboard([this](bool granted) {
         if (!granted) {
             LogApp("Automatic paste is not available; use Ctrl+V");
             NotifyCopied();
+            if (on_paste_failed) on_paste_failed(pending_text_);
             return;
         }
         g_timeout_add(kPortalFocusMs, [](gpointer data) -> gboolean {
@@ -646,6 +827,7 @@ void InputInjectorLinux::FinishPaste() {
             } else {
                 LogApp("RemoteDesktop inject failed; use Ctrl+V");
                 self->NotifyCopied();
+                if (self->on_paste_failed) self->on_paste_failed(self->pending_text_);
             }
             return G_SOURCE_REMOVE;
         }, this);

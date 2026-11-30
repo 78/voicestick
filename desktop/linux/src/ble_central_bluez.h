@@ -19,6 +19,19 @@ struct ScannedBleDevice {
     BluetoothAddressKind address_kind = BluetoothAddressKind::kPublic;
     int rssi = 0;
     std::string object_path;
+    bool requires_authorization = false;
+    bool restore_connection = false;
+
+    std::string Subtitle() const {
+        if (restore_connection) return "Connected to this computer · Restore to VoiceStick";
+        return "ID " + device_id + "   RSSI " + std::to_string(rssi);
+    }
+};
+
+struct PairingAttemptResult {
+    bool success = false;
+    bool peer_removed_pairing = false;
+    std::string error_message;
 };
 
 class BleCentralBluez : public BleCentral {
@@ -37,18 +50,26 @@ public:
                     const std::optional<std::string>& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;
+    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) override;
+    void RenewImu(const std::string& device_id) override;
+    void StopImu(const std::string& device_id) override;
     std::vector<std::string> ConnectedReadyDeviceIds() const override;
     void UpdateFirmware(ByteVector image,
                         const std::string& device_id,
                         std::function<void(FirmwareUpdateProgress)> progress,
                         std::function<void(bool, std::string)> completion) override;
     void CancelFirmwareUpdate() override;
+    bool SupportsFirmwareUpdate(const std::string& device_id) const override;
     bool IsConnected(const std::string& device_id) const override;
     void CancelPendingConnect(const std::string& device_id) override;
     void Shutdown() override;
 
     void StartPairingScan();
     void StopPairingScan();
+    void PairScannedDevice(const ScannedBleDevice& device,
+                           std::function<void(std::string)> on_status,
+                           std::function<void(PairingAttemptResult)> on_complete);
+    void CancelPairingAttempt();
     std::vector<ScannedBleDevice> ScannedDevices() const;
 
     std::function<void(std::vector<ScannedBleDevice>)> on_scan_updated;

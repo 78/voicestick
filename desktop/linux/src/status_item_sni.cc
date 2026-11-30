@@ -24,18 +24,35 @@ constexpr const char* kWatcherIface = "org.kde.StatusNotifierWatcher";
 constexpr const char* kItemIface = "org.kde.StatusNotifierItem";
 constexpr const char* kMenuIface = "com.canonical.dbusmenu";
 
-std::string IconForStatus(const std::string& status) {
+std::string IconForStatus(const std::string& status, bool has_connected_devices) {
     std::string lower = status;
     for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (lower.find("pair") != std::string::npos) return "bluetooth-disconnected-symbolic";
-    if (lower.find("listen") != std::string::npos) return "audio-input-microphone-symbolic";
-    if (lower.find("error") != std::string::npos || lower.find("fail") != std::string::npos) {
-        return "dialog-error-symbolic";
+    if (lower.find("pair") != std::string::npos || lower.find("bluetooth") != std::string::npos) {
+        return "microphone-disabled-symbolic";
     }
-    if (lower.find("process") != std::string::npos || lower.find("final") != std::string::npos) {
+    if (lower.find("listen") != std::string::npos) {
+        return "audio-input-microphone-symbolic";
+    }
+    if (lower.find("error") != std::string::npos || lower.find("fail") != std::string::npos) {
+        return "dialog-warning-symbolic";
+    }
+    if (lower.find("process") != std::string::npos ||
+        lower.find("final") != std::string::npos ||
+        lower.find("transcrib") != std::string::npos ||
+        lower.find("refin") != std::string::npos ||
+        lower.find("translat") != std::string::npos ||
+        lower.find("awaiting") != std::string::npos) {
         return "content-loading-symbolic";
     }
-    return "audio-input-microphone";
+    if (lower.find("ready") != std::string::npos ||
+        lower.find("connect") != std::string::npos ||
+        lower.find("scan") != std::string::npos ||
+        lower.find("match") != std::string::npos ||
+        lower.find("pause") != std::string::npos ||
+        lower.find("no speech") != std::string::npos) {
+        return has_connected_devices ? "network-wireless-hotspot-symbolic" : "microphone-disabled-symbolic";
+    }
+    return "content-loading-symbolic";
 }
 
 } // namespace
@@ -60,7 +77,7 @@ struct StatusItemSni::Impl {
     guint name_owner = 0;
     std::string bus_name;
     std::string status = "Ready";
-    std::string icon_name = "audio-input-microphone";
+    std::string icon_name = "microphone-disabled-symbolic";
     bool has_recoverable = false;
     InteractionMode interaction_mode = InteractionMode::kHoldToTalk;
     bool auto_enter = true;
@@ -68,10 +85,40 @@ struct StatusItemSni::Impl {
     int confirmation_countdown_ms = 1000;
     std::vector<DeviceRow> devices;
     std::map<int, MenuEntry> entries;
+    std::map<std::string, int> stable_ids;
     int next_id = 1;
     guint revision = 1;
     std::mutex mutex;
     StatusItemSni* owner = nullptr;
+
+    bool HasConnectedDevicesLocked() const {
+        return std::any_of(devices.begin(), devices.end(), [](const DeviceRow& device) {
+            return device.connected;
+        });
+    }
+
+    void RefreshIconLocked(bool force_tooltip) {
+        const std::string next_icon = IconForStatus(status, HasConnectedDevicesLocked());
+        const bool icon_changed = (next_icon != icon_name);
+        icon_name = next_icon;
+        if (!connection) return;
+        if (icon_changed) {
+            g_dbus_connection_emit_signal(connection, nullptr, "/StatusNotifierItem",
+                                          kItemIface, "NewIcon", nullptr, nullptr);
+        }
+        if (icon_changed || force_tooltip) {
+            g_dbus_connection_emit_signal(connection, nullptr, "/StatusNotifierItem",
+                                          kItemIface, "NewToolTip", nullptr, nullptr);
+        }
+    }
+
+    int StableId(const std::string& key) {
+        auto it = stable_ids.find(key);
+        if (it != stable_ids.end()) return it->second;
+        const int id = next_id++;
+        stable_ids.emplace(key, id);
+        return id;
+    }
 
     void AddProperties(GVariantBuilder* props, const MenuEntry& entry,
                        const std::vector<std::string>& names) const {
@@ -110,184 +157,218 @@ struct StatusItemSni::Impl {
 
     void RebuildMenu() {
         entries.clear();
-        next_id = 1;
         // DBusMenu root id must be 0. GNOME AppIndicator attaches the popup to
-        // item 0 and garbage-collects every other id if that node has no children.
+        // item 0 and reuses widgets by item id across LayoutUpdated signals, so
+        // every semantic/typed menu node must keep a permanently stable id.
         entries[0] = {.id = 0, .label = "root"};
-        auto add = [&](MenuEntry entry) {
-            entry.id = next_id++;
-            entries[entry.id] = entry;
+        auto add_child = [&](int parent, const std::string& key, MenuEntry entry) {
+            entry.id = StableId(key);
+            entries[entry.id] = std::move(entry);
+            entries[parent].children.push_back(entry.id);
             return entry.id;
         };
 
-        auto add_child = [&](int parent, MenuEntry entry) {
-            const int id = add(std::move(entry));
-            entries[parent].children.push_back(id);
-            return id;
-        };
-
         if (has_recoverable) {
-            add_child(0, {.label = "Restore Last Input", .action = "restore"});
-            add_child(0, {.separator = true});
+            add_child(0, "item:restore", {.label = "Restore Last Input", .action = "restore"});
+            add_child(0, "sep:after_restore", {.separator = true});
         }
 
         std::vector<std::string> seen_ids;
         for (const auto& device : devices) {
             if (std::find(seen_ids.begin(), seen_ids.end(), device.id) != seen_ids.end()) continue;
             seen_ids.push_back(device.id);
-            const int device_menu = add_child(0, {
-                .label = device.name.empty() ? ("VS-" + device.id) : device.name,
+            const std::string dev_prefix = "dev:" + device.id + ":";
+            std::string device_title = device.name.empty() ? ("VS-" + device.id) : device.name;
+            if (device.connected && device.battery.has_value()) {
+                device_title += " · " + std::to_string(device.battery->percent) + "%";
+                if (device.battery->charging) {
+                    device_title += " · Charging";
+                } else if (device.battery->usb_powered) {
+                    device_title += " · USB Powered";
+                }
+            }
+            const int device_menu = add_child(0, "submenu:" + dev_prefix + "root", {
+                .label = std::move(device_title),
             });
-            add_child(device_menu, {
+            add_child(device_menu, "label:" + dev_prefix + "status", {
                 .label = device.connected ? "Connected" : "Scanning",
                 .enabled = false,
             });
-            add_child(device_menu, {.separator = true});
+            add_child(device_menu, "sep:" + dev_prefix + "after_status", {.separator = true});
 
-            const int theme_menu = add_child(device_menu, {.label = "Theme Color"});
+            const int theme_menu = add_child(device_menu, "submenu:" + dev_prefix + "theme", {.label = "Theme Color"});
             static constexpr OverlayThemeColor kColors[] = {
                 OverlayThemeColor::kWhite, OverlayThemeColor::kPink, OverlayThemeColor::kGreen,
                 OverlayThemeColor::kYellow, OverlayThemeColor::kBlue, OverlayThemeColor::kPurple,
             };
             for (auto color : kColors) {
-                add_child(theme_menu, {
+                const auto name = OverlayThemeColorName(color);
+                add_child(theme_menu, "radio:" + dev_prefix + "theme:" + name, {
                     .label = OverlayThemeColorDisplayName(color),
                     .action = "theme",
-                    .payload = device.id + ":" + OverlayThemeColorName(color),
+                    .payload = device.id + ":" + name,
                     .toggle_type = "radio",
                     .toggle_state = device.theme == color ? 1 : 0,
                 });
             }
 
-            const int position_menu = add_child(device_menu, {.label = "Overlay Position"});
+            const int position_menu = add_child(device_menu, "submenu:" + dev_prefix + "position",
+                                                {.label = "Overlay Position"});
             static constexpr OverlayPosition kPositions[] = {
                 OverlayPosition::kCenter, OverlayPosition::kTopLeft, OverlayPosition::kTopRight,
                 OverlayPosition::kBottomLeft, OverlayPosition::kBottomRight,
             };
             for (auto position : kPositions) {
-                add_child(position_menu, {
+                const auto name = OverlayPositionName(position);
+                add_child(position_menu, "radio:" + dev_prefix + "position:" + name, {
                     .label = OverlayPositionDisplayName(position),
                     .action = "position",
-                    .payload = device.id + ":" + OverlayPositionName(position),
+                    .payload = device.id + ":" + name,
                     .toggle_type = "radio",
                     .toggle_state = device.position == position ? 1 : 0,
                 });
             }
 
-            const int translation_menu = add_child(device_menu, {.label = "Translation"});
-            add_child(translation_menu, {
+            const int text_output_menu = add_child(device_menu, "submenu:" + dev_prefix + "text_output",
+                                                   {.label = "Text Output"});
+            add_child(text_output_menu, "radio:" + dev_prefix + "text_output:original", {
                 .label = "Original",
-                .action = "translation",
+                .action = "text_transform",
                 .payload = device.id + ":original",
                 .toggle_type = "radio",
                 .toggle_state = device.output.transform == TextTransform::kOriginal ? 1 : 0,
             });
-            add_child(translation_menu, {.separator = true});
+            add_child(text_output_menu, "radio:" + dev_prefix + "text_output:polish", {
+                .label = "Refine",
+                .action = "text_transform",
+                .payload = device.id + ":polish",
+                .toggle_type = "radio",
+                .toggle_state = device.output.transform == TextTransform::kPolish ? 1 : 0,
+            });
+            add_child(text_output_menu, "radio:" + dev_prefix + "text_output:translate", {
+                .label = "Translate",
+                .action = "text_transform",
+                .payload = device.id + ":translate",
+                .toggle_type = "radio",
+                .toggle_state = device.output.transform == TextTransform::kTranslate ? 1 : 0,
+            });
+
+            const int language_menu = add_child(device_menu, "submenu:" + dev_prefix + "language",
+                                                {.label = "Translation Language"});
             for (const auto& target : kTranslationTargets) {
-                add_child(translation_menu, {
-                    .label = "Translate to " + std::string(target.name),
-                    .action = "translation",
+                add_child(language_menu, "radio:" + dev_prefix + "language:" + std::string(target.code), {
+                    .label = std::string(target.name),
+                    .action = "translation_language",
                     .payload = device.id + ":" + std::string(target.code),
                     .toggle_type = "radio",
-                    .toggle_state = device.output.transform == TextTransform::kTranslate &&
-                                            device.output.translation_target == target.code
-                                        ? 1
-                                        : 0,
+                    .toggle_state = device.output.translation_target == target.code ? 1 : 0,
                 });
             }
 
-            add_child(device_menu, {.separator = true});
-            add_child(device_menu, {
+            add_child(device_menu, "sep:" + dev_prefix + "before_fw", {.separator = true});
+            add_child(device_menu, "label:" + dev_prefix + "fw_version", {
                 .label = device.firmware.current_version.empty()
                              ? "Firmware Unknown"
                              : "Firmware " + device.firmware.current_version,
                 .enabled = false,
             });
             if (device.firmware.requires_input_firmware) {
-                add_child(device_menu, {.label = "Firmware Update Required for Voice Input", .enabled = false});
+                add_child(device_menu, "label:" + dev_prefix + "fw_required",
+                          {.label = "Firmware Update Required for Voice and Games", .enabled = false});
             }
             if (device.firmware.is_checking) {
-                add_child(device_menu, {.label = "Checking for Updates", .enabled = false});
-            } else if (!device.firmware.error_message.empty()) {
-                add_child(device_menu, {.label = "Update Check Failed", .enabled = false});
+                add_child(device_menu, "label:" + dev_prefix + "fw_checking",
+                          {.label = "Checking for Firmware Updates…", .enabled = false});
             } else if (!device.firmware.required_app_version.empty()) {
-                add_child(device_menu, {
+                add_child(device_menu, "label:" + dev_prefix + "fw_app_min", {
                     .label = "Update VoiceStick to " + device.firmware.required_app_version + " or later",
                     .enabled = false,
                 });
-            } else if (device.firmware.update_available && !device.firmware.latest_version.empty()) {
-                add_child(device_menu, {
+            } else if (device.firmware.error_message.empty() &&
+                       device.firmware.update_available && !device.firmware.latest_version.empty()) {
+                add_child(device_menu, "item:" + dev_prefix + "fw_update", {
                     .label = "Update to " + device.firmware.latest_version + "…",
                     .enabled = device.connected,
                     .action = "update",
                     .payload = device.id,
                 });
-            } else if (!device.firmware.requires_input_firmware && !device.firmware.latest_version.empty() &&
-                       !device.firmware.current_version.empty()) {
-                add_child(device_menu, {.label = "Firmware Up to Date", .enabled = false});
+            } else {
+                if (!device.firmware.error_message.empty()) {
+                    add_child(device_menu, "label:" + dev_prefix + "fw_error",
+                              {.label = "Update Check Failed", .enabled = false});
+                }
+                add_child(device_menu, "item:" + dev_prefix + "fw_check", {
+                    .label = "Check for Firmware Updates…",
+                    .enabled = !device.firmware.current_version.empty() && !device.firmware.hardware.empty(),
+                    .action = "check_firmware",
+                    .payload = device.id,
+                });
             }
-            add_child(device_menu, {
+            add_child(device_menu, "item:" + dev_prefix + "forget", {
                 .label = "Forget This Device",
                 .action = "forget",
                 .payload = device.id,
             });
         }
-        if (!seen_ids.empty()) add_child(0, {.separator = true});
+        if (!seen_ids.empty()) add_child(0, "sep:after_devices", {.separator = true});
 
-        const int output_menu = add_child(0, {.label = "Output"});
-        add_child(output_menu, {
+        const int output_menu = add_child(0, "submenu:output", {.label = "Output"});
+        add_child(output_menu, "radio:output:focused_app", {
             .label = "Focused App",
             .action = "output",
             .payload = "focused_app",
             .toggle_type = "radio",
             .toggle_state = output_target == OutputTarget::kFocusedApp ? 1 : 0,
         });
-        add_child(output_menu, {
+        add_child(output_menu, "radio:output:subtitle", {
             .label = "Subtitle",
             .action = "output",
             .payload = "subtitle",
             .toggle_type = "radio",
             .toggle_state = output_target == OutputTarget::kSubtitle ? 1 : 0,
         });
-        add_child(0, {
+        add_child(0, "check:auto_enter", {
             .label = "Press Return After Paste",
             .action = "auto_enter",
             .toggle_type = "checkmark",
             .toggle_state = auto_enter ? 1 : 0,
         });
-        const int interaction_menu = add_child(0, {.label = "Interaction"});
-        add_child(interaction_menu, {
+        const int interaction_menu = add_child(0, "submenu:interaction", {.label = "Interaction"});
+        add_child(interaction_menu, "radio:interaction:hold_to_talk", {
             .label = "Hold to Talk",
             .action = "interaction",
             .payload = "hold_to_talk",
             .toggle_type = "radio",
             .toggle_state = interaction_mode == InteractionMode::kHoldToTalk ? 1 : 0,
         });
-        add_child(interaction_menu, {
+        add_child(interaction_menu, "radio:interaction:click_to_talk", {
             .label = "Click to Talk",
             .action = "interaction",
             .payload = "click_to_talk",
             .toggle_type = "radio",
             .toggle_state = interaction_mode == InteractionMode::kClickToTalk ? 1 : 0,
         });
-        const int countdown_menu = add_child(0, {.label = "Countdown"});
+        const int countdown_menu = add_child(0, "submenu:send_confirmation", {.label = "Send Confirmation"});
         static const struct {
             const char* label;
             const char* payload;
             int ms;
         } countdown_options[] = {
-            {"Off", "0", 0},
-            {"0.5 s", "500", 500},
-            {"1 s", "1000", 1000},
-            {"2 s", "2000", 2000},
-            {"3 s", "3000", 3000},
+            {"Send Immediately", "0", 0},
+            {"1 Second", "1000", 1000},
+            {"2 Seconds", "2000", 2000},
+            {"3 Seconds", "3000", 3000},
+            {"5 Seconds", "5000", 5000},
+            {"10 Seconds", "10000", 10000},
+            {"15 Seconds", "15000", 15000},
+            {"Manual Confirmation", "-1", AppConfig::kManualConfirmationCountdownMs},
         };
         bool matched_countdown = false;
         for (const auto& option : countdown_options) {
             if (option.ms == confirmation_countdown_ms) matched_countdown = true;
         }
         for (const auto& option : countdown_options) {
-            add_child(countdown_menu, {
+            add_child(countdown_menu, std::string("radio:countdown:") + option.payload, {
                 .label = option.label,
                 .action = "countdown",
                 .payload = option.payload,
@@ -296,20 +377,22 @@ struct StatusItemSni::Impl {
             });
         }
         if (!matched_countdown) {
-            add_child(countdown_menu, {
-                .label = std::to_string(confirmation_countdown_ms) + " ms",
+            const auto custom = std::to_string(confirmation_countdown_ms);
+            add_child(countdown_menu, "radio:countdown:custom:" + custom, {
+                .label = custom + " ms",
                 .action = "countdown",
-                .payload = std::to_string(confirmation_countdown_ms),
+                .payload = custom,
                 .toggle_type = "radio",
                 .toggle_state = 1,
             });
         }
-        add_child(0, {.separator = true});
-        add_child(0, {.label = "Pair Device…", .action = "pair"});
-        add_child(0, {.label = "Settings…", .action = "preferences"});
-        add_child(0, {.separator = true});
-        add_child(0, {.label = "Website", .action = "website"});
-        add_child(0, {.label = "Quit", .action = "quit"});
+        add_child(0, "sep:before_pair", {.separator = true});
+        add_child(0, "item:pair", {.label = "Pair Device…", .action = "pair"});
+        add_child(0, "item:preferences", {.label = "Settings…", .action = "preferences"});
+        add_child(0, "sep:before_website", {.separator = true});
+        add_child(0, "item:games", {.label = "Games", .action = "games"});
+        add_child(0, "item:website", {.label = "VoiceStick Website", .action = "website"});
+        add_child(0, "item:quit", {.label = "Quit", .action = "quit"});
         ++revision;
         if (connection) {
             g_dbus_connection_emit_signal(connection, nullptr, "/MenuBar", kMenuIface,
@@ -342,10 +425,12 @@ struct StatusItemSni::Impl {
         if (action == "restore" && owner->on_restore) owner->on_restore();
         else if (action == "pair" && owner->on_pair) owner->on_pair();
         else if (action == "preferences" && owner->on_preferences) owner->on_preferences();
+        else if (action == "games" && owner->on_open_games) owner->on_open_games();
         else if (action == "website" && owner->on_website) owner->on_website();
         else if (action == "quit" && owner->on_quit) owner->on_quit();
         else if (action == "forget" && owner->on_forget) owner->on_forget(payload);
         else if (action == "update" && owner->on_update_firmware) owner->on_update_firmware(payload);
+        else if (action == "check_firmware" && owner->on_check_firmware) owner->on_check_firmware(payload);
         else if (action == "output" && owner->on_output_target) {
             owner->on_output_target(OutputTargetFromName(payload));
         } else if (action == "auto_enter" && owner->on_auto_enter) {
@@ -369,16 +454,15 @@ struct StatusItemSni::Impl {
                 owner->on_position(payload.substr(0, colon),
                                    OverlayPositionFromName(payload.substr(colon + 1)));
             }
-        } else if (action == "translation" && owner->on_translation) {
+        } else if (action == "text_transform" && owner->on_text_transform) {
             const auto colon = payload.find(':');
             if (colon == std::string::npos) return;
-            const auto device_id = payload.substr(0, colon);
-            const auto value = payload.substr(colon + 1);
-            if (value == "original") {
-                owner->on_translation(device_id, TextTransform::kOriginal, {});
-            } else {
-                owner->on_translation(device_id, TextTransform::kTranslate, value);
-            }
+            owner->on_text_transform(payload.substr(0, colon),
+                                     TextTransformFromName(payload.substr(colon + 1)));
+        } else if (action == "translation_language" && owner->on_translation_language) {
+            const auto colon = payload.find(':');
+            if (colon == std::string::npos) return;
+            owner->on_translation_language(payload.substr(0, colon), payload.substr(colon + 1));
         }
     }
 };
@@ -555,6 +639,9 @@ const gchar kItemXml[] =
     "    <property name='ItemIsMenu' type='b' access='read'/>"
     "    <property name='Menu' type='o' access='read'/>"
     "    <property name='IconThemePath' type='s' access='read'/>"
+    "    <signal name='NewIcon'/>"
+    "    <signal name='NewToolTip'/>"
+    "    <signal name='NewStatus'><arg type='s' name='status'/></signal>"
     "  </interface>"
     "</node>";
 
@@ -669,6 +756,7 @@ bool StatusItemSni::Start() {
 
     {
         std::lock_guard lock(impl_->mutex);
+        impl_->icon_name = IconForStatus(impl_->status, impl_->HasConnectedDevicesLocked());
         impl_->RebuildMenu();
     }
 
@@ -700,15 +788,9 @@ void StatusItemSni::Shutdown() {
 
 void StatusItemSni::SetStatus(const std::string& status) {
     std::lock_guard lock(impl_->mutex);
+    const bool status_changed = (impl_->status != status);
     impl_->status = status;
-    impl_->icon_name = IconForStatus(status);
-    impl_->RebuildMenu();
-    if (impl_->connection) {
-        g_dbus_connection_emit_signal(impl_->connection, nullptr, "/StatusNotifierItem",
-                                      kItemIface, "NewIcon", nullptr, nullptr);
-        g_dbus_connection_emit_signal(impl_->connection, nullptr, "/StatusNotifierItem",
-                                      kItemIface, "NewToolTip", nullptr, nullptr);
-    }
+    impl_->RefreshIconLocked(status_changed);
 }
 
 void StatusItemSni::SetHasRecoverableInput(bool value) {
@@ -732,6 +814,7 @@ void StatusItemSni::SetInputOptions(InteractionMode mode,
 void StatusItemSni::SetDevices(const std::vector<DeviceRow>& devices) {
     std::lock_guard lock(impl_->mutex);
     impl_->devices = devices;
+    impl_->RefreshIconLocked(false);
     impl_->RebuildMenu();
 }
 

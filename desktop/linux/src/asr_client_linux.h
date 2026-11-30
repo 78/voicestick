@@ -4,6 +4,8 @@
 #include "voice_stick_coordinator.h"
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -28,8 +30,8 @@ private:
         bool is_last = false;
     };
 
-    void RunLoop();
-    void Fail(const std::string& message);
+    void RunLoop(std::uint64_t generation);
+    void Fail(const std::string& message, std::uint64_t generation);
     void SetLastStartError(std::string message);
     static std::string GenerateSessionId();
 
@@ -38,6 +40,8 @@ private:
     mutable std::mutex mutex_;
     std::thread worker_;
     std::atomic_bool stop_{false};
+    std::shared_ptr<std::atomic_bool> alive_{std::make_shared<std::atomic_bool>(true)};
+    std::shared_ptr<std::atomic_uint64_t> active_generation_{std::make_shared<std::atomic_uint64_t>(0)};
     std::string last_start_error_;
     std::string current_session_id_;
     std::string latest_transcript_;

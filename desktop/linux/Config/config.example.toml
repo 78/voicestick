@@ -1,18 +1,15 @@
 asr_provider = "voicestick_cloud"
 voicestick_api_key = ""
 voicestick_cloud_url = "wss://api.xiaozhi.me/voicestick/asr/"
-volcengine_api_key = ""
-llm_base_url = "https://api.openai.com/v1"
-llm_api_key = ""
-llm_model = "gpt-5.5"
+openai_api_key = ""
 interaction_mode = "hold_to_talk"
-resource_id = "volc.seedasr.sauc.duration"
 asr_hotwords = "小智,VoiceStick"
 paired_device_ids = ""
 device_theme_colors = ""
 device_overlay_positions = ""
 auto_enter = true
-# Milliseconds to wait after recognition before auto-paste. 0 pastes immediately.
+# Milliseconds to wait after recognition before auto-paste.
+# 0 pastes immediately, -1 waits for manual confirmation, up to 15000.
 confirmation_countdown_ms = 1000
 debug_audio_cache = false
 # debug_audio_dir = "~/.local/share/voicestick/DebugAudio"
@@ -21,3 +18,6 @@ debug_audio_cache = false
 target = "focused_app"
 transform = "original"
 translation_target = "en"
+
+# [motion]
+# authorized_origins = ["https://78.github.io"]

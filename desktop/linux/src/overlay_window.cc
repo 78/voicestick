@@ -2,385 +2,1023 @@
 
 #include "log.h"
 
+#include <cairo.h>
+#include <pango/pangocairo.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+#include <gdk/x11/gdkx.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
-#include <cairo-xlib.h>
-#include <cairo.h>
-#include <glib-unix.h>
-#include <pango/pangocairo.h>
-
-#include <algorithm>
-#include <cmath>
-#include <string>
 
 namespace voicestick {
 
 namespace {
 
-struct ThemeRgba {
-    double r, g, b, a;
-};
-
-ThemeRgba ThemeColor(OverlayThemeColor color) {
+std::string ThemeCssRgba(OverlayThemeColor color) {
     switch (color) {
-    case OverlayThemeColor::kPink: return {1.0, 0.84, 0.90, 0.86};
-    case OverlayThemeColor::kGreen: return {0.84, 0.95, 0.84, 0.86};
-    case OverlayThemeColor::kYellow: return {1.0, 0.94, 0.72, 0.86};
-    case OverlayThemeColor::kBlue: return {0.82, 0.91, 1.0, 0.86};
-    case OverlayThemeColor::kPurple: return {0.90, 0.84, 1.0, 0.86};
+    case OverlayThemeColor::kPink: return "rgba(255, 214, 230, 0.92)";
+    case OverlayThemeColor::kGreen: return "rgba(214, 242, 214, 0.92)";
+    case OverlayThemeColor::kYellow: return "rgba(255, 240, 184, 0.92)";
+    case OverlayThemeColor::kBlue: return "rgba(209, 232, 255, 0.92)";
+    case OverlayThemeColor::kPurple: return "rgba(230, 214, 255, 0.92)";
     case OverlayThemeColor::kWhite:
     default:
-        return {1.0, 1.0, 1.0, 0.86};
+        return "rgba(255, 255, 255, 0.92)";
     }
 }
 
-double DesktopScale() {
-    auto* display = gdk_display_get_default();
-    if (!display) return 1.0;
-    auto* monitors = gdk_display_get_monitors(display);
-    if (!monitors) return 1.0;
-    double scale = 1.0;
-    const guint n = g_list_model_get_n_items(monitors);
-    for (guint i = 0; i < n; ++i) {
-        auto* monitor = GDK_MONITOR(g_list_model_get_item(monitors, i));
-        if (!monitor) continue;
-        double next = gdk_monitor_get_scale(monitor);
-        if (next < 1.0) next = gdk_monitor_get_scale_factor(monitor);
-        scale = std::max(scale, next);
-        g_object_unref(monitor);
+std::string FormatDeviceStatusText(const std::string& device_id, std::optional<int> battery_percent) {
+    if (device_id.empty()) return {};
+    if (battery_percent.has_value()) {
+        return "VS-" + device_id + " · " + std::to_string(*battery_percent) + "%";
     }
-    return scale < 1.0 ? 1.0 : scale;
+    return "VS-" + device_id;
 }
 
-void RoundRect(cairo_t* cr, double x, double y, double w, double h, double radius) {
-    const double r = std::min(radius, std::min(w, h) / 2.0);
-    cairo_new_sub_path(cr);
-    cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2, 0);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2);
-    cairo_arc(cr, x + r, y + h - r, r, M_PI / 2, M_PI);
-    cairo_arc(cr, x + r, y + r, r, M_PI, 3 * M_PI / 2);
-    cairo_close_path(cr);
+bool IsBlankText(std::string_view text) {
+    return std::all_of(text.begin(), text.end(), [](unsigned char c) {
+        return std::isspace(c) != 0;
+    });
+}
+
+void SetActionButtonMarkup(GtkWidget* button, const std::string& base, const std::string& shortcut, bool light_fg) {
+    if (!button) return;
+    char* escaped_base = g_markup_escape_text(base.c_str(), -1);
+    std::string markup;
+    if (shortcut.empty()) {
+        markup = std::string("<b>") + escaped_base + "</b>";
+    } else {
+        char* escaped_shortcut = g_markup_escape_text(shortcut.c_str(), -1);
+        const char* alpha = light_fg ? "82%" : "58%";
+        markup = std::string("<b>") + escaped_base + "</b> <span size=\"small\" alpha=\"" + alpha + "\">[" +
+                 escaped_shortcut + "]</span>";
+        g_free(escaped_shortcut);
+    }
+    g_free(escaped_base);
+    GtkWidget* child = gtk_button_get_child(GTK_BUTTON(button));
+    if (!child || !GTK_IS_LABEL(child)) {
+        child = gtk_label_new(nullptr);
+        gtk_button_set_child(GTK_BUTTON(button), child);
+    }
+    gtk_label_set_markup(GTK_LABEL(child), markup.c_str());
+}
+
+void MeasurePangoText(const std::string& value, int wrap_width, int& out_w, int& out_h) {
+    cairo_surface_t* scratch = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 8, 8);
+    cairo_t* cr = cairo_create(scratch);
+    PangoLayout* layout = pango_cairo_create_layout(cr);
+    if (wrap_width > 0) {
+        pango_layout_set_width(layout, wrap_width * PANGO_SCALE);
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    } else {
+        pango_layout_set_width(layout, -1);
+    }
+    auto* font = pango_font_description_from_string("Sans 18");
+    pango_layout_set_font_description(layout, font);
+    pango_font_description_free(font);
+    const std::string sample = value.empty() ? " " : value;
+    pango_layout_set_text(layout, sample.c_str(), -1);
+    pango_layout_get_pixel_size(layout, &out_w, &out_h);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_destroy(scratch);
+}
+
+bool GetPrimaryMonitorGeometry(GdkRectangle& rect) {
+    rect = {0, 0, 1920, 1080};
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return false;
+    GListModel* monitors = gdk_display_get_monitors(display);
+    if (!monitors || g_list_model_get_n_items(monitors) == 0) return false;
+    auto* monitor = GDK_MONITOR(g_list_model_get_item(monitors, 0));
+    if (!monitor) return false;
+    gdk_monitor_get_geometry(monitor, &rect);
+    g_object_unref(monitor);
+    return true;
 }
 
 } // namespace
 
 struct OverlayWindow::Impl {
-    Display* display = nullptr;
-    Window window = 0;
-    Visual* visual = nullptr;
-    Colormap colormap = 0;
-    int screen = 0;
-    int depth = 32;
-    static constexpr int kPad = 48;
-    static constexpr int kMinLogicalW = 320;
-    static constexpr int kMaxLogicalW = 720;
-    static constexpr int kMinLogicalH = 80;
-    static constexpr int kMaxLogicalH = 280;
+    enum class Phase {
+        kPreview,
+        kCountdown,
+        kConfirmation,
+    };
 
-    int win_w = 720;
-    int win_h = 280;
-    int card_w = 320;
-    int card_h = 80;
-    int text_box_w = 272;
-    bool should_wrap = false;
-    int floor_card_w = 0;
-    int floor_card_h = 0;
-    int placed_x = 0;
-    int placed_y = 0;
-    bool have_placement = false;
-    double scale = 1.0;
-    guint x11_watch = 0;
+    enum class IndicatorMode {
+        kListening,
+        kCountdown,
+        kPaused,
+        kError,
+    };
+
+    static constexpr int kMinLogicalW = 320;
+    static constexpr int kMinConfirmW = 400;
+    static constexpr int kMaxLogicalW = 720;
+    static constexpr int kMinBodyH = 112;
+    static constexpr int kMaxBodyH = 280;
+    static constexpr int kIndicatorSize = 34;
+    static constexpr int kHorizontalPad = 28;
+    static constexpr int kContentGap = 16;
+    static constexpr int kConfirmFooterH = 54;
+    static constexpr int kConfirmFailureFooterH = 78;
+
+    GtkApplication* application = nullptr;
+    GtkWidget* window = nullptr;
+    GtkWidget* canvas_scroller = nullptr;
+    GtkWidget* canvas_box = nullptr;
+    GtkWidget* card = nullptr;
+    GtkWidget* header_box = nullptr;
+    GtkWidget* device_status_label = nullptr;
+    GtkWidget* output_mode_label = nullptr;
+    GtkWidget* body_box = nullptr;
+    GtkWidget* indicator = nullptr;
+    GtkWidget* text_box = nullptr;
+    GtkWidget* preview_scroller = nullptr;
+    GtkWidget* text_label = nullptr;
+    GtkWidget* hint_label = nullptr;
+    GtkWidget* draft_scroller = nullptr;
+    GtkWidget* draft_editor = nullptr;
+    GtkWidget* confirm_footer = nullptr;
+    GtkWidget* confirm_failure_label = nullptr;
+    GtkWidget* confirm_cancel_button = nullptr;
+    GtkWidget* confirm_send_button = nullptr;
+    GtkCssProvider* css_provider = nullptr;
+    std::string css_class_id;
+
     OverlayThemeColor color = OverlayThemeColor::kWhite;
     OverlayPosition position = OverlayPosition::kCenter;
+    std::string device_id;
+    std::optional<int> battery_percent;
+    std::string output_mode_text;
+    std::string active_output_mode_text;
     std::string text;
-    bool show_progress = false;
-    double progress = 1.0;
-    bool mapped = false;
+    std::string hint;
+
+    Phase phase = Phase::kPreview;
+    IndicatorMode indicator_mode = IndicatorMode::kListening;
+    double countdown_progress = 1.0;
+    double anim_phase = 0.0;
+    gint64 listening_since_us = 0;
+
+    int canvas_w = kMaxLogicalW;
+    int canvas_h = kMaxBodyH + kConfirmFailureFooterH;
+    int card_w = kMinConfirmW;
+    int body_h = kMinBodyH;
+    int total_h = kMinBodyH;
+    int card_local_x = 0;
+    int card_local_y = 0;
+    int floor_card_w = 0;
+    int floor_body_h = 0;
+    bool have_canvas_anchor = false;
+    bool have_card_anchor = false;
+
     guint hide_timeout = 0;
     guint countdown_source = 0;
+    guint countdown_tick_id = 0;
+    gint64 countdown_start_us = 0;
+    gint64 countdown_duration_us = 0;
+    guint anim_tick_id = 0;
+    gint64 anim_start_us = 0;
     guint partial_source = 0;
+    guint reposition_idle = 0;
     std::string pending_partial;
-    cairo_surface_t* back_buffer = nullptr;
-    int back_w = 0;
-    int back_h = 0;
     std::function<void()> on_complete;
 
-    bool OpenDisplay() {
-        if (display) return true;
-        display = XOpenDisplay(nullptr);
-        if (!display) {
-            LogApp("Overlay: no X11 display; cannot show a focus-safe overlay");
-            return false;
-        }
-        screen = DefaultScreen(display);
-        scale = DesktopScale();
-        LogApp("Overlay scale=" + std::to_string(scale));
-        XVisualInfo info;
-        if (!XMatchVisualInfo(display, screen, 32, TrueColor, &info)) {
-            LogApp("Overlay: no 32-bit visual for transparency");
-            XCloseDisplay(display);
-            display = nullptr;
-            return false;
-        }
-        visual = info.visual;
-        depth = info.depth;
-        colormap = XCreateColormap(display, RootWindow(display, screen), visual, AllocNone);
-        x11_watch = g_unix_fd_add(ConnectionNumber(display), G_IO_IN,
-            +[](gint, GIOCondition, gpointer data) -> gboolean {
-                static_cast<Impl*>(data)->DrainEvents();
-                return G_SOURCE_CONTINUE;
-            }, this);
-        return true;
+    std::uint64_t confirmation_id = 0;
+    ConfirmationShortcuts shortcuts;
+    bool use_current_field = false;
+    bool suppress_close_cancel = false;
+    std::function<void(std::uint64_t, std::string, bool)> on_confirm_send;
+    std::function<void(std::uint64_t)> on_confirm_cancel;
+
+    std::string CurrentDraftText() const {
+        if (!draft_editor) return {};
+        auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft_editor));
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        char* raw = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+        std::string result = raw ? raw : "";
+        g_free(raw);
+        return result;
     }
 
-    void ApplyFixedWindowSize() {
-        win_w = std::max(1, static_cast<int>(std::lround(kMaxLogicalW * scale)));
-        win_h = std::max(1, static_cast<int>(std::lround(kMaxLogicalH * scale)));
+    void UpdateThemeCss() {
+        if (!css_provider || css_class_id.empty()) return;
+        const std::string bg = ThemeCssRgba(color);
+        const std::string scope = "." + css_class_id;
+        const std::string css =
+            "window" + scope + ", window" + scope + ".background { background: transparent; background-color: transparent; box-shadow: none; }\n" +
+            scope + " .voicestick-overlay-canvas, " + scope + " .voicestick-overlay-canvas viewport, " +
+            scope + " .voicestick-overlay-preview-scroller, " + scope + " .voicestick-overlay-preview-scroller viewport { "
+            "background: transparent; background-color: transparent; border: none; box-shadow: none; }\n" +
+            scope + " .voicestick-overlay-card { background-color: " + bg + "; "
+            "border-radius: 18px; border: 1px solid rgba(0,0,0,0.12); "
+            "padding: 10px 24px 12px 24px; }\n" +
+            scope + " .voicestick-overlay-meta { font-size: 11px; color: rgba(0,0,0,0.38); }\n" +
+            scope + " .voicestick-overlay-text { font-size: 22px; color: rgba(0,0,0,0.78); }\n" +
+            scope + " .voicestick-overlay-hint { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.44); }\n" +
+            scope + " textview.voicestick-overlay-editor { font-size: 22px; color: rgba(0,0,0,0.82); "
+            "caret-color: rgba(0,0,0,0.82); background-color: transparent; border: none; padding: 4px 2px; }\n" +
+            scope + " textview.voicestick-overlay-editor text { background-color: transparent; color: rgba(0,0,0,0.82); }\n" +
+            scope + " .voicestick-overlay-failure { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.72); }\n" +
+            scope + " button.voicestick-overlay-cancel { "
+            "background-color: rgba(255,255,255,0.84); background-image: none; color: rgba(0,0,0,0.84); "
+            "border: 1px solid rgba(0,0,0,0.16); border-radius: 9px; min-height: 36px; min-width: 96px; "
+            "padding: 6px 16px; font-size: 15px; box-shadow: none; }\n" +
+            scope + " button.voicestick-overlay-cancel:hover { background-color: rgba(255,255,255,0.96); }\n" +
+            scope + " button.voicestick-overlay-cancel:active { background-color: rgba(235,235,235,0.96); }\n" +
+            scope + " button.voicestick-overlay-send { "
+            "background-color: #2563eb; background-image: none; color: #ffffff; "
+            "border: 1px solid rgba(0,0,0,0.08); border-radius: 9px; min-height: 36px; min-width: 96px; "
+            "padding: 6px 16px; font-size: 15px; box-shadow: none; }\n" +
+            scope + " button.voicestick-overlay-send:hover { background-color: #1d4ed8; }\n" +
+            scope + " button.voicestick-overlay-send:active { background-color: #1e40af; }\n" +
+            scope + " button.voicestick-overlay-send:disabled { opacity: 0.45; }\n";
+        gtk_css_provider_load_from_string(css_provider, css.c_str());
+    }
+
+    void UpdateHeaderLabels() {
+        if (!device_status_label || !output_mode_label) return;
+        const auto left_text = FormatDeviceStatusText(device_id, battery_percent);
+        gtk_label_set_text(GTK_LABEL(device_status_label), left_text.c_str());
+        gtk_widget_set_visible(device_status_label, !left_text.empty());
+
+        gtk_label_set_text(GTK_LABEL(output_mode_label), active_output_mode_text.c_str());
+        gtk_widget_set_visible(output_mode_label, !active_output_mode_text.empty());
+
+        if (header_box) {
+            gtk_widget_set_visible(header_box, !left_text.empty() || !active_output_mode_text.empty());
+        }
+    }
+
+    void UpdateConfirmButtons() {
+        if (confirm_cancel_button) {
+            SetActionButtonMarkup(confirm_cancel_button, "Cancel", shortcuts.cancel, false);
+        }
+        if (confirm_send_button) {
+            if (use_current_field) {
+                SetActionButtonMarkup(confirm_send_button, "Paste Here", "", true);
+            } else {
+                SetActionButtonMarkup(confirm_send_button, "Send", shortcuts.send, true);
+            }
+            gtk_widget_set_sensitive(confirm_send_button, !IsBlankText(CurrentDraftText()));
+        }
+    }
+
+    void DrawIndicator(cairo_t* cr, int width, int height) const {
+        const double size = std::min(width, height);
+        const double cx = width / 2.0;
+        const double cy = height / 2.0;
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.34);
+
+        if (indicator_mode == IndicatorMode::kListening) {
+            const double bar_w = 4.0;
+            const double gap = 4.0;
+            const double base_h[3] = {12.0, 20.0, 15.0};
+            const double total_w = 3 * bar_w + 2 * gap;
+            const double start_x = cx - total_w / 2.0;
+            for (int i = 0; i < 3; ++i) {
+                const double wave = 0.8 + 0.35 * std::sin(anim_phase + i * 1.15);
+                const double h = std::max(4.0, base_h[i] * wave);
+                const double x = start_x + i * (bar_w + gap);
+                const double y = cy - h / 2.0;
+                const double r = 2.0;
+                cairo_new_sub_path(cr);
+                cairo_arc(cr, x + bar_w - r, y + r, r, -M_PI / 2.0, 0.0);
+                cairo_arc(cr, x + bar_w - r, y + h - r, r, 0.0, M_PI / 2.0);
+                cairo_arc(cr, x + r, y + h - r, r, M_PI / 2.0, M_PI);
+                cairo_arc(cr, x + r, y + r, r, M_PI, 3.0 * M_PI / 2.0);
+                cairo_close_path(cr);
+                cairo_fill(cr);
+            }
+            return;
+        }
+
+        const double radius = std::max(4.0, size / 2.0 - 5.0);
+        cairo_set_line_width(cr, 3.0);
+        if (indicator_mode == IndicatorMode::kError) {
+            cairo_arc(cr, cx, cy, radius, 0.0, 2.0 * M_PI);
+            cairo_stroke(cr);
+            const double d = radius * 0.48;
+            cairo_move_to(cr, cx - d, cy - d);
+            cairo_line_to(cr, cx + d, cy + d);
+            cairo_move_to(cr, cx - d, cy + d);
+            cairo_line_to(cr, cx + d, cy - d);
+            cairo_stroke(cr);
+            return;
+        }
+
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+        const double frac = std::clamp(countdown_progress, 0.0, 1.0);
+        if (frac > 0.0) {
+            const double start_angle = -M_PI / 2.0;
+            const double end_angle = start_angle + 2.0 * M_PI * frac;
+            cairo_arc(cr, cx, cy, radius, start_angle, end_angle);
+            cairo_stroke(cr);
+        }
+    }
+
+    void StartListeningAnimation() {
+        if (anim_tick_id || !indicator) return;
+        anim_start_us = g_get_monotonic_time();
+        anim_tick_id = gtk_widget_add_tick_callback(
+            indicator,
+            [](GtkWidget* w, GdkFrameClock*, gpointer data) -> gboolean {
+                auto* self = static_cast<Impl*>(data);
+                const double elapsed_s = (g_get_monotonic_time() - self->anim_start_us) / 1e6;
+                self->anim_phase = elapsed_s * 6.2;
+                gtk_widget_queue_draw(w);
+                return G_SOURCE_CONTINUE;
+            },
+            this, nullptr);
+    }
+
+    void StopListeningAnimation() {
+        if (anim_tick_id) {
+            if (indicator) gtk_widget_remove_tick_callback(indicator, anim_tick_id);
+            anim_tick_id = 0;
+        }
+    }
+
+    void FinishCountdown() {
+        auto complete = std::move(on_complete);
+        HideWindow();
+        if (complete) complete();
+    }
+
+    void TriggerConfirmSend() {
+        const auto draft = CurrentDraftText();
+        if (IsBlankText(draft)) return;
+        auto cb = on_confirm_send;
+        const auto id = confirmation_id;
+        const bool current_field = use_current_field;
+        if (cb) cb(id, draft, current_field);
+    }
+
+    void TriggerConfirmCancel() {
+        auto cb = on_confirm_cancel;
+        const auto id = confirmation_id;
+        HideWindow();
+        if (cb) cb(id);
     }
 
     void EnsureWindow() {
-        if (window || !OpenDisplay()) return;
-        ApplyFixedWindowSize();
-        XSetWindowAttributes attrs{};
-        attrs.colormap = colormap;
-        attrs.border_pixel = 0;
-        attrs.background_pixel = 0;
-        attrs.override_redirect = True;
-        attrs.event_mask = ExposureMask | StructureNotifyMask;
-        window = XCreateWindow(display, RootWindow(display, screen), 0, 0, win_w, win_h, 0, depth,
-                               InputOutput, visual,
-                               CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask,
-                               &attrs);
-        Atom window_type = XInternAtom(display, "_NET_WM_WINDOW_TYPE", False);
-        Atom notification = XInternAtom(display, "_NET_WM_WINDOW_TYPE_NOTIFICATION", False);
-        XChangeProperty(display, window, window_type, XA_ATOM, 32, PropModeReplace,
-                        reinterpret_cast<unsigned char*>(&notification), 1);
-        XShapeCombineRectangles(display, window, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted);
-        XStoreName(display, window, "VoiceStick Overlay");
+        if (window) return;
+        window = application ? gtk_application_window_new(application) : gtk_window_new();
+        gtk_window_set_title(GTK_WINDOW(window), "VoiceStick Overlay");
+        gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+        gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+
+        char cls[48] = {};
+        std::snprintf(cls, sizeof(cls), "voicestick-ov-%p", static_cast<void*>(this));
+        css_class_id = cls;
+        for (char& ch : css_class_id) {
+            if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-') ch = '-';
+        }
+        gtk_widget_add_css_class(window, css_class_id.c_str());
+
+        if (!css_provider) {
+            css_provider = gtk_css_provider_new();
+            if (auto* gdk_display = gdk_display_get_default()) {
+                gtk_style_context_add_provider_for_display(
+                    gdk_display, GTK_STYLE_PROVIDER(css_provider),
+                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+            }
+        }
+        UpdateThemeCss();
+
+        card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(card, "voicestick-overlay-card");
+        gtk_widget_set_halign(card, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(card, GTK_ALIGN_FILL);
+        gtk_widget_set_hexpand(card, TRUE);
+        gtk_widget_set_vexpand(card, TRUE);
+
+        header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        device_status_label = gtk_label_new("");
+        gtk_label_set_xalign(GTK_LABEL(device_status_label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(device_status_label), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(device_status_label, TRUE);
+        gtk_widget_add_css_class(device_status_label, "voicestick-overlay-meta");
+
+        output_mode_label = gtk_label_new("");
+        gtk_label_set_xalign(GTK_LABEL(output_mode_label), 1.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(output_mode_label), PANGO_ELLIPSIZE_END);
+        gtk_widget_add_css_class(output_mode_label, "voicestick-overlay-meta");
+
+        gtk_box_append(GTK_BOX(header_box), device_status_label);
+        gtk_box_append(GTK_BOX(header_box), output_mode_label);
+        gtk_box_append(GTK_BOX(card), header_box);
+
+        body_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, kContentGap);
+        gtk_widget_set_valign(body_box, GTK_ALIGN_CENTER);
+        gtk_widget_set_vexpand(body_box, TRUE);
+
+        indicator = gtk_drawing_area_new();
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(indicator), kIndicatorSize);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(indicator), kIndicatorSize);
+        gtk_widget_set_valign(indicator, GTK_ALIGN_CENTER);
+        gtk_drawing_area_set_draw_func(
+            GTK_DRAWING_AREA(indicator),
+            [](GtkDrawingArea*, cairo_t* cr, int w, int h, gpointer data) {
+                static_cast<Impl*>(data)->DrawIndicator(cr, w, h);
+            },
+            this, nullptr);
+        gtk_box_append(GTK_BOX(body_box), indicator);
+
+        text_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_hexpand(text_box, TRUE);
+        gtk_widget_set_valign(text_box, GTK_ALIGN_CENTER);
+
+        preview_scroller = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(preview_scroller), GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(preview_scroller), TRUE);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(preview_scroller), 0);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(preview_scroller), kMaxBodyH - 48);
+        gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
+        gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
+        gtk_widget_set_can_focus(preview_scroller, FALSE);
+        gtk_widget_set_hexpand(preview_scroller, TRUE);
+        gtk_widget_add_css_class(preview_scroller, "voicestick-overlay-preview-scroller");
+
+        text_label = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(text_label), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(text_label), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_justify(GTK_LABEL(text_label), GTK_JUSTIFY_CENTER);
+        gtk_label_set_xalign(GTK_LABEL(text_label), 0.5f);
+        gtk_widget_set_hexpand(text_label, TRUE);
+        gtk_widget_add_css_class(text_label, "voicestick-overlay-text");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(preview_scroller), text_label);
+
+        hint_label = gtk_label_new("");
+        gtk_label_set_wrap(GTK_LABEL(hint_label), TRUE);
+        gtk_label_set_justify(GTK_LABEL(hint_label), GTK_JUSTIFY_CENTER);
+        gtk_label_set_xalign(GTK_LABEL(hint_label), 0.5f);
+        gtk_widget_add_css_class(hint_label, "voicestick-overlay-hint");
+        gtk_widget_set_visible(hint_label, FALSE);
+
+        draft_scroller = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(draft_scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 44);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 200);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(draft_scroller), TRUE);
+        gtk_widget_set_hexpand(draft_scroller, TRUE);
+        gtk_widget_set_visible(draft_scroller, FALSE);
+
+        draft_editor = gtk_text_view_new();
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(draft_editor), GTK_WRAP_WORD_CHAR);
+        gtk_text_view_set_justification(GTK_TEXT_VIEW(draft_editor), GTK_JUSTIFY_CENTER);
+        gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(draft_editor), FALSE);
+        gtk_widget_add_css_class(draft_editor, "voicestick-overlay-editor");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(draft_scroller), draft_editor);
+
+        gtk_box_append(GTK_BOX(text_box), preview_scroller);
+        gtk_box_append(GTK_BOX(text_box), hint_label);
+        gtk_box_append(GTK_BOX(text_box), draft_scroller);
+        gtk_box_append(GTK_BOX(body_box), text_box);
+        gtk_box_append(GTK_BOX(card), body_box);
+
+        confirm_footer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_set_visible(confirm_footer, FALSE);
+
+        confirm_failure_label = gtk_label_new("Click an input field, then Paste Here.");
+        gtk_label_set_xalign(GTK_LABEL(confirm_failure_label), 1.0f);
+        gtk_label_set_wrap(GTK_LABEL(confirm_failure_label), TRUE);
+        gtk_widget_add_css_class(confirm_failure_label, "voicestick-overlay-failure");
+        gtk_widget_set_visible(confirm_failure_label, FALSE);
+        gtk_box_append(GTK_BOX(confirm_footer), confirm_failure_label);
+
+        auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk_widget_set_halign(actions, GTK_ALIGN_END);
+        confirm_cancel_button = gtk_button_new();
+        gtk_widget_add_css_class(confirm_cancel_button, "voicestick-overlay-cancel");
+        confirm_send_button = gtk_button_new();
+        gtk_widget_add_css_class(confirm_send_button, "voicestick-overlay-send");
+        gtk_box_append(GTK_BOX(actions), confirm_cancel_button);
+        gtk_box_append(GTK_BOX(actions), confirm_send_button);
+        gtk_box_append(GTK_BOX(confirm_footer), actions);
+        gtk_box_append(GTK_BOX(card), confirm_footer);
+
+        // Fixed-size transparent canvas so growing the card inside the overlay
+        // never resizes or moves the X11/GTK window (eliminates resize flicker).
+        canvas_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_hexpand(canvas_box, TRUE);
+        gtk_widget_set_vexpand(canvas_box, TRUE);
+        gtk_box_append(GTK_BOX(canvas_box), card);
+
+        canvas_scroller = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(canvas_scroller), GTK_POLICY_EXTERNAL, GTK_POLICY_EXTERNAL);
+        gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
+        gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
+        gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
+        gtk_widget_set_can_focus(canvas_scroller, FALSE);
+        gtk_widget_add_css_class(canvas_scroller, "voicestick-overlay-canvas");
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_box);
+
+        gtk_window_set_child(GTK_WINDOW(window), canvas_scroller);
+        ApplyCanvasSize(true);
+
+        auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft_editor));
+        g_signal_connect(buffer, "changed", reinterpret_cast<GCallback>(+[](GtkTextBuffer*, gpointer data) {
+            static_cast<Impl*>(data)->UpdateConfirmButtons();
+        }), this);
+
+        g_signal_connect(confirm_cancel_button, "clicked", reinterpret_cast<GCallback>(+[](GtkButton*, gpointer data) {
+            static_cast<Impl*>(data)->TriggerConfirmCancel();
+        }), this);
+        g_signal_connect(confirm_send_button, "clicked", reinterpret_cast<GCallback>(+[](GtkButton*, gpointer data) {
+            static_cast<Impl*>(data)->TriggerConfirmSend();
+        }), this);
+
+        auto* key_controller = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(key_controller, GTK_PHASE_CAPTURE);
+        g_signal_connect(key_controller, "key-pressed",
+                         reinterpret_cast<GCallback>(+[](GtkEventControllerKey*, guint keyval, guint,
+                                                         GdkModifierType state, gpointer data) -> gboolean {
+                             auto* self = static_cast<Impl*>(data);
+                             if (self->phase != Phase::kConfirmation) return FALSE;
+                             if (keyval == GDK_KEY_Escape) {
+                                 self->TriggerConfirmCancel();
+                                 return TRUE;
+                             }
+                             if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
+                                 (state & GDK_CONTROL_MASK) != 0) {
+                                 self->TriggerConfirmSend();
+                                 return TRUE;
+                             }
+                             return FALSE;
+                         }),
+                         this);
+        gtk_widget_add_controller(window, key_controller);
+
+        g_signal_connect(window, "realize", reinterpret_cast<GCallback>(+[](GtkWidget*, gpointer data) {
+            auto* self = static_cast<Impl*>(data);
+            self->ApplyWindowHintsAndPosition();
+        }), this);
+        g_signal_connect(window, "map", reinterpret_cast<GCallback>(+[](GtkWidget*, gpointer data) {
+            auto* self = static_cast<Impl*>(data);
+            self->ApplyWindowHintsAndPosition();
+            self->ScheduleRepositionIdle();
+        }), this);
+        g_signal_connect(window, "close-request", reinterpret_cast<GCallback>(+[](GtkWindow*, gpointer data) -> gboolean {
+            auto* self = static_cast<Impl*>(data);
+            if (!self->suppress_close_cancel && self->phase == Phase::kConfirmation) {
+                self->TriggerConfirmCancel();
+            } else {
+                self->HideWindow();
+            }
+            return TRUE;
+        }), this);
+
+        UpdateHeaderLabels();
+        UpdateConfirmButtons();
     }
 
     void ResetGeometry() {
         floor_card_w = 0;
-        floor_card_h = 0;
+        floor_body_h = 0;
+        have_canvas_anchor = false;
+        have_card_anchor = false;
     }
 
-    void CardOrigin(double& card_x, double& card_y) const {
-        const double max_w = kMaxLogicalW;
-        const double max_h = kMaxLogicalH;
-        switch (position) {
-        case OverlayPosition::kTopLeft:
-            card_x = 0;
-            card_y = 0;
-            break;
-        case OverlayPosition::kTopRight:
-            card_x = max_w - card_w;
-            card_y = 0;
-            break;
-        case OverlayPosition::kBottomLeft:
-            card_x = 0;
-            card_y = max_h - card_h;
-            break;
-        case OverlayPosition::kBottomRight:
-            card_x = max_w - card_w;
-            card_y = max_h - card_h;
-            break;
-        case OverlayPosition::kCenter:
-        default:
-            card_x = (max_w - card_w) / 2.0;
-            card_y = (max_h - card_h) / 2.0;
-            break;
+    void ApplyCanvasSize(bool force) {
+        GdkRectangle mon{};
+        GetPrimaryMonitorGeometry(mon);
+        const int next_w = std::min(kMaxLogicalW, std::max(kMinConfirmW, mon.width - 48));
+        const int next_h = std::min(kMaxBodyH + kConfirmFailureFooterH,
+                                    std::max(kMinBodyH + kConfirmFailureFooterH, mon.height - 96));
+        const bool changed = force || (next_w != canvas_w || next_h != canvas_h);
+        canvas_w = next_w;
+        canvas_h = next_h;
+        if (!changed) return;
+
+        have_canvas_anchor = false;
+        if (canvas_scroller) {
+            gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(canvas_scroller), -1);
+            gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_w);
+            gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_w);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(canvas_scroller), -1);
+            gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_h);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_h);
+            gtk_widget_set_size_request(canvas_scroller, canvas_w, canvas_h);
+        }
+        if (window) {
+            gtk_window_set_default_size(GTK_WINDOW(window), canvas_w, canvas_h);
         }
     }
 
-    void PlaceWindow() {
-        if (!display || !window) return;
-        ApplyFixedWindowSize();
-        const int screen_w = DisplayWidth(display, screen);
-        const int screen_h = DisplayHeight(display, screen);
-        const int margin = static_cast<int>(24 * scale);
-        const int top = static_cast<int>(48 * scale);
-        int x = (screen_w - win_w) / 2;
-        int y = (screen_h - win_h) / 2;
+    void ApplyCardMargins() {
+        if (!card) return;
+        const int max_body_band = std::min(kMaxBodyH, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+        int local_x = 0;
+        int local_y = 0;
         switch (position) {
         case OverlayPosition::kTopLeft:
-            x = margin;
-            y = top;
+            local_x = 0;
+            local_y = 0;
             break;
         case OverlayPosition::kTopRight:
-            x = screen_w - win_w - margin;
-            y = top;
+            local_x = std::max(0, canvas_w - card_w);
+            local_y = 0;
             break;
         case OverlayPosition::kBottomLeft:
-            x = margin;
-            y = screen_h - win_h - top;
+            local_x = 0;
+            local_y = std::max(0, canvas_h - total_h);
             break;
         case OverlayPosition::kBottomRight:
-            x = screen_w - win_w - margin;
-            y = screen_h - win_h - top;
+            local_x = std::max(0, canvas_w - card_w);
+            local_y = std::max(0, canvas_h - total_h);
             break;
         case OverlayPosition::kCenter:
         default:
+            local_x = std::max(0, (canvas_w - card_w) / 2);
+            if (phase == Phase::kConfirmation && have_card_anchor) {
+                local_y = std::clamp(card_local_y, 0, std::max(0, canvas_h - total_h));
+            } else {
+                local_y = std::clamp((max_body_band - body_h) / 2, 0, std::max(0, canvas_h - total_h));
+            }
             break;
         }
-        x = std::max(0, x);
-        y = std::max(0, y);
-        if (have_placement && placed_x == x && placed_y == y) return;
-        XMoveResizeWindow(display, window, x, y, win_w, win_h);
-        placed_x = x;
-        placed_y = y;
-        have_placement = true;
+        card_local_x = local_x;
+        card_local_y = local_y;
+        have_card_anchor = true;
+
+        gtk_widget_set_margin_start(card, card_local_x);
+        gtk_widget_set_margin_end(card, std::max(0, canvas_w - card_local_x - card_w));
+        gtk_widget_set_margin_top(card, card_local_y);
+        gtk_widget_set_margin_bottom(card, std::max(0, canvas_h - card_local_y - total_h));
     }
 
-    void MeasurePango(const std::string& value, int wrap_width, int& text_w, int& text_h) {
-        cairo_surface_t* scratch = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 8, 8);
-        cairo_t* cr = cairo_create(scratch);
-        PangoLayout* layout = pango_cairo_create_layout(cr);
-        if (wrap_width > 0) {
-            pango_layout_set_width(layout, wrap_width * PANGO_SCALE);
-            pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    bool ComputeDimensions(const std::string& value, bool keep_existing_body) {
+        ApplyCanvasSize(false);
+        const int max_w = canvas_w;
+        const int side_chrome = kHorizontalPad * 2 + kIndicatorSize + kContentGap;
+        const int prev_w = card_w;
+        const int prev_total_h = total_h;
+        const int prev_x = card_local_x;
+        const int prev_y = card_local_y;
+
+        if (!keep_existing_body) {
+            int single_w = 0, single_h = 0;
+            MeasurePangoText(value, 0, single_w, single_h);
+
+            // Snap to 3 discrete width tiers so streaming partials stay calm
+            // inside the fixed-size transparent canvas.
+            const int tier1 = std::min(max_w, kMinConfirmW);
+            const int tier2 = std::min(max_w, 560);
+            const int tier3 = max_w;
+            const int needed_w = single_w + side_chrome;
+            int w = tier3;
+            if (needed_w <= tier1) {
+                w = tier1;
+            } else if (needed_w <= tier2) {
+                w = tier2;
+            }
+
+            const int wrap_w = std::max(120, w - side_chrome);
+            int text_w = single_w, text_h = single_h;
+            if (single_w > wrap_w || value.find('\n') != std::string::npos) {
+                MeasurePangoText(value, wrap_w, text_w, text_h);
+            }
+            const int hint_h = hint.empty() ? 0 : 22;
+            const int header_h = (!FormatDeviceStatusText(device_id, battery_percent).empty() ||
+                                  !active_output_mode_text.empty())
+                                     ? 18
+                                     : 0;
+            const int raw_h = std::clamp(text_h + hint_h + header_h + 44, kMinBodyH, kMaxBodyH);
+            int h = kMinBodyH;
+            if (raw_h > kMinBodyH) {
+                const int extra = raw_h - kMinBodyH;
+                const int steps = (extra + 35) / 36;
+                h = std::min(kMaxBodyH, kMinBodyH + steps * 36);
+            }
+            if (floor_card_w > 0) {
+                w = std::max(w, floor_card_w);
+                h = std::max(h, floor_body_h);
+            }
+            card_w = std::min(w, canvas_w);
+            body_h = std::min(h, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+            floor_card_w = card_w;
+            floor_body_h = body_h;
         } else {
-            pango_layout_set_width(layout, -1);
+            if (phase == Phase::kConfirmation) {
+                card_w = std::min(canvas_w, std::max(card_w, kMinConfirmW));
+            }
         }
-        auto* font = pango_font_description_from_string("Sans 18");
-        pango_layout_set_font_description(layout, font);
-        pango_font_description_free(font);
-        pango_layout_set_text(layout, value.c_str(), -1);
-        pango_layout_get_pixel_size(layout, &text_w, &text_h);
-        g_object_unref(layout);
-        cairo_destroy(cr);
-        cairo_surface_destroy(scratch);
+
+        const int footer_h = (phase == Phase::kConfirmation)
+                                 ? (use_current_field ? kConfirmFailureFooterH : kConfirmFooterH)
+                                 : 0;
+        total_h = std::min(canvas_h, body_h + footer_h);
+
+        if (draft_scroller && phase == Phase::kConfirmation) {
+            const int editor_h = std::clamp(body_h - 46, 44, 200);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), -1);
+            gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), editor_h);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), editor_h);
+        }
+        ApplyCardMargins();
+        return (card_w != prev_w || total_h != prev_total_h || card_local_x != prev_x || card_local_y != prev_y);
     }
 
-    void Measure(const std::string& value) {
-        if (!display) return;
-        // Match Windows/macOS: measure a single line, snap to 1/3, 2/3, or
-        // full width, and wrap only after the text exceeds the maximum.
-        const int max_text = kMaxLogicalW - kPad;
-        const int one_third = std::max(1, max_text / 3);
-        const int two_thirds = std::max(one_third, (max_text * 2) / 3);
-        int single_w = 0, single_h = 0;
-        MeasurePango(value, 0, single_w, single_h);
-        text_box_w = max_text;
-        if (single_w <= one_third) {
-            text_box_w = one_third;
-        } else if (single_w <= two_thirds) {
-            text_box_w = two_thirds;
+    void ComputeCanvasPlacement(int& out_x, int& out_y) {
+        GdkRectangle mon{};
+        GetPrimaryMonitorGeometry(mon);
+        constexpr int margin_x = 24;
+        constexpr int margin_y = 48;
+        const int max_body_band = std::min(kMaxBodyH, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+
+        int x = mon.x + (mon.width - canvas_w) / 2;
+        int y = mon.y + (mon.height - max_body_band) / 2;
+        switch (position) {
+        case OverlayPosition::kTopLeft:
+            x = mon.x + margin_x;
+            y = mon.y + margin_y;
+            break;
+        case OverlayPosition::kTopRight:
+            x = mon.x + mon.width - canvas_w - margin_x;
+            y = mon.y + margin_y;
+            break;
+        case OverlayPosition::kBottomLeft:
+            x = mon.x + margin_x;
+            y = mon.y + mon.height - canvas_h - margin_y;
+            break;
+        case OverlayPosition::kBottomRight:
+            x = mon.x + mon.width - canvas_w - margin_x;
+            y = mon.y + mon.height - canvas_h - margin_y;
+            break;
+        case OverlayPosition::kCenter:
+        default:
+            break;
         }
-        should_wrap = single_w > max_text;
-        int text_h = single_h;
-        if (should_wrap) {
-            int wrapped_w = 0;
-            MeasurePango(value, text_box_w, wrapped_w, text_h);
-        }
-        card_w = std::clamp(text_box_w + kPad, kMinLogicalW, kMaxLogicalW);
-        card_h = std::clamp(text_h + (show_progress ? 56 : 40), kMinLogicalH, kMaxLogicalH);
-        if (floor_card_w > 0) {
-            card_w = std::max(card_w, floor_card_w);
-            card_h = std::max(card_h, floor_card_h);
-        }
-        floor_card_w = card_w;
-        floor_card_h = card_h;
-        ApplyFixedWindowSize();
+        const int max_x = mon.x + std::max(0, mon.width - canvas_w - margin_x);
+        const int max_y = mon.y + std::max(0, mon.height - canvas_h - margin_y);
+        x = std::clamp(x, mon.x + margin_x, std::max(mon.x + margin_x, max_x));
+        y = std::clamp(y, mon.y + margin_y, std::max(mon.y + margin_y, max_y));
+        have_canvas_anchor = true;
+        out_x = x;
+        out_y = y;
     }
 
-    void Draw() {
-        if (!display || !window || !mapped) return;
-        if (!back_buffer || back_w != win_w || back_h != win_h) {
-            if (back_buffer) cairo_surface_destroy(back_buffer);
-            back_buffer = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, win_w, win_h);
-            back_w = win_w;
-            back_h = win_h;
+    void UpdateInputMaskAndFocus() {
+        if (!window) return;
+        GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window));
+        if (!surface) return;
+
+        const bool interactive = (phase == Phase::kConfirmation);
+        if (interactive) {
+            cairo_rectangle_int_t rect = {card_local_x, card_local_y, card_w, total_h};
+            cairo_region_t* region = cairo_region_create_rectangle(&rect);
+            gdk_surface_set_input_region(surface, region);
+            cairo_region_destroy(region);
+        } else {
+            cairo_region_t* empty = cairo_region_create();
+            gdk_surface_set_input_region(surface, empty);
+            cairo_region_destroy(empty);
         }
-        cairo_surface_t* image = back_buffer;
-        cairo_t* cr = cairo_create(image);
-        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_rgba(cr, 0, 0, 0, 0);
-        cairo_paint(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-        cairo_scale(cr, scale, scale);
-        double card_x = 0;
-        double card_y = 0;
-        CardOrigin(card_x, card_y);
-        const auto theme = ThemeColor(color);
-        RoundRect(cr, card_x + 0.5, card_y + 0.5, card_w - 1.0, card_h - 1.0, 18);
-        cairo_set_source_rgba(cr, theme.r, theme.g, theme.b, theme.a);
-        cairo_fill_preserve(cr);
-        cairo_set_source_rgba(cr, 0, 0, 0, 0.08);
-        cairo_set_line_width(cr, 1);
-        cairo_stroke(cr);
 
-        PangoLayout* layout = pango_cairo_create_layout(cr);
-        pango_layout_set_width(layout, text_box_w * PANGO_SCALE);
-        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-        pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
-        auto* font = pango_font_description_from_string("Sans 18");
-        pango_layout_set_font_description(layout, font);
-        pango_font_description_free(font);
-        pango_layout_set_text(layout, text.c_str(), -1);
-        int text_w = 0, text_h = 0;
-        pango_layout_get_pixel_size(layout, &text_w, &text_h);
-        const double bar_h = show_progress ? 8.0 : 0.0;
-        const double content_h = text_h + (show_progress ? 16.0 + bar_h : 0);
-        const double text_y = card_y + (card_h - content_h) / 2.0;
-        cairo_set_source_rgba(cr, 0, 0, 0, 0.68);
-        cairo_move_to(cr, card_x + 24, text_y);
-        pango_cairo_show_layout(cr, layout);
-        g_object_unref(layout);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        if (!GDK_IS_X11_SURFACE(surface)) return;
+        Display* xdisplay = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+        const Window xid = gdk_x11_surface_get_xid(surface);
+        if (!xdisplay || !xid) return;
 
-        if (show_progress) {
-            const double bar_y = text_y + text_h + 14;
-            const double bar_w = card_w - 48;
-            RoundRect(cr, card_x + 24, bar_y, bar_w, bar_h, 3);
-            cairo_set_source_rgba(cr, 0, 0, 0, 0.10);
-            cairo_fill(cr);
-            RoundRect(cr, card_x + 24, bar_y, bar_w * std::clamp(progress, 0.0, 1.0), bar_h, 3);
-            cairo_set_source_rgba(cr, 0, 0, 0, 0.34);
-            cairo_fill(cr);
+        const int scale = std::max(1, gdk_surface_get_scale_factor(surface));
+        if (interactive) {
+            XRectangle xrect{};
+            xrect.x = static_cast<short>(card_local_x * scale);
+            xrect.y = static_cast<short>(card_local_y * scale);
+            xrect.width = static_cast<unsigned short>(std::max(1, card_w * scale));
+            xrect.height = static_cast<unsigned short>(std::max(1, total_h * scale));
+            XShapeCombineRectangles(xdisplay, xid, ShapeInput, 0, 0, &xrect, 1, ShapeSet, YXBanded);
+        } else {
+            XShapeCombineRectangles(xdisplay, xid, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted);
         }
-        cairo_destroy(cr);
 
-        cairo_surface_t* xlib = cairo_xlib_surface_create(display, window, visual, win_w, win_h);
-        cairo_t* dest = cairo_create(xlib);
-        cairo_set_operator(dest, CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_surface(dest, image, 0, 0);
-        cairo_paint(dest);
-        cairo_destroy(dest);
-        cairo_surface_destroy(xlib);
-        XFlush(display);
+        XWMHints* existing_hints = XGetWMHints(xdisplay, xid);
+        XWMHints wm_hints{};
+        if (existing_hints) {
+            wm_hints = *existing_hints;
+            XFree(existing_hints);
+        }
+        wm_hints.flags |= InputHint;
+        wm_hints.input = interactive ? True : False;
+        XSetWMHints(xdisplay, xid, &wm_hints);
+        XFlush(xdisplay);
+        G_GNUC_END_IGNORE_DEPRECATIONS
     }
 
-    void DrainEvents() {
-        if (!display) return;
-        while (XPending(display)) {
-            XEvent event;
-            XNextEvent(display, &event);
-            if (event.type == Expose) Draw();
+    void ApplyWindowHintsAndPosition() {
+        if (!window) return;
+        GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window));
+        if (!surface) return;
+
+        UpdateInputMaskAndFocus();
+
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        if (!GDK_IS_X11_SURFACE(surface)) return;
+        Display* xdisplay = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+        const Window xid = gdk_x11_surface_get_xid(surface);
+        if (!xdisplay || !xid) return;
+
+        gdk_x11_surface_set_skip_taskbar_hint(surface, TRUE);
+        gdk_x11_surface_set_skip_pager_hint(surface, TRUE);
+        gdk_x11_surface_set_user_time(surface, 0);
+
+        const Atom wm_type = XInternAtom(xdisplay, "_NET_WM_WINDOW_TYPE", False);
+        const Atom type_utility = XInternAtom(xdisplay, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+        XChangeProperty(xdisplay, xid, wm_type, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&type_utility), 1);
+
+        const Atom wm_state = XInternAtom(xdisplay, "_NET_WM_STATE", False);
+        const Atom state_above = XInternAtom(xdisplay, "_NET_WM_STATE_ABOVE", False);
+        const Atom state_sticky = XInternAtom(xdisplay, "_NET_WM_STATE_STICKY", False);
+        const Atom state_skip_taskbar = XInternAtom(xdisplay, "_NET_WM_STATE_SKIP_TASKBAR", False);
+        const Atom state_skip_pager = XInternAtom(xdisplay, "_NET_WM_STATE_SKIP_PAGER", False);
+
+        if (!gtk_widget_get_mapped(window)) {
+            const Atom states[] = {state_above, state_sticky, state_skip_taskbar, state_skip_pager};
+            XChangeProperty(xdisplay, xid, wm_state, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(states), 4);
+        } else {
+            const Window root = DefaultRootWindow(xdisplay);
+            auto send_state = [&](Atom a, Atom b) {
+                XEvent ev{};
+                ev.xclient.type = ClientMessage;
+                ev.xclient.window = xid;
+                ev.xclient.message_type = wm_state;
+                ev.xclient.format = 32;
+                ev.xclient.data.l[0] = 1; // _NET_WM_STATE_ADD
+                ev.xclient.data.l[1] = static_cast<long>(a);
+                ev.xclient.data.l[2] = static_cast<long>(b);
+                ev.xclient.data.l[3] = 2;
+                XSendEvent(xdisplay, root, False,
+                           SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+            };
+            send_state(state_above, state_sticky);
+            send_state(state_skip_taskbar, state_skip_pager);
+        }
+
+        int logical_x = 0, logical_y = 0;
+        ComputeCanvasPlacement(logical_x, logical_y);
+        const int scale = std::max(1, gdk_surface_get_scale_factor(surface));
+        const int px_x = logical_x * scale;
+        const int px_y = logical_y * scale;
+
+        XSizeHints size_hints{};
+        size_hints.flags = USPosition | PPosition;
+        size_hints.x = px_x;
+        size_hints.y = px_y;
+        XSetWMNormalHints(xdisplay, xid, &size_hints);
+        XMoveWindow(xdisplay, xid, px_x, px_y);
+        XFlush(xdisplay);
+        G_GNUC_END_IGNORE_DEPRECATIONS
+    }
+
+    void ScheduleRepositionIdle() {
+        if (reposition_idle) return;
+        reposition_idle = g_idle_add([](gpointer data) -> gboolean {
+            auto* self = static_cast<Impl*>(data);
+            self->reposition_idle = 0;
+            if (self->window && gtk_widget_get_visible(self->window)) {
+                self->ApplyWindowHintsAndPosition();
+            }
+            return G_SOURCE_REMOVE;
+        }, this);
+    }
+
+    void ScrollPreviewToBottom() {
+        if (!preview_scroller) return;
+        if (GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(preview_scroller))) {
+            const double upper = gtk_adjustment_get_upper(vadj);
+            const double page = gtk_adjustment_get_page_size(vadj);
+            gtk_adjustment_set_value(vadj, std::max(0.0, upper - page));
         }
     }
 
-    void ShowText(const std::string& value, bool progress_visible) {
-        if (!OpenDisplay()) return;
+    void ShowNonInteractive(IndicatorMode mode, const std::string& value, const std::string& hint_text,
+                            bool show_output_mode) {
         EnsureWindow();
+        const bool was_visible = gtk_widget_get_visible(window);
+        const bool was_confirmation = (phase == Phase::kConfirmation);
+        phase = (mode == IndicatorMode::kCountdown) ? Phase::kCountdown : Phase::kPreview;
+        indicator_mode = mode;
         text = value.empty() ? "Listening…" : value;
-        show_progress = progress_visible;
-        Measure(text);
-        PlaceWindow();
-        if (!mapped) {
-            XMapRaised(display, window);
-            mapped = true;
+        hint = hint_text;
+        active_output_mode_text = show_output_mode ? output_mode_text : "";
+        use_current_field = false;
+
+        gtk_widget_set_visible(confirm_footer, FALSE);
+        gtk_widget_set_visible(confirm_failure_label, FALSE);
+        gtk_widget_set_visible(draft_scroller, FALSE);
+        gtk_widget_set_visible(preview_scroller, TRUE);
+        gtk_label_set_text(GTK_LABEL(text_label), text.c_str());
+        gtk_label_set_text(GTK_LABEL(hint_label), hint.c_str());
+        gtk_widget_set_visible(hint_label, !hint.empty());
+
+        UpdateHeaderLabels();
+        ComputeDimensions(text, false);
+        ScrollPreviewToBottom();
+
+        if (mode == IndicatorMode::kListening) {
+            StartListeningAnimation();
+        } else {
+            StopListeningAnimation();
+            if (indicator) gtk_widget_queue_draw(indicator);
         }
-        Draw();
+
+        if (!gtk_widget_get_realized(window)) {
+            gtk_widget_realize(window);
+        }
+        if (!was_visible || !have_canvas_anchor) {
+            ApplyWindowHintsAndPosition();
+            if (!was_visible) {
+                gtk_widget_set_visible(window, TRUE);
+            }
+            ScheduleRepositionIdle();
+        } else if (was_confirmation) {
+            UpdateInputMaskAndFocus();
+        }
+    }
+
+    void ShowConfirmation(std::uint64_t id,
+                          const std::string& value,
+                          const ConfirmationShortcuts& next_shortcuts,
+                          std::function<void(std::uint64_t, std::string, bool)> on_send,
+                          std::function<void(std::uint64_t)> on_cancel) {
+        CancelTimers();
+        EnsureWindow();
+        const bool was_visible = gtk_widget_get_visible(window);
+        const bool keep_body = (phase == Phase::kCountdown && was_visible);
+        if (phase != Phase::kCountdown) {
+            countdown_progress = 1.0;
+        }
+        phase = Phase::kConfirmation;
+        indicator_mode = IndicatorMode::kPaused;
+        StopListeningAnimation();
+
+        confirmation_id = id;
+        shortcuts = next_shortcuts;
+        use_current_field = false;
+        on_confirm_send = std::move(on_send);
+        on_confirm_cancel = std::move(on_cancel);
+        text = value;
+        hint.clear();
+        active_output_mode_text.clear();
+
+        auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft_editor));
+        gtk_text_buffer_set_text(buffer, value.c_str(), -1);
+        GtkTextIter start;
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        gtk_text_buffer_place_cursor(buffer, &start);
+
+        gtk_widget_set_visible(preview_scroller, FALSE);
+        gtk_widget_set_visible(hint_label, FALSE);
+        gtk_widget_set_visible(draft_scroller, TRUE);
+        gtk_widget_set_visible(confirm_failure_label, FALSE);
+        gtk_widget_set_visible(confirm_footer, TRUE);
+
+        UpdateHeaderLabels();
+        UpdateConfirmButtons();
+        ComputeDimensions(value, keep_body);
+        if (indicator) gtk_widget_queue_draw(indicator);
+
+        if (!gtk_widget_get_realized(window)) {
+            gtk_widget_realize(window);
+        }
+        if (!was_visible || !have_canvas_anchor) {
+            ApplyWindowHintsAndPosition();
+            if (!was_visible) {
+                gtk_widget_set_visible(window, TRUE);
+            }
+            ScheduleRepositionIdle();
+        } else {
+            UpdateInputMaskAndFocus();
+        }
     }
 
     void HideWindow() {
         CancelTimers();
+        StopListeningAnimation();
         ResetGeometry();
-        if (display && window && mapped) {
-            XUnmapWindow(display, window);
-            XFlush(display);
-            mapped = false;
+        phase = Phase::kPreview;
+        use_current_field = false;
+        if (window) {
+            suppress_close_cancel = true;
+            gtk_widget_set_visible(window, FALSE);
+            suppress_close_cancel = false;
         }
     }
 
@@ -388,6 +1026,10 @@ struct OverlayWindow::Impl {
         if (hide_timeout) {
             g_source_remove(hide_timeout);
             hide_timeout = 0;
+        }
+        if (countdown_tick_id) {
+            if (indicator) gtk_widget_remove_tick_callback(indicator, countdown_tick_id);
+            countdown_tick_id = 0;
         }
         if (countdown_source) {
             g_source_remove(countdown_source);
@@ -397,35 +1039,52 @@ struct OverlayWindow::Impl {
             g_source_remove(partial_source);
             partial_source = 0;
         }
+        if (reposition_idle) {
+            g_source_remove(reposition_idle);
+            reposition_idle = 0;
+        }
         pending_partial.clear();
     }
 
     void Shutdown() {
         CancelTimers();
-        if (x11_watch) {
-            g_source_remove(x11_watch);
-            x11_watch = 0;
+        StopListeningAnimation();
+        if (window) {
+            suppress_close_cancel = true;
+            gtk_window_destroy(GTK_WINDOW(window));
+            window = nullptr;
+            canvas_scroller = nullptr;
+            canvas_box = nullptr;
+            card = nullptr;
+            header_box = nullptr;
+            device_status_label = nullptr;
+            output_mode_label = nullptr;
+            body_box = nullptr;
+            indicator = nullptr;
+            text_box = nullptr;
+            preview_scroller = nullptr;
+            text_label = nullptr;
+            hint_label = nullptr;
+            draft_scroller = nullptr;
+            draft_editor = nullptr;
+            confirm_footer = nullptr;
+            confirm_failure_label = nullptr;
+            confirm_cancel_button = nullptr;
+            confirm_send_button = nullptr;
         }
-        if (back_buffer) {
-            cairo_surface_destroy(back_buffer);
-            back_buffer = nullptr;
-        }
-        if (display && window) {
-            XDestroyWindow(display, window);
-            window = 0;
-        }
-        if (display && colormap) {
-            XFreeColormap(display, colormap);
-            colormap = 0;
-        }
-        if (display) {
-            XCloseDisplay(display);
-            display = nullptr;
+        if (css_provider) {
+            if (auto* gdk_display = gdk_display_get_default()) {
+                gtk_style_context_remove_provider_for_display(gdk_display, GTK_STYLE_PROVIDER(css_provider));
+            }
+            g_object_unref(css_provider);
+            css_provider = nullptr;
         }
     }
 };
 
-OverlayWindow::OverlayWindow(GtkApplication*) : impl_(std::make_unique<Impl>()) {}
+OverlayWindow::OverlayWindow(GtkApplication* application) : impl_(std::make_unique<Impl>()) {
+    impl_->application = application;
+}
 
 OverlayWindow::~OverlayWindow() {
     impl_->Shutdown();
@@ -433,21 +1092,41 @@ OverlayWindow::~OverlayWindow() {
 
 void OverlayWindow::SetThemeColor(OverlayThemeColor color) {
     impl_->color = color;
-    if (impl_->mapped) impl_->Draw();
+    impl_->UpdateThemeCss();
 }
 
 void OverlayWindow::SetPosition(OverlayPosition position) {
     impl_->position = position;
-    if (impl_->mapped) {
-        impl_->PlaceWindow();
-        impl_->Draw();
+    impl_->have_canvas_anchor = false;
+    impl_->have_card_anchor = false;
+    if (impl_->window && gtk_widget_get_visible(impl_->window) && impl_->phase != Impl::Phase::kConfirmation) {
+        impl_->ApplyCardMargins();
+        impl_->ApplyWindowHintsAndPosition();
+    }
+}
+
+void OverlayWindow::SetDeviceStatus(std::string device_id, std::optional<int> battery_percent) {
+    if (impl_->device_id == device_id && impl_->battery_percent == battery_percent) return;
+    impl_->device_id = std::move(device_id);
+    impl_->battery_percent = battery_percent;
+    impl_->UpdateHeaderLabels();
+}
+
+void OverlayWindow::SetOutputMode(std::string mode_text) {
+    impl_->output_mode_text = std::move(mode_text);
+    if (impl_->window && gtk_widget_get_visible(impl_->window) &&
+        impl_->phase == Impl::Phase::kPreview &&
+        impl_->indicator_mode == Impl::IndicatorMode::kListening) {
+        impl_->active_output_mode_text = impl_->output_mode_text;
+        impl_->UpdateHeaderLabels();
     }
 }
 
 void OverlayWindow::ShowListening() {
     impl_->CancelTimers();
     impl_->ResetGeometry();
-    impl_->ShowText("Listening…", false);
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kListening, "Listening…", "", true);
+    impl_->listening_since_us = g_get_monotonic_time();
 }
 
 void OverlayWindow::ShowPartial(const std::string& text) {
@@ -456,7 +1135,7 @@ void OverlayWindow::ShowPartial(const std::string& text) {
     impl_->partial_source = g_timeout_add(100, [](gpointer data) -> gboolean {
         auto* self = static_cast<OverlayWindow::Impl*>(data);
         self->partial_source = 0;
-        self->ShowText(self->pending_partial, false);
+        self->ShowNonInteractive(Impl::IndicatorMode::kListening, self->pending_partial, "", true);
         return G_SOURCE_REMOVE;
     }, impl_.get());
 }
@@ -466,47 +1145,99 @@ void OverlayWindow::ShowFinalCountdown(const std::string& text,
                                        std::function<void()> on_complete) {
     impl_->CancelTimers();
     impl_->on_complete = std::move(on_complete);
-    impl_->progress = 1.0;
-    impl_->ShowText(text.empty() ? "No speech" : text, true);
+    impl_->countdown_progress = 1.0;
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kCountdown,
+                              text.empty() ? "No speech" : text, "", false);
     if (duration_ms <= 0) {
         auto complete = std::move(impl_->on_complete);
         impl_->HideWindow();
         if (complete) complete();
         return;
     }
-    const int ticks = std::max(1, duration_ms / 50);
-    struct CountdownState {
-        Impl* self;
-        int left;
-        int total;
-    };
-    auto* state = new CountdownState{impl_.get(), ticks, ticks};
-    impl_->countdown_source = g_timeout_add(50, [](gpointer data) -> gboolean {
-        auto* countdown = static_cast<CountdownState*>(data);
-        --countdown->left;
-        countdown->self->progress = std::max(0.0, countdown->left / static_cast<double>(countdown->total));
-        countdown->self->Draw();
-        if (countdown->left <= 0) {
-            countdown->self->countdown_source = 0;
-            auto complete = std::move(countdown->self->on_complete);
-            countdown->self->HideWindow();
-            delete countdown;
-            if (complete) complete();
+    impl_->countdown_start_us = g_get_monotonic_time();
+    impl_->countdown_duration_us = static_cast<gint64>(duration_ms) * 1000;
+    if (impl_->indicator) {
+        impl_->countdown_tick_id = gtk_widget_add_tick_callback(
+            impl_->indicator,
+            [](GtkWidget* w, GdkFrameClock*, gpointer data) -> gboolean {
+                auto* self = static_cast<Impl*>(data);
+                const gint64 elapsed = g_get_monotonic_time() - self->countdown_start_us;
+                const double frac = 1.0 - (static_cast<double>(elapsed) /
+                                           static_cast<double>(self->countdown_duration_us));
+                self->countdown_progress = std::clamp(frac, 0.0, 1.0);
+                gtk_widget_queue_draw(w);
+                if (elapsed >= self->countdown_duration_us) {
+                    self->countdown_tick_id = 0;
+                    return G_SOURCE_REMOVE;
+                }
+                return G_SOURCE_CONTINUE;
+            },
+            impl_.get(), nullptr);
+    }
+    impl_->countdown_source = g_timeout_add(
+        static_cast<guint>(duration_ms),
+        [](gpointer data) -> gboolean {
+            auto* self = static_cast<Impl*>(data);
+            self->countdown_source = 0;
+            self->FinishCountdown();
             return G_SOURCE_REMOVE;
-        }
-        return G_SOURCE_CONTINUE;
-    }, state);
+        },
+        impl_.get());
 }
 
 void OverlayWindow::ShowPausedFinal(const std::string& text) {
+    ShowPausedConfirmation(0, text, {}, {}, {});
+}
+
+void OverlayWindow::ShowPausedConfirmation(
+    std::uint64_t confirmation_id,
+    const std::string& text,
+    const ConfirmationShortcuts& shortcuts,
+    std::function<void(std::uint64_t, std::string, bool)> on_send,
+    std::function<void(std::uint64_t)> on_cancel) {
+    impl_->ShowConfirmation(confirmation_id, text, shortcuts, std::move(on_send), std::move(on_cancel));
+}
+
+void OverlayWindow::UpdateConfirmationShortcuts(const ConfirmationShortcuts& shortcuts) {
+    if (impl_->shortcuts == shortcuts) return;
+    impl_->shortcuts = shortcuts;
+    impl_->UpdateConfirmButtons();
+}
+
+void OverlayWindow::ShowConfirmationSendFailure() {
+    if (impl_->phase != Impl::Phase::kConfirmation) return;
+    impl_->use_current_field = true;
+    if (impl_->confirm_failure_label) {
+        gtk_widget_set_visible(impl_->confirm_failure_label, TRUE);
+    }
+    impl_->UpdateConfirmButtons();
+    impl_->ComputeDimensions(impl_->text, true);
+    impl_->UpdateInputMaskAndFocus();
+}
+
+std::optional<std::string> OverlayWindow::CurrentConfirmationDraft() const {
+    if (impl_->phase != Impl::Phase::kConfirmation) return std::nullopt;
+    return impl_->CurrentDraftText();
+}
+
+void OverlayWindow::ShowOutputModeToast(const std::string& text) {
     impl_->CancelTimers();
-    impl_->ShowText((text.empty() ? "No speech" : text) + "\nFront: Send    Side: Cancel", false);
+    impl_->ResetGeometry();
+    impl_->countdown_progress = 1.0;
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kPaused, text, "", false);
+    impl_->hide_timeout = g_timeout_add(1500, [](gpointer data) -> gboolean {
+        auto* self = static_cast<Impl*>(data);
+        self->hide_timeout = 0;
+        self->HideWindow();
+        return G_SOURCE_REMOVE;
+    }, impl_.get());
 }
 
 void OverlayWindow::ShowError(const std::string& text, std::function<void()> on_complete) {
     impl_->CancelTimers();
     impl_->on_complete = std::move(on_complete);
-    impl_->ShowText(text.empty() ? "Unknown ASR error" : text, false);
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kError,
+                              text.empty() ? "Unknown ASR error" : text, "ASR Error", false);
     impl_->hide_timeout = g_timeout_add(2000, [](gpointer data) -> gboolean {
         auto* self = static_cast<Impl*>(data);
         self->hide_timeout = 0;
@@ -519,7 +1250,26 @@ void OverlayWindow::ShowError(const std::string& text, std::function<void()> on_
 
 void OverlayWindow::ShowMessage(const std::string& text) {
     impl_->CancelTimers();
-    impl_->ShowText(text, false);
+    impl_->countdown_progress = 1.0;
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kPaused, text, "", false);
+}
+
+void OverlayWindow::HideShortRecording() {
+    // START and END may be dispatched in the same GTK frame.
+    const auto remaining_us = impl_->listening_since_us + 120000 - g_get_monotonic_time();
+    if (remaining_us <= 0 || !impl_->window || !gtk_widget_get_visible(impl_->window) ||
+        impl_->indicator_mode != Impl::IndicatorMode::kListening) {
+        impl_->HideWindow();
+        return;
+    }
+    if (impl_->hide_timeout) g_source_remove(impl_->hide_timeout);
+    impl_->hide_timeout = g_timeout_add(static_cast<guint>((remaining_us + 999) / 1000),
+        [](gpointer data) -> gboolean {
+            auto* self = static_cast<Impl*>(data);
+            self->hide_timeout = 0;
+            self->HideWindow();
+            return G_SOURCE_REMOVE;
+        }, impl_.get());
 }
 
 void OverlayWindow::Hide(std::function<void()> on_hidden) {

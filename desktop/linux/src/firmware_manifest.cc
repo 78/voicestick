@@ -47,7 +47,9 @@ std::optional<ParsedVersion> ParseVersion(std::string_view text) {
         if (part.empty()) return std::nullopt;
         int value = 0;
         auto result = std::from_chars(part.data(), part.data() + part.size(), value);
-        if (result.ec != std::errc() || result.ptr != part.data() + part.size()) return std::nullopt;
+        if (result.ec != std::errc() || result.ptr != part.data() + part.size() || value < 0) {
+            return std::nullopt;
+        }
         version.numbers.push_back(value);
         if (dot == std::string::npos) break;
         start = dot + 1;
@@ -95,6 +97,9 @@ std::string FirmwareManifestClient::ManifestUrlForHardware(std::string_view hard
     if (normalized == "sticks3") return DefaultManifestUrl();
     if (normalized == "voicestickc3") {
         return "https://78.github.io/voicestick/firmwares/voicestick_c3/latest/manifest.json";
+    }
+    if (normalized == "voicesticksf32") {
+        return "https://78.github.io/voicestick/firmwares/voicestick_sf32/latest/manifest.json";
     }
     if (normalized == "magiclick2p5") {
         return "https://78.github.io/voicestick/firmwares/magiclick_2p5/latest/manifest.json";

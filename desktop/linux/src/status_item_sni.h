@@ -4,6 +4,7 @@
 #include "voice_stick_coordinator.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@ public:
         std::string id;
         std::string name;
         bool connected = false;
+        std::optional<DeviceBatteryStatus> battery;
         OverlayThemeColor theme = OverlayThemeColor::kWhite;
         OverlayPosition position = OverlayPosition::kCenter;
         OutputProfile output;
@@ -35,17 +37,20 @@ public:
     std::function<void()> on_restore;
     std::function<void()> on_pair;
     std::function<void()> on_preferences;
+    std::function<void()> on_open_games;
     std::function<void()> on_website;
     std::function<void()> on_quit;
     std::function<void(std::string)> on_forget;
     std::function<void(std::string)> on_update_firmware;
+    std::function<void(std::string)> on_check_firmware;
     std::function<void(OutputTarget)> on_output_target;
     std::function<void(bool)> on_auto_enter;
     std::function<void(InteractionMode)> on_interaction;
     std::function<void(int)> on_countdown;
     std::function<void(std::string, OverlayThemeColor)> on_theme;
     std::function<void(std::string, OverlayPosition)> on_position;
-    std::function<void(std::string, TextTransform, std::string)> on_translation;
+    std::function<void(std::string, TextTransform)> on_text_transform;
+    std::function<void(std::string, std::string)> on_translation_language;
 
     struct Impl;
 

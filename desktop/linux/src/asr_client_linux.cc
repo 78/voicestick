@@ -1,12 +1,14 @@
 #include "asr_client_linux.h"
 
 #include "asr_protocol.h"
+#include "cJSON.h"
 #include "http_client_linux.h"
 #include "log.h"
 #include "ui_dispatch.h"
 
 #include <libsoup/soup.h>
 
+#include <memory>
 #include <random>
 
 namespace voicestick {
@@ -24,6 +26,7 @@ std::string WebsocketHttpUrl(std::string url) {
 AsrClientLinux::AsrClientLinux(AppConfig config) : config_(std::move(config)) {}
 
 AsrClientLinux::~AsrClientLinux() {
+    alive_->store(false);
     Cancel();
     stop_ = true;
     if (worker_.joinable()) worker_.join();
@@ -55,12 +58,14 @@ bool AsrClientLinux::Start(AsrSessionOptions options) {
     }
     session_options_ = std::move(options);
     if (session_options_.hotwords.empty()) session_options_.hotwords = config_.asr_hotwords;
+    std::uint64_t generation = 0;
     {
         std::lock_guard lock(mutex_);
         if (session_active_) {
             last_start_error_ = "ASR session already active";
             return false;
         }
+        generation = active_generation_->fetch_add(1) + 1;
         current_session_id_ = GenerateSessionId();
         latest_transcript_.clear();
         emitted_segment_keys_.clear();
@@ -69,7 +74,7 @@ bool AsrClientLinux::Start(AsrSessionOptions options) {
         stop_ = false;
     }
     if (worker_.joinable()) worker_.join();
-    worker_ = std::thread([this] { RunLoop(); });
+    worker_ = std::thread([this, generation] { RunLoop(generation); });
     return true;
 }
 
@@ -80,24 +85,37 @@ void AsrClientLinux::SendOggOpusChunk(std::span<const std::uint8_t> data, bool i
 
 void AsrClientLinux::Cancel() {
     std::lock_guard lock(mutex_);
+    active_generation_->fetch_add(1);
     queued_.clear();
+    latest_transcript_.clear();
     session_active_ = false;
     stop_ = true;
 }
 
-void AsrClientLinux::Fail(const std::string& message) {
+void AsrClientLinux::Fail(const std::string& message, std::uint64_t generation) {
     SetLastStartError(message);
+    std::string partial;
     {
         std::lock_guard lock(mutex_);
+        if (!session_active_ || active_generation_->load() != generation) {
+            return;
+        }
+        partial = latest_transcript_;
+        latest_transcript_.clear();
         session_active_ = false;
         stop_ = true;
     }
     if (on_error) {
-        RunOnUiThread([this, message] { if (on_error) on_error(message); });
+        auto alive = alive_;
+        auto active_gen = active_generation_;
+        RunOnUiThread([this, alive, active_gen, generation, message, partial] {
+            if (!alive->load() || active_gen->load() != generation) return;
+            if (on_error) on_error(message, partial);
+        });
     }
 }
 
-void AsrClientLinux::RunLoop() {
+void AsrClientLinux::RunLoop(std::uint64_t generation) {
     auto* context = g_main_context_new();
     g_main_context_push_thread_default(context);
     auto* loop = g_main_loop_new(context, FALSE);
@@ -106,7 +124,7 @@ void AsrClientLinux::RunLoop() {
     SoupSession* session = soup_session_new_with_options("timeout", 15, "user-agent", "VoiceStick/Linux", nullptr);
     SoupMessage* message = soup_message_new(SOUP_METHOD_GET, url.c_str());
     if (!message) {
-        Fail("Invalid ASR URL");
+        Fail("Invalid ASR URL", generation);
         g_object_unref(session);
         g_main_loop_unref(loop);
         g_main_context_pop_thread_default(context);
@@ -115,23 +133,77 @@ void AsrClientLinux::RunLoop() {
     }
     auto* headers = soup_message_get_request_headers(message);
     soup_message_headers_replace(headers, "X-Api-Key", config_.ActiveApiKey().c_str());
+    soup_message_headers_replace(headers, "X-Api-Resource-Id", config_.resource_id.c_str());
     soup_message_headers_replace(headers, "X-Api-Request-Id", GenerateSessionId().c_str());
     soup_message_headers_replace(headers, "X-Api-Sequence", "-1");
     if (config_.asr_provider == AsrProvider::kVoiceStickCloud) {
+        soup_message_headers_replace(headers, "X-VoiceStick-Text", "1");
         if (!config_.paired_device_ids.empty()) {
             soup_message_headers_replace(headers, "X-Device-Id", config_.paired_device_ids.front().c_str());
         }
-    } else {
-        soup_message_headers_replace(headers, "X-Api-Resource-Id", config_.resource_id.c_str());
     }
 
     struct LoopState {
         AsrClientLinux* self;
         GMainLoop* loop;
+        std::uint64_t generation;
         SoupWebsocketConnection* socket = nullptr;
         bool started = false;
         bool finishing = false;
-    } state{this, loop};
+        bool cloud_supports_text = false;
+        bool cloud_text_requested = false;
+        bool waiting_for_cloud_text = false;
+        std::string cloud_raw_text;
+        guint cloud_text_timeout = 0;
+
+        void ClearCloudTextTimeout() {
+            if (cloud_text_timeout) {
+                g_source_remove(cloud_text_timeout);
+                cloud_text_timeout = 0;
+            }
+        }
+
+        void FinishCloudText(const std::optional<std::string>& text, const std::string& error_msg) {
+            if (!waiting_for_cloud_text) return;
+            waiting_for_cloud_text = false;
+            ClearCloudTextTimeout();
+            const std::string raw = cloud_raw_text;
+            const bool is_refine = self->session_options_.cloud_text_profile.has_value() &&
+                                   self->session_options_.cloud_text_profile->transform == TextTransform::kPolish;
+            {
+                std::lock_guard lock(self->mutex_);
+                self->latest_transcript_.clear();
+                self->session_active_ = false;
+            }
+            auto alive = self->alive_;
+            auto active_gen = self->active_generation_;
+            const auto gen = generation;
+            if (text.has_value() && (!text->empty() || raw.empty())) {
+                if (self->on_final) {
+                    RunOnUiThread([self = self, alive, active_gen, gen, val = *text] {
+                        if (!alive->load() || active_gen->load() != gen) return;
+                        if (self->on_final) self->on_final(AsrFinalResult{val, true});
+                    });
+                }
+            } else if (is_refine) {
+                if (self->on_final) {
+                    RunOnUiThread([self = self, alive, active_gen, gen, raw] {
+                        if (!alive->load() || active_gen->load() != gen) return;
+                        if (self->on_final) self->on_final(AsrFinalResult{raw, true});
+                    });
+                }
+            } else {
+                const std::string msg = error_msg.empty() ? "VoiceStick Cloud translation failed." : error_msg;
+                if (self->on_error) {
+                    RunOnUiThread([self = self, alive, active_gen, gen, msg] {
+                        if (!alive->load() || active_gen->load() != gen) return;
+                        if (self->on_error) self->on_error(msg, "");
+                    });
+                }
+            }
+            g_main_loop_quit(loop);
+        }
+    } state{this, loop, generation};
 
     soup_session_websocket_connect_async(
         session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, nullptr,
@@ -140,18 +212,54 @@ void AsrClientLinux::RunLoop() {
             GError* error = nullptr;
             state->socket = soup_session_websocket_connect_finish(SOUP_SESSION(source), result, &error);
             if (!state->socket) {
-                state->self->Fail(error && error->message ? error->message : "ASR WebSocket failed");
+                state->self->Fail(error && error->message ? error->message : "ASR WebSocket failed",
+                                  state->generation);
                 if (error) g_error_free(error);
                 g_main_loop_quit(state->loop);
                 return;
             }
             soup_websocket_connection_set_keepalive_interval(state->socket, 15);
-            g_signal_connect(state->socket, "message", G_CALLBACK(+[](SoupWebsocketConnection*,
-                                                                      gint type,
-                                                                      GBytes* bytes,
-                                                                      gpointer user) {
-                if (type != SOUP_WEBSOCKET_DATA_BINARY) return;
+            g_signal_connect(state->socket, "message",
+                             reinterpret_cast<GCallback>(+[](SoupWebsocketConnection*,
+                                                             gint type,
+                                                             GBytes* bytes,
+                                                             gpointer user) {
                 auto* state = static_cast<LoopState*>(user);
+                if (type == SOUP_WEBSOCKET_DATA_TEXT) {
+                    gsize size = 0;
+                    const auto* raw = static_cast<const char*>(g_bytes_get_data(bytes, &size));
+                    if (!raw || size == 0) return;
+                    auto* root = cJSON_ParseWithLength(raw, size);
+                    if (!root) return;
+                    auto cleanup = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>(root, cJSON_Delete);
+                    auto* msg_type = cJSON_GetObjectItemCaseSensitive(root, "type");
+                    if (!cJSON_IsString(msg_type) || !msg_type->valuestring) return;
+                    const std::string_view kind(msg_type->valuestring);
+                    if (kind == "voicestick.text.ready") {
+                        state->cloud_supports_text = true;
+                    } else if (kind == "voicestick.text.result" && state->waiting_for_cloud_text) {
+                        auto* sid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+                        std::string expected_sid;
+                        {
+                            std::lock_guard lock(state->self->mutex_);
+                            expected_sid = state->self->current_session_id_;
+                        }
+                        if (!cJSON_IsString(sid) || !sid->valuestring || expected_sid != sid->valuestring) {
+                            return;
+                        }
+                        auto* text_item = cJSON_GetObjectItemCaseSensitive(root, "text");
+                        auto* err_item = cJSON_GetObjectItemCaseSensitive(root, "error");
+                        std::optional<std::string> text_val;
+                        if (cJSON_IsString(text_item) && text_item->valuestring) {
+                            text_val = text_item->valuestring;
+                        }
+                        std::string err_val =
+                            (cJSON_IsString(err_item) && err_item->valuestring) ? err_item->valuestring : "";
+                        state->FinishCloudText(text_val, err_val);
+                    }
+                    return;
+                }
+                if (type != SOUP_WEBSOCKET_DATA_BINARY) return;
                 gsize size = 0;
                 const auto* data = static_cast<const std::uint8_t*>(g_bytes_get_data(bytes, &size));
                 if (!data || size < 4) return;
@@ -159,13 +267,24 @@ void AsrClientLinux::RunLoop() {
                 if (!event) {
                     auto response = AsrProtocol::ParseResponse(std::span(data, size));
                     if (response && response->is_error) {
-                        if (response->upgrade_url && state->self->on_upgrade_url) {
-                            RunOnUiThread([self = state->self, url = *response->upgrade_url,
-                                           text = response->text] {
+                        const auto upgrade_url = response->upgrade_url;
+                        const auto error_text = response->text;
+                        if (state->waiting_for_cloud_text) {
+                            state->FinishCloudText(std::nullopt, error_text);
+                            return;
+                        }
+                        state->self->Fail(error_text, state->generation);
+                        if (upgrade_url && state->self->on_upgrade_url) {
+                            auto alive = state->self->alive_;
+                            auto active_gen = state->self->active_generation_;
+                            const auto gen = state->generation;
+                            RunOnUiThread([self = state->self, alive, active_gen, gen,
+                                           url = *upgrade_url, text = error_text] {
+                                if (!alive->load() || active_gen->load() != gen) return;
                                 if (self->on_upgrade_url) self->on_upgrade_url(url, text);
                             });
                         }
-                        state->self->Fail(response->text);
+                        g_main_loop_quit(state->loop);
                     }
                     return;
                 }
@@ -176,8 +295,13 @@ void AsrClientLinux::RunLoop() {
                         std::lock_guard lock(state->self->mutex_);
                         session_id = state->self->current_session_id_;
                     }
+                    state->cloud_text_requested =
+                        state->cloud_supports_text &&
+                        state->self->session_options_.cloud_text_profile.has_value() &&
+                        state->self->session_options_.cloud_text_profile->transform != TextTransform::kOriginal;
                     auto frame = AsrProtocol::MakeStartSessionFrame(
-                        state->self->config_, session_id, state->self->session_options_);
+                        state->self->config_, session_id, state->self->session_options_,
+                        state->cloud_text_requested);
                     soup_websocket_connection_send_binary(state->socket, frame.data(), frame.size());
                     break;
                 }
@@ -194,14 +318,19 @@ void AsrClientLinux::RunLoop() {
                         segments = AsrProtocol::ExtractNewDefiniteSegments(
                             event->payload_text, &state->self->emitted_segment_keys_);
                     }
+                    auto alive = state->self->alive_;
+                    auto active_gen = state->self->active_generation_;
+                    const auto gen = state->generation;
                     if (!transcript.empty() && state->self->on_partial) {
-                        RunOnUiThread([self = state->self, transcript] {
+                        RunOnUiThread([self = state->self, alive, active_gen, gen, transcript] {
+                            if (!alive->load() || active_gen->load() != gen) return;
                             if (self->on_partial) self->on_partial(transcript);
                         });
                     }
                     for (const auto& segment : segments) {
                         if (state->self->on_segment) {
-                            RunOnUiThread([self = state->self, segment] {
+                            RunOnUiThread([self = state->self, alive, active_gen, gen, segment] {
+                                if (!alive->load() || active_gen->load() != gen) return;
                                 if (self->on_segment) self->on_segment(segment);
                             });
                         }
@@ -209,25 +338,73 @@ void AsrClientLinux::RunLoop() {
                     break;
                 }
                 case AsrEvent::kSessionFinished: {
+                    if (state->waiting_for_cloud_text) break;
                     std::string final_text;
                     {
                         std::lock_guard lock(state->self->mutex_);
                         final_text = AsrProtocol::ExtractTranscript(event->payload_text);
                         if (final_text.empty()) final_text = state->self->latest_transcript_;
+                    }
+                    if (state->cloud_text_requested && !TrimCopy(final_text).empty()) {
+                        state->waiting_for_cloud_text = true;
+                        state->cloud_raw_text = final_text;
+                        if (state->self->on_partial) {
+                            auto alive = state->self->alive_;
+                            auto active_gen = state->self->active_generation_;
+                            const auto gen = state->generation;
+                            RunOnUiThread([self = state->self, alive, active_gen, gen, final_text] {
+                                if (!alive->load() || active_gen->load() != gen) return;
+                                if (self->on_partial) self->on_partial(final_text);
+                            });
+                        }
+                        state->ClearCloudTextTimeout();
+                        state->cloud_text_timeout = g_timeout_add_seconds(
+                            8,
+                            [](gpointer data) -> gboolean {
+                                auto* state = static_cast<LoopState*>(data);
+                                state->cloud_text_timeout = 0;
+                                state->FinishCloudText(std::nullopt,
+                                                       "VoiceStick Cloud text processing timed out.");
+                                return G_SOURCE_REMOVE;
+                            },
+                            state);
+                        break;
+                    }
+                    {
+                        std::lock_guard lock(state->self->mutex_);
+                        state->self->latest_transcript_.clear();
                         state->self->session_active_ = false;
                     }
                     if (state->self->on_final) {
-                        RunOnUiThread([self = state->self, final_text] {
-                            if (self->on_final) self->on_final(final_text);
+                        auto alive = state->self->alive_;
+                        auto active_gen = state->self->active_generation_;
+                        const auto gen = state->generation;
+                        RunOnUiThread([self = state->self, alive, active_gen, gen, final_text] {
+                            if (!alive->load() || active_gen->load() != gen) return;
+                            if (self->on_final) self->on_final(AsrFinalResult{final_text, false});
                         });
                     }
                     g_main_loop_quit(state->loop);
                     break;
                 }
+                case AsrEvent::kConnectionFinished:
+                    if (state->waiting_for_cloud_text) {
+                        state->FinishCloudText(std::nullopt, "ASR connection closed");
+                    } else {
+                        state->self->Fail("ASR connection closed", state->generation);
+                        g_main_loop_quit(state->loop);
+                    }
+                    break;
                 case AsrEvent::kConnectionFailed:
                 case AsrEvent::kSessionCanceled:
-                    state->self->Fail(event->payload_text.empty() ? "ASR failed" : event->payload_text);
-                    g_main_loop_quit(state->loop);
+                    if (state->waiting_for_cloud_text) {
+                        state->FinishCloudText(std::nullopt,
+                                               event->payload_text.empty() ? "ASR failed" : event->payload_text);
+                    } else {
+                        state->self->Fail(event->payload_text.empty() ? "ASR failed" : event->payload_text,
+                                          state->generation);
+                        g_main_loop_quit(state->loop);
+                    }
                     break;
                 default:
                     break;
@@ -235,7 +412,12 @@ void AsrClientLinux::RunLoop() {
             }), state);
             g_signal_connect(state->socket, "closed", G_CALLBACK(+[](SoupWebsocketConnection*, gpointer user) {
                 auto* state = static_cast<LoopState*>(user);
-                g_main_loop_quit(state->loop);
+                if (state->waiting_for_cloud_text) {
+                    state->FinishCloudText(std::nullopt, "ASR connection closed");
+                } else {
+                    state->self->Fail("ASR connection closed", state->generation);
+                    g_main_loop_quit(state->loop);
+                }
             }), state);
 
             auto start = AsrProtocol::MakeStartConnectionFrame(state->self->config_,
@@ -272,6 +454,7 @@ void AsrClientLinux::RunLoop() {
     }, &state);
 
     g_main_loop_run(loop);
+    state.ClearCloudTextTimeout();
     g_source_remove(flush);
     if (state.socket) {
         soup_websocket_connection_close(state.socket, SOUP_WEBSOCKET_CLOSE_NORMAL, nullptr);

@@ -13,6 +13,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(SOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
+pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 pkg_check_modules(ATSPI REQUIRED IMPORTED_TARGET atspi-2)
 pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
@@ -31,6 +32,7 @@ add_library(voicestick_core
     src/firmware_manifest.cc
     src/http_client_linux.cc
     src/llm_translation_client.cc
+    src/motion_input.cc
     third_party/cjson/cJSON.c
     src/log.cc
     src/ogg_crc.cc
@@ -50,8 +52,11 @@ add_executable(VoiceStickApp
     src/status_item_sni.cc
     src/ui_dispatch.cc
     src/asr_client_linux.cc
+    src/opus_pcm_decoder.cc
+    src/openai_realtime_asr_client_linux.cc
     src/ble_central_bluez.cc
     src/input_injector_linux.cc
+    src/motion_web_bridge_linux.cc
     src/voice_stick_cloud_api_linux.cc
     src/overlay_window.cc
     src/subtitle_window.cc
@@ -59,6 +64,7 @@ add_executable(VoiceStickApp
     src/onboarding_dialog.cc
     src/preferences_window.cc
     src/firmware_update_dialog.cc
+    src/firmware_requirement_dialog.cc
 )
 
 target_include_directories(VoiceStickApp PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
@@ -67,6 +73,7 @@ target_link_libraries(VoiceStickApp PRIVATE
     voicestick_core
     PkgConfig::GTK4
     PkgConfig::ADWAITA
+    PkgConfig::OPUS
     PkgConfig::GIO
     PkgConfig::ATSPI
     PkgConfig::X11
