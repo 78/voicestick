@@ -447,7 +447,7 @@ bool OverlayWindow::CreateConfirmationControls() {
             SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(action_font_), FALSE);
         }
         SendMessageW(draft_edit_, EM_EXLIMITTEXT, 0, 0x7ffffffe);
-        SendMessageW(draft_edit_, EM_SETEVENTMASK, 0, ENM_CHANGE);
+        SendMessageW(draft_edit_, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_REQUESTRESIZE);
         return true;
     }
     for (auto* control : {&draft_edit_, &confirmation_status_, &cancel_button_, &send_button_}) {
@@ -513,14 +513,11 @@ void OverlayWindow::LayoutConfirmationControls() {
     SetConfirmationFonts();
     const int shadow = Dp(kShadowPadding);
     const int body_width = target_window_width_ - shadow * 2;
-    const int body_height = target_window_height_ - shadow * 2;
+    const int preview_height = target_window_height_ - shadow * 2;
     const int footer = Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
-    const int height = body_height + footer;
     const int text_left = Dp(kHorizontalPadding) + Dp(kIndicatorSize) + Dp(kContentSpacing);
-    const int top_inset = std::max(Dp(kVerticalPadding), (body_height - body_text_height_) / 2);
-    const int control_top = std::min(top_inset, body_height - Dp(kVerticalPadding) - Dp(kTextFontSize));
+    const int vertical_padding = Dp(kVerticalPadding);
     const int button_height = Dp(38);
-    const int button_top = height - button_height - Dp(8);
     const int margin = Dp(kConfirmationMargin);
     const int gap = Dp(kConfirmationButtonGap);
     SendMessageW(draft_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
@@ -537,13 +534,28 @@ void OverlayWindow::LayoutConfirmationControls() {
     const int width = std::max(body_width, margin * 2 + send_width + gap + cancel_width);
     const int right = width - margin;
     const int text_width = std::max(1, width - text_left - Dp(kHorizontalPadding));
-    const int x = target_window_x_ + shadow - VisualOffsetX(width, body_width);
-    const int y = target_window_y_ + shadow;
-    SetSurfaceBounds(x, y, width, height);
-    // The editing control can reserve space for its scrollbar while wrapping.
     const int editor_extra = Dp(12);
-    MoveWindow(draft_edit_, text_left - editor_extra, control_top, text_width + editor_extra * 2,
-               body_height - control_top - Dp(kVerticalPadding), TRUE);
+    const int editor_width = text_width + editor_extra * 2;
+
+    // Measure RichEdit at its final width with enough height to hide an unnecessary scrollbar.
+    const int max_editor_height = std::max(1, max_content_height_ - vertical_padding * 2);
+    SetWindowPos(draft_edit_, nullptr, 0, 0, editor_width, max_editor_height,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    draft_requested_height_ = 0;
+    SendMessageW(draft_edit_, EM_REQUESTRESIZE, 0, 0);
+    const int draft_height = draft_requested_height_ > 0 ? draft_requested_height_ : body_text_height_;
+    const int body_height = std::min(max_content_height_,
+        std::max(preview_height, draft_height + vertical_padding * 2));
+    const int control_top = std::max(vertical_padding, (body_height - draft_height) / 2);
+    const int height = body_height + footer;
+    const int button_top = height - button_height - Dp(8);
+    const int x = target_window_x_ + shadow - VisualOffsetX(width, body_width);
+    const auto work_area = GetWorkAreaForWindow(parent_ ? parent_ : hwnd_);
+    const int y = std::max(static_cast<int>(work_area.top) + Dp(kPositionMargin),
+        std::min(target_window_y_ + shadow, static_cast<int>(work_area.bottom) - Dp(kPositionMargin) - height));
+    SetSurfaceBounds(x, y, width, height);
+    MoveWindow(draft_edit_, text_left - editor_extra, control_top, editor_width,
+               body_height - control_top - vertical_padding, TRUE);
     MoveWindow(confirmation_status_, Dp(24), body_height, width - Dp(48), Dp(19), TRUE);
     MoveWindow(cancel_button_, right - send_width - gap - cancel_width, button_top,
                cancel_width, button_height, TRUE);
@@ -728,7 +740,9 @@ void OverlayWindow::OnPaint() {
         Gdiplus::Graphics graphics(dc);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         const int indicator = Dp(kIndicatorSize);
-        const int body_height = target_window_height_ - 2 * Dp(kShadowPadding);
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const int body_height = client.bottom - Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
         PaintIndicator(graphics, Dp(kHorizontalPadding), (body_height - indicator) / 2, indicator);
     } else {
         PaintPreview(dc);
@@ -798,13 +812,13 @@ void OverlayWindow::Reposition() {
     const float text_height = laid_out_text.height;
     body_text_height_ = static_cast<int>(std::ceil(text_height));
     const int footer = can_confirm ? Dp(kPasteFailureFooterHeight) : 0;
-    const int max_content_height = std::max(min_content_height,
+    max_content_height_ = std::max(min_content_height,
         screen_h - std::max(Dp(120), Dp(kPositionMargin * 2) + footer) - shadow_padding * 2);
     const int desired_content_height = static_cast<int>(std::ceil(
         vertical_padding * 2 + std::max(text_height, static_cast<float>(indicator_size))));
 
     // Keep the body height stable through partial results and confirmation.
-    largest_visible_height_ = std::min(max_content_height,
+    largest_visible_height_ = std::min(max_content_height_,
         std::max({min_content_height, desired_content_height, largest_visible_height_}));
 
     target_window_width_ = content_width + shadow_padding * 2;
@@ -1176,6 +1190,7 @@ LRESULT CALLBACK OverlayWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (!self->confirmation_active_) break;
         if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == self->draft_edit_) {
             self->UpdateConfirmationDraft();
+            self->LayoutConfirmationControls();
             return 0;
         }
         if (LOWORD(wp) == IDOK && IsWindowEnabled(self->send_button_)) {
@@ -1187,6 +1202,14 @@ LRESULT CALLBACK OverlayWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return 0;
         }
         break;
+    case WM_NOTIFY: {
+        const auto* request = reinterpret_cast<const REQRESIZE*>(lp);
+        if (request && request->nmhdr.hwndFrom == self->draft_edit_ && request->nmhdr.code == EN_REQUESTRESIZE) {
+            self->draft_requested_height_ = request->rc.bottom - request->rc.top;
+            return 0;
+        }
+        break;
+    }
     case WM_CLOSE:
         if (self->confirmation_active_ && self->on_cancel_confirmation) self->on_cancel_confirmation();
         return 0;

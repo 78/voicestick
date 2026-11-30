@@ -97,6 +97,8 @@ private:
     std::wstring text_;
     std::wstring output_mode_;
     int body_text_height_ = 0;
+    int draft_requested_height_ = 0;
+    int max_content_height_ = 0;
     float paused_countdown_progress_ = 1.0f;
     std::function<void()> pending_callback_;
     int largest_visible_height_ = 0;

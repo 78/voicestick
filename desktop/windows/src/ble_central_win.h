@@ -80,6 +80,8 @@ private:
         winrt::event_token ota_state_value_changed_token{};
         winrt::event_token connection_status_token{};
         winrt::event_token gatt_services_changed_token{};
+        winrt::event_token max_pdu_size_changed_token{};
+        std::atomic<std::uint16_t> max_pdu_size{23};
         bool stream_tx_subscribed = false;
         bool control_tx_subscribed = false;
         bool ota_state_subscribed = false;

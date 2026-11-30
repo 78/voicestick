@@ -959,6 +959,9 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
     auto fail = [this, bluetooth_address, device_id, session, detach_device_handlers](const std::string& message) {
         detach_device_handlers(session);
         if (session && session->gatt_session) {
+            if (session->max_pdu_size_changed_token.value != 0) {
+                try { session->gatt_session.MaxPduSizeChanged(session->max_pdu_size_changed_token); } catch (...) {}
+            }
             try {
                 session->gatt_session.MaintainConnection(false);
                 session->gatt_session.Close();
@@ -1108,12 +1111,14 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         using winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceServicesResult;
         GattDeviceServicesResult service_result{nullptr};
         const winrt::guid wanted{BleProtocol::service_uuid};
+        int cached_pairing_attempt = 0;
         for (int attempt = 1; attempt <= kServiceDiscoveryAttempts; ++attempt) {
             if (cancelled()) {
                 fail("cancelled");
                 co_return;
             }
-            const bool use_cache = pairing ? attempt == kServiceDiscoveryAttempts : attempt == 1;
+            const bool use_cache = pairing ? attempt == cached_pairing_attempt || attempt == kServiceDiscoveryAttempts
+                                          : attempt == 1;
             const auto cache_mode = use_cache ? BluetoothCacheMode::Cached : BluetoothCacheMode::Uncached;
 
             std::int32_t throw_hresult = 0;
@@ -1149,6 +1154,11 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                            " hr=" + FormatHresult(throw_hresult) +
                            " message=" + throw_message);
                 if (attempt < kServiceDiscoveryAttempts) {
+                    if (pairing && cached_pairing_attempt == 0 && throw_hresult == kErrorBadCommand) {
+                        // Windows may have discovered the service during pairing even when an uncached query fails.
+                        cached_pairing_attempt = attempt + 1;
+                        continue;
+                    }
                     // Tear the device object down completely and re-open it.
                     // Reusing a BluetoothLEDevice that has already returned
                     // 0x80070016 keeps producing the same error indefinitely;
@@ -1483,6 +1493,21 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         session->device.supports_firmware_update =
             session->ota_rx_characteristic && session->ota_state_subscribed;
 
+        if (session->gatt_session) {
+            const auto update_max_pdu_size = [weak_session = std::weak_ptr<DeviceSession>(session)](
+                const GattSession& sender, const winrt::Windows::Foundation::IInspectable&) {
+                if (const auto current = weak_session.lock()) {
+                    try { current->max_pdu_size = sender.MaxPduSize(); } catch (const winrt::hresult_error&) {}
+                }
+            };
+            try {
+                session->max_pdu_size_changed_token = session->gatt_session.MaxPduSizeChanged(update_max_pdu_size);
+            } catch (const winrt::hresult_error& error) {
+                LogBleLine("could not watch GATT PDU size VS-" + device_id + " hr=" + FormatHresult(error.code()));
+            }
+            update_max_pdu_size(session->gatt_session, nullptr);
+        }
+
         DispatchToUiThread([this, session, device_id, bluetooth_address] {
             {
                 std::lock_guard lock(mutex_);
@@ -1628,7 +1653,7 @@ void BleCentralWin::SendRpc(const std::string& device_id,
         }
         rpc_id = session->next_rpc_id++;
         if (session->next_rpc_id == 0) session->next_rpc_id = 1;
-        const std::size_t max_pdu = session->gatt_session ? session->gatt_session.MaxPduSize() : 23;
+        const std::size_t max_pdu = session->max_pdu_size.load();
         const std::size_t max_write = max_pdu > 3 ? max_pdu - 3 : 20;
         const std::string json = build_json(rpc_id);
         frames = BleProtocol::EncodeControlFrames(json, max_write, session->next_control_msg_id);
@@ -1796,7 +1821,7 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
         if (update_session->finished || shutting_down_) co_return;
 
         // ATT Write uses three bytes and the VoiceStick OTA data frame uses twelve.
-        const std::size_t max_pdu = session->gatt_session ? session->gatt_session.MaxPduSize() : 23;
+        const std::size_t max_pdu = session->max_pdu_size.load();
         constexpr std::size_t packet_overhead = 15;
         if (max_pdu <= packet_overhead) {
             FinishFirmwareUpdate(update_session, false, "The Bluetooth link cannot carry a firmware packet.");
@@ -2057,6 +2082,9 @@ void BleCentralWin::CloseSession(std::shared_ptr<DeviceSession> session) {
         try { session->ble_device.GattServicesChanged(session->gatt_services_changed_token); } catch (...) {}
     }
     if (session->gatt_session) {
+        if (session->max_pdu_size_changed_token.value != 0) {
+            try { session->gatt_session.MaxPduSizeChanged(session->max_pdu_size_changed_token); } catch (...) {}
+        }
         try {
             session->gatt_session.MaintainConnection(false);
             session->gatt_session.Close();
