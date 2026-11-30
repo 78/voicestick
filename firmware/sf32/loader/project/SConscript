@@ -4,12 +4,19 @@ from building import *
 Import('SIFLI_SDK')
 src_dir = os.path.join(SIFLI_SDK, 'example', 'dfu_v2', 'cdc', 'loader', 'src')
 VariantDir('cdc_loader', src_dir, duplicate=0)
-sources = [File(os.path.join('cdc_loader', name)) for name in ('main.c', 'cdc_acm_init.c', 'board.c')]
-sources += [File('install.c')]
+sources = [File(os.path.join('cdc_loader', name)) for name in ('main.c', 'board.c')]
+# Customize the SDK descriptor and expose the same read-only identity over CDC.
+sources += GetCurrentEnv().Command(
+    'voicestick_cdc.c', [File(os.path.join(src_dir, 'cdc_acm_init.c')), File('cdc-identity.patch')],
+    'patch --silent -o "${TARGET}" "${SOURCES[0]}" -i "${SOURCES[1]}"',
+)
+sources += [File('install.c'), File('flash_write.c'), File('runtime_layout.c')]
 common = os.path.abspath(os.path.join(GetCurrentDir(), '../../common'))
 VariantDir('board_common', common, duplicate=0)
 sources.append(File('board_common/charger.c'))
-objs = DefineGroup('VoiceStick DFU loader', sources, depend=[''], CPPPATH=[src_dir, common],
-                   LINKFLAGS=['-Wl,--wrap=dfu_check_install'])
+objs = DefineGroup('VoiceStick DFU loader', sources, depend=[''], CPPPATH=[src_dir, common, GetCurrentDir()],
+                   LINKFLAGS=['-Wl,--wrap=dfu_check_install', '-Wl,--wrap=dfu_engine_erase',
+                              '-Wl,--wrap=dfu_engine_commit', '-Wl,--wrap=dfu_engine_init',
+                              '-Wl,--wrap=dfu_engine_begin_session'])
 objs += SConscript(os.path.join(SIFLI_SDK, 'SConscript'), variant_dir='sifli_sdk', duplicate=0)
 Return('objs')

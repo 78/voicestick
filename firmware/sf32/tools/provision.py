@@ -2,20 +2,21 @@
 """Commission successive VoiceStick boards on a dedicated Linux CH340 cable."""
 import argparse
 from dataclasses import dataclass
+import datetime
 import fcntl
 import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import zlib
-
-import serial
 
 PROJECT = Path(__file__).resolve().parents[1] / "app/project"
 DEFAULT_BUILD = PROJECT / "build_sf32lb52-lcd_n16r8_hcpu"
@@ -34,6 +35,23 @@ class Image:
     address: int
     length: int
     crc: int
+
+
+def log(message):
+    print(f"[{datetime.datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+def find_tool():
+    tool = shutil.which("sftool")
+    if tool:
+        return tool
+    root = Path.home() / ".sifli/tools/sftool"
+    if root.is_dir():
+        candidates = sorted(root.glob("*/sftool"), reverse=True)
+        for path in candidates:
+            if os.access(path, os.X_OK):
+                return str(path)
+    return None
 
 
 def snapshot(build, directory):
@@ -68,94 +86,164 @@ def snapshot(build, directory):
 def adapter_present(port):
     tty = Path("/sys/class/tty") / port.resolve().name / "device"
     for parent in tty.resolve().parents:
-        if (parent / "idVendor").exists():
+        if (parent / "idVendor").is_file():
             return ((parent / "idVendor").read_text().strip() == "1a86" and
                     (parent / "idProduct").read_text().strip() == "7523")
     return False
 
 
+def read_reply(fd, pattern, timeout):
+    deadline = time.monotonic() + timeout
+    data = b""
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([fd], [], [], remaining)[0]:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        data = data[-1024:] + chunk
+        match = pattern.search(data)
+        if match:
+            return match
+    return None
+
+
 def check(port, images, last_uuid, expected_revision=None):
     nonce = secrets.token_hex(4)
-    with serial.Serial(port=None, baudrate=1000000, timeout=.1, write_timeout=.5,
-                       exclusive=True) as uart:
-        uart.rts = uart.dtr = False
-        uart.port = str(port)
-        uart.open()
-        uart.reset_input_buffer()
-        sizes = " ".join(str(image.length) for image in images)
-        uart.write(f"\rvs_check {nonce} {sizes}\r".encode())
-        deadline = time.monotonic() + 1.8
-        while time.monotonic() < deadline:
-            line = uart.readline(512).decode("ascii", errors="ignore").strip()
-            if line == f"VS_WAIT {nonce}":
-                return "boot", None
-            if line == f"VS_FAULT {nonce} imu":
-                raise SystemExit("已识别 A1，但 BMI270 初始化失败。请检查传感器和供电。")
-            if line == f"VS_LAYOUT {nonce}":
-                return "different", None
-            result = re.fullmatch(rf"VS_CHECK {nonce} (A[01]) ([a-f0-9-]{{36}}) "
-                                  r"([0-9a-fA-F]{8}(?: [0-9a-fA-F]{8}){4})", line)
-            if not result:
-                continue
-            revision, uuid, values = result.groups()
-            if expected_revision and revision != expected_revision:
-                raise SystemExit(f"工位预期 {expected_revision}，设备识别为 {revision}，请检查板型。")
-            if [int(x, 16) for x in values.split()] != [images[2].address, *(i.crc for i in images)]:
-                return "different", uuid
-            if uuid != last_uuid:
-                uart.write(f"vs_pass {nonce}\r".encode())
-                end = time.monotonic() + 1
-                while time.monotonic() < end:
-                    if uart.readline(256).strip() == f"VS_PASS {nonce}".encode():
-                        print(f"{revision} {uuid} 四个镜像匹配，已启动。可换板。", flush=True)
-                        break
-                else:
-                    return "boot", None
-            return "ok", uuid
-    return "silent", None
+    sizes = " ".join(str(image.length) for image in images)
+    expected_values = [images[2].address, *(image.crc for image in images)]
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        settings = termios.tcgetattr(fd)
+        settings[:6] = [0, 0, termios.CS8 | termios.CLOCAL | termios.CREAD, 0,
+                        termios.B1000000, termios.B1000000]
+        termios.tcsetattr(fd, termios.TCSANOW, settings)
+        termios.tcflush(fd, termios.TCIFLUSH)
+        os.write(fd, f"\rvs_check {nonce} {sizes}\r".encode())
+        pattern = re.compile(
+            (rf"(?:VS_(WAIT|LAYOUT) {nonce}|VS_FAULT {nonce} imu|"
+             rf"VS_CHECK {nonce} (A[01]) ([0-9a-f-]{{36}}) "
+             rf"([0-9a-fA-F]{{8}}(?: [0-9a-fA-F]{{8}}){{4}}))\r?\n").encode()
+        )
+        match = read_reply(fd, pattern, 2.0)
+        if not match:
+            return "silent", None
+        if match[1] == b"WAIT":
+            return "boot", None
+        if match[1] == b"LAYOUT":
+            return "layout", None
+        if match[0].startswith(b"VS_FAULT"):
+            return "imu_fault", None
+        revision = match[2].decode()
+        uuid = match[3].decode()
+        values = [int(x, 16) for x in match[4].decode().split()]
+        if expected_revision and revision != expected_revision:
+            return "wrong_revision", revision
+        if values != expected_values:
+            return "different", uuid
+        if uuid != last_uuid:
+            os.write(fd, f"vs_pass {nonce}\r".encode())
+            if not read_reply(fd, re.compile(rf"VS_PASS {nonce}\r?\n".encode()), 2.0):
+                return "pass_pending", None
+            log(f"{revision} {uuid} 四个镜像匹配，已启动。看到暗绿色确认灯后可换板。")
+        return "ok", uuid
+    finally:
+        os.close(fd)
+
+
+def flash(tool, port, images):
+    cmd = [tool, "-p", str(port), "-c", "SF32LB52", "-m", "nor",
+           "--connect-attempts", "2", "write_flash", "--verify",
+           *(f"{image.file}@{image.address:#x}" for image in images)]
+    started = time.monotonic()
+    try:
+        result = subprocess.run(cmd, timeout=120)
+    except subprocess.TimeoutExpired:
+        log("本次烧录超过 120 秒，已停止 sftool。稍后将自动重试。")
+        return False
+    elapsed = time.monotonic() - started
+    if result.returncode != 0:
+        log(f"握手或写入未完成，sftool 退出码 {result.returncode}（用时 {elapsed:.1f} 秒）。稍后重试。")
+        return False
+    log(f"四个镜像写入并校验完成（用时 {elapsed:.1f} 秒），正在等待 App 启动并核对…")
+    return True
 
 
 def run(args, tool, images):
     owner_check = shutil.which("fuser")
     last_uuid = None
-    awaiting_boot = False
-    deadline = time.monotonic()
-    print(f"监听 {args.port}。板子单独供电，看到暗绿色确认灯后可换板。", flush=True)
+    verify_deadline = None
+    missing = False
+    last_busy = ""
+    last_status = None
+    verification = {
+        "silent": "串口暂未收到 App 的 vs_check 回复",
+        "boot": "App 已应答 VS_WAIT，正在等待 BLE、板型或显示就绪",
+        "pass_pending": "四个镜像已匹配，正在等待 vs_pass 确认",
+        "layout": "App 应答 VS_LAYOUT，分区布局与当前镜像不一致",
+        "different": "检测到板上镜像 CRC 与当前构建不一致",
+    }
+    log(f"监听 {args.port}。接好新板后将自动烧录，看到暗绿色确认灯即可换板（Ctrl+C 结束）。")
     while True:
         try:
             if not adapter_present(args.port):
+                if not missing:
+                    log(f"等待 CH340（1a86:7523）出现在 {args.port}。")
+                    missing = True
                 last_uuid = None
-                awaiting_boot = False
-                time.sleep(.5)
+                verify_deadline = None
+                last_status = None
+                time.sleep(0.5)
                 continue
-            if owner_check and subprocess.run([owner_check, "-s", str(args.port)]).returncode == 0:
-                time.sleep(1)
+            missing = False
+            if owner_check:
+                owners = subprocess.run([owner_check, str(args.port)], capture_output=True,
+                                        text=True).stdout.strip()
+                if owners:
+                    if owners != last_busy:
+                        log(f"{args.port} 正被其他进程占用（PID {owners}），等待释放…")
+                        last_busy = owners
+                    time.sleep(1)
+                    continue
+                last_busy = ""
+            state, detail = check(args.port, images, last_uuid, args.expect)
+            if state == "imu_fault":
+                log("已识别 A1，但 BMI270 初始化失败。请检查传感器和供电后换板。")
+                verify_deadline = None
+                time.sleep(2)
                 continue
-            state, uuid = check(args.port, images, last_uuid, args.expect)
+            if state == "wrong_revision":
+                log(f"工位预期 {args.expect}，设备识别为 {detail}，请检查板型。")
+                verify_deadline = None
+                time.sleep(2)
+                continue
             if state == "ok":
-                last_uuid = uuid
-                awaiting_boot = False
+                last_uuid = detail
+                verify_deadline = None
+                last_status = None
                 if args.once:
                     return
-            elif awaiting_boot:
-                if time.monotonic() > deadline:
-                    # Silence on a permanently connected adapter cannot identify the next PCB.
-                    raise SystemExit("写入已完成，但未能验证 App 启动。请检查目标板并重新运行工位程序。")
-            elif state != "boot":
+            elif verify_deadline is not None:
+                if state in ("different", "layout"):
+                    verify_deadline = None
+                    last_status = None
+                    continue
+                if state != last_status:
+                    log(verification[state])
+                    last_status = state
+                if time.monotonic() >= verify_deadline:
+                    log(f"仍待确认：{verification[state]}。可给板子重新上电或直接换下一块板，工位将继续监测。")
+                    verify_deadline = None
+                    last_status = None
+            elif state not in ("boot", "pass_pending"):
                 last_uuid = None
-                print("正在与 SF32LB52 握手。若板子未响应，可在握手期间重新上电。", flush=True)
-                cmd = [tool, "-p", str(args.port), "-c", "SF32LB52", "-m", "nor",
-                       "--connect-attempts", "2", "write_flash", "--verify",
-                       *(f"{i.file}@{i.address:#x}" for i in images)]
-                result = subprocess.run(cmd, timeout=120)
-                if result.returncode == 0:
-                    awaiting_boot = True
-                    deadline = time.monotonic() + 25
-                else:
-                    print(f"握手或写入未完成，sftool 退出码 {result.returncode}。", flush=True)
-        except (OSError, serial.SerialException, subprocess.TimeoutExpired) as exc:
-            print(f"串口暂不可用：{exc}", flush=True)
-        time.sleep(.8)
+                log("开始与 SF32LB52 握手。若未响应，可在握手期间重新上电。")
+                if flash(tool, args.port, images):
+                    last_status = None
+                    verify_deadline = time.monotonic() + 25
+        except (OSError, termios.error, subprocess.TimeoutExpired) as exc:
+            log(f"串口暂不可用：{exc}")
+        time.sleep(0.8)
 
 
 def main():
@@ -165,9 +253,9 @@ def main():
     parser.add_argument("--expect", choices=("A0", "A1"), help="校验产测板型")
     parser.add_argument("--once", action="store_true", help="验证首块成功后退出")
     args = parser.parse_args()
-    tool = shutil.which("sftool")
+    tool = find_tool()
     if not tool:
-        parser.exit(2, "请先激活 SiFli SDK，使 sftool 在 PATH 中可用。\n")
+        parser.exit(2, "找不到 sftool，请先安装或激活 SiFli SDK。\n")
     lockdir = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache")
     lockdir.mkdir(exist_ok=True, parents=True)
     with (lockdir / "voicestick-a0-provision.lock").open("a") as lock:
@@ -187,4 +275,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
+        log("烧录程序已停止。")
         sys.exit(130)

@@ -48,7 +48,7 @@
       "stick_s3": "If the connection fails, hold the side reset button until the internal green LED blinks, then release it and try again.",
       "voicestick_c3": "If the connection fails, hold the cancel (BOOT) button while restarting the device. Release it once the device enters download mode, then try again.",
       "magiclick_2p5": "The page will put the device into download mode over USB.",
-      "voicestick_sf32": "Requires the VoiceStick USB loader. After each reboot, select the same board again."
+      "voicestick_sf32": "Start flashing with the app running or the board already in update mode. The new loader blinks green twice while waiting. Older firmware may ask you to select the port again."
     },
     "button": {
       "start": "Start flashing",
@@ -69,7 +69,9 @@
       "restartRequired": "Flashing is complete. Restart the device to start the new firmware.",
       "error": "Flash failed",
       "selectLoader": "Select VoiceStick Updater on the same board to write the firmware. Older boards show DFU V2 OTA.",
-      "selectApp": "Wait for VoiceStick A0 Recorder to reappear, then verify the running image."
+      "selectApp": "Wait for VoiceStick to reappear, then verify the running image.",
+      "waitingLoader": "Waiting for this board to enter update mode…",
+      "waitingApp": "Waiting for the application to reboot for verification…"
     },
     "firmware": {
       "version": "Firmware version {version}"
@@ -89,7 +91,8 @@
       "downloadFailed": "Firmware download failed, HTTP {status}",
       "portLost": "The USB serial port disconnected. Check the data cable and reconnect the device before trying again.",
       "usbBootFailed": "Could not connect to the device in download mode over USB. Reconnect the data cable and try again.",
-      "wrongChip": "Detected {chip}. The selected {board} uses {expected}. Check the model and serial port, then try again."
+      "wrongChip": "Detected {chip}. The selected {board} uses {expected}. Check the model and serial port, then try again.",
+      "wrongSf32Port": "The selected port belongs to a different board or boot mode."
     }
   },
   "download": {

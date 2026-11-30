@@ -9,7 +9,7 @@
 
 enum led_scene {
     LED_OFF, LED_PAIRING, LED_READY, LED_RECORDING, LED_THINKING,
-    LED_UPDATE, LED_REBOOT, LED_ERROR, LED_LOW_BATTERY, LED_FACTORY_PASS, LED_BOOT, LED_HOST
+    LED_UPDATE, LED_REBOOT, LED_ERROR, LED_LOW_BATTERY, LED_FACTORY_PASS, LED_BOOT, LED_HOST, LED_DFU_WAIT
 };
 
 enum { LED_BOOT_MS = 100, LED_PAIR_ON_MS = 80, LED_PAIR_PERIOD_MS = 1600 };
@@ -31,6 +31,10 @@ static inline uint32_t status_led_color(enum led_scene scene, uint32_t ms)
     case LED_READY:        return 0;
     case LED_RECORDING:    return 0x060000;
     case LED_THINKING:     return ms % 1000 < 500 ? 0x030006 : 0;
+    case LED_DFU_WAIT: {
+        uint32_t phase = ms % 2000;
+        return phase < 80 || (phase >= 200 && phase < 280) ? 0x000600 : 0;
+    }
     case LED_UPDATE:       return ms % 500 < 250 ? 0x000600 : 0;
     case LED_REBOOT:       return 0x060606;
     case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? 0x060000 : 0;

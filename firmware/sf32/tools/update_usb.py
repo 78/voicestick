@@ -13,8 +13,9 @@ import serial
 from serial.tools import list_ports
 
 BUILD = Path(__file__).resolve().parents[1] / "app/project/build_sf32lb52-lcd_n16r8_hcpu"
-APP = "VoiceStick A0 Recorder"
-LOADER = "DFU V2 OTA"
+APP_NAMES = ("VoiceStick", "VoiceStick A0 Recorder")
+LOADER = "VoiceStick Updater"
+LEGACY_LOADER = "DFU V2 OTA"
 
 
 def candidate(data):
@@ -24,7 +25,8 @@ def candidate(data):
         raise ValueError("镜像缺少 VoiceStick SF32 布局标识")
     base, limit, staging, staging_limit = struct.unpack_from("<4I", data, pos + 20)
     sp, pc = struct.unpack_from("<II", data)
-    if not (0x12000000 < base < base + limit <= staging < staging + staging_limit <= 0x12800000
+    if not (min(base, staging) >= 0x12000000 and max(base + limit, staging + staging_limit) <= 0x12800000
+            and (base + limit <= staging or staging + staging_limit <= base)
             and len(data) <= min(limit, staging_limit) and 0x20000000 < sp <= 0x20080000
             and sp % 8 == 0 and pc % 2 and base <= pc - 1 < base + len(data)):
         raise ValueError("固件向量或分区地址无效")
@@ -35,14 +37,14 @@ def ports():
     return [p for p in list_ports.comports() if (p.vid, p.pid) == (0x38f4, 1) and p.location]
 
 
-def wait_port(location, product):
+def wait_port(location, *products):
     end = time.monotonic() + 20
     while time.monotonic() < end:
         for p in ports():
-            if p.location == location and p.product == product and os.access(p.device, os.R_OK | os.W_OK):
+            if p.location == location and p.product in products and os.access(p.device, os.R_OK | os.W_OK):
                 return p.device
         time.sleep(.15)
-    raise RuntimeError(f"未在 USB {location} 等到 {product}")
+    raise RuntimeError(f"未在 USB {location} 等到 {' / '.join(products)}")
 
 
 def query(port, command, length):
@@ -53,7 +55,7 @@ def query(port, command, length):
 
 
 def app_port(selected=None):
-    matches = [p for p in ports() if p.product == APP and
+    matches = [p for p in ports() if p.product in APP_NAMES and
                (selected is None or os.path.realpath(p.device) == os.path.realpath(selected))]
     if not matches:
         raise ValueError("未找到运行 VoiceStick 应用的 USB 串口")
@@ -70,7 +72,15 @@ def update(selected, data, sdk):
         raise ValueError("运行分区与镜像不匹配，请用 UART 安装同一套完整镜像")
     if query(port.device, bytes.fromhex("aa55df00"), 4) != bytes.fromhex("aa55df01"):
         raise RuntimeError("应用未确认切换 DFU")
-    loader = sdk.DfuV2CdcTool(wait_port(port.location, LOADER))
+    device = wait_port(port.location, LOADER, LEGACY_LOADER)
+    mapping = query(device, b"PART", 56)
+    expected = data[data.index(b"VS-SF32-app-v1".ljust(20, b"\0")) + 20:][:16]
+    if mapping:
+        if len(mapping) != 56 or mapping[40:] != expected:
+            raise RuntimeError("Loader layout does not match the application")
+    elif expected != struct.pack("<4I", 0x12100000, 0x300000, 0x12400000, 0x300000):
+        raise RuntimeError("Unknown legacy loader layout")
+    loader = sdk.DfuV2CdcTool(device)
     with tempfile.TemporaryDirectory(prefix="voicestick-usb-") as tmp:
         image = Path(tmp) / "main.bin"
         image.write_bytes(data)
@@ -89,7 +99,7 @@ def update(selected, data, sdk):
                 loader.close()
             except (serial.SerialException, OSError):
                 pass
-    runtime = wait_port(port.location, APP)
+    runtime = wait_port(port.location, *APP_NAMES)
     reply = query(runtime, struct.pack("<4sI", b"IMG?", len(data)), 12)
     if len(reply) != 12 or reply[:8] != struct.pack("<4sI", b"VSC1", zlib.crc32(data)):
         raise RuntimeError("应用已枚举，但运行镜像 CRC 未验证")

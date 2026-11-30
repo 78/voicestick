@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ESPLoader, Transport } from 'esptool-js'
-import { checkImage, enterLoader, upload, verifyRunning } from './sf32-dfu'
+import { checkImage, detectMode, enterLoader, readIdentity, readLoaderRelease, upload, verifyRunning, waitForBoard } from './sf32-dfu'
 import { setLocale } from './i18n'
 import productPhoto from './assets/sticks3.png'
 import packageInfo from '../package.json'
@@ -67,6 +67,7 @@ const showFlashProgress = computed(() =>
 const flashError = ref('')
 const flashLog = ref([])
 const connectedChip = ref('')
+const loaderRelease = ref('')
 const flashAttempt = ref(0)
 const selectedBoardID = ref('stick_s3')
 const selectedBoard = computed(() => boards[selectedBoardID.value])
@@ -82,6 +83,7 @@ watch(selectedBoardID, (boardID) => {
   flashError.value = ''
   flashLog.value = []
   connectedChip.value = ''
+  loaderRelease.value = ''
   loadFirmwareManifest(boardID).catch(() => {
     manifests.value[boardID] = null
   })
@@ -210,24 +212,45 @@ async function flashFirmware() {
     flashStatus.value = 'connecting'
     if (boardID === 'voicestick_sf32') {
       if (!sf32Phase.value) {
+        loaderRelease.value = ''
         const image = await fetchFirmware(boardID)
-        const checksum = await checkImage(image, firmwareManifest.value)
-        await enterLoader(port)
-        sf32Update = { image, checksum }
+        const layout = await checkImage(image, firmwareManifest.value)
+        const identity = await detectMode(port)
+        if (identity.mode === 'VSA1') await enterLoader(port, layout.slots)
+        sf32Update = { image, layout, uid: identity.uid }
         sf32Phase.value = 'loader'
-        flashStatus.value = 'selectLoader'
-      } else if (sf32Phase.value === 'loader') {
-        flashStatus.value = 'flashing'
-        await upload(port, sf32Update.image, sf32Update.checksum, percent => { flashProgress.value = percent })
-        sf32Phase.value = 'verify'
-        flashStatus.value = 'selectApp'
-      } else {
-        const crc = await verifyRunning(port, sf32Update.image.length, sf32Update.checksum)
-        appendLog('CRC32 ' + crc)
-        sf32Phase.value = ''
-        sf32Update = undefined
-        flashStatus.value = 'done'
+        if (identity.mode === 'VSA1') {
+          flashStatus.value = 'waitingLoader'
+          port = await waitForBoard(identity.uid, 'VSL1')
+        }
+      } else if (sf32Update.uid) {
+        const identity = await readIdentity(port)
+        if (identity && (identity.uid !== sf32Update.uid ||
+            identity.mode !== (sf32Phase.value === 'loader' ? 'VSL1' : 'VSA1')))
+          throw new Error(t('flasher.error.wrongSf32Port'))
       }
+
+      if (sf32Phase.value === 'loader') {
+        if (!port) {
+          flashStatus.value = 'selectLoader'
+          return
+        }
+        loaderRelease.value = await readLoaderRelease(port) || ''
+        flashStatus.value = 'flashing'
+        await upload(port, sf32Update.image, sf32Update.layout, loaderRelease.value, percent => { flashProgress.value = percent })
+        sf32Phase.value = 'verify'
+        flashStatus.value = 'waitingApp'
+        port = await waitForBoard(sf32Update.uid, 'VSA1')
+      }
+      if (!port) {
+        flashStatus.value = 'selectApp'
+        return
+      }
+      const crc = await verifyRunning(port, sf32Update.image.length, sf32Update.layout.checksum)
+      appendLog('CRC32 ' + crc)
+      sf32Phase.value = ''
+      sf32Update = undefined
+      flashStatus.value = 'done'
       return
     }
     transport = new Transport(port, false)
@@ -425,6 +448,7 @@ async function flashFirmware() {
               <span aria-hidden="true">{{ flashProgress }}%</span>
             </div>
 
+            <p v-if="loaderRelease" class="flash-chip">VoiceStick Updater {{ loaderRelease }}</p>
             <details v-if="flashLog.length || connectedChip" :key="flashAttempt" class="flash-details">
               <summary>{{ t('flasher.details') }}</summary>
               <p v-if="connectedChip" class="flash-chip">{{ t('flasher.chip', { chip: connectedChip }) }}</p>

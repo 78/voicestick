@@ -1,0 +1,224 @@
+--- a/cdc_acm_init.c
++++ b/cdc_acm_init.c
+@@ -10,6 +10,11 @@
+ #include "usbd_core.h"
+ #include "usbd_cdc_acm.h"
+ #include "bf0_hal.h"
++#include "usb_identity.h"
++#include "loader_version.h"
++#include "usb_commands.h"
++#include "flash_write.h"
++#include "runtime_layout.h"
+ #include <string.h>
+ 
+ #ifdef DFU_V2_USE_CDC_TRANSPORT
+@@ -79,9 +84,9 @@
+ 
+ static const char *string_descriptors[] = {
+     (const char[]){ 0x09, 0x04 },
+-    "SiFli",
+-    "DFU V2 OTA",
+-    "2026030300",
++    "Tenclass",
++    "VoiceStick Updater",
++    voice_usb_serial,
+ };
+ 
+ static const uint8_t *device_descriptor_callback(uint8_t speed)
+@@ -122,11 +127,26 @@
+  *============================================================================*/
+ 
+ USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_read_buffer[CDC_MAX_MPS];
+-USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[512];
++USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[1024];
+ 
+ volatile bool cdc_ep_tx_busy = false;
+ volatile bool cdc_configured = false;
+ volatile uint8_t cdc_dtr_enable = 0;
++static volatile bool first_write;
++static volatile bool exit_after_ack;
++extern size_t vs_loader_flash_read(const uint8_t *args, uint8_t *out, size_t capacity);
++extern bool vs_loader_exit_allowed(void);
++extern void vs_loader_request_exit(void);
++
++static const char loader_help[] = "{\"mode\":\"loader\",\"protocol\":1,\"commands\":{" VS_HELP_COMMON
++    "\"MAP?\":\"VSM1,u16 version,count; entries LE u32 role,flags,base,size; trailing CRC32; NMAP if invalid\","
++    "\"WRIT\":\"LE u32 aligned offset + sector CRC32; PLAN+offset,size; same open send 4096 bytes. Reopen for WSTA\","
++    "\"WSTA\":\"IDLE/BUSY/DONE/FAIL/CRC!\","
++    "\"READ\":\"append LE u32 offset(from 0x12000000),len(1..508); 8MiB; DATA+bytes or RANG/BUSY\","
++    "\"LVR?\":\"VLV1 + 3 version bytes\",\"RST!\":\"boot app if idle and app valid; OK or BUSY\"},"
++    "\"update_protocol\":\"SiFli DFU V2 CDC\"}\n";
++_Static_assert(sizeof(loader_help) <= sizeof(cdc_write_buffer), "HELP reply too long");
++
+ static volatile bool cdc_last_connected_state = false;
+ 
+ /*============================================================================
+@@ -151,10 +171,14 @@
+     switch (event)
+     {
+     case USBD_EVENT_RESET:
++        flash_write_disconnect();
++        first_write = false;
++        cdc_last_connected_state = false;
+         cdc_configured = false;
+         break;
+ 
+     case USBD_EVENT_DISCONNECTED:
++        flash_write_disconnect();
+         cdc_configured = false;
+         cdc_dtr_enable = 0;
+         if (cdc_last_connected_state)
+@@ -189,7 +213,98 @@
+  */
+ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
+ {
+-    if (nbytes > 0)
++    /* Only inspect the first write after opening CDC. Firmware payload bytes
++     * in later transfers must always pass directly to the DFU parser. */
++    const void *reply = NULL;
++    size_t len = 0;
++    if (first_write && !cdc_ep_tx_busy && nbytes == 4)
++    {
++        if (!memcmp(cdc_read_buffer, "HELP", 4))
++        {
++            reply = loader_help;
++            len = sizeof(loader_help) - 1;
++        }
++        else if (!memcmp(cdc_read_buffer, "VER?", 4))
++        {
++            reply = VS_LOADER_VERSION "\n";
++            len = sizeof(VS_LOADER_VERSION);
++        }
++        else if (!memcmp(cdc_read_buffer, "MAP?", 4))
++        {
++            reply = board_layout ? (const void *)board_layout : (const void *)"NMAP";
++            len = board_layout ? sizeof(*board_layout) + board_layout->count * sizeof(struct vs_region) + 4 : 4;
++        }
++        else if (!memcmp(cdc_read_buffer, "PART", 4))
++        {
++            static uint32_t pairs[7][2];
++            reply = "NMAP";
++            len = 4;
++            if (board_layout)
++            {
++                for (unsigned i = 0; i < 7; i++)
++                    memcpy(pairs[i], &board_layout->entries[i].base, 8);
++                reply = pairs;
++                len = sizeof(pairs);
++            }
++        }
++        else if (!memcmp(cdc_read_buffer, "RST!", 4))
++        {
++            exit_after_ack = vs_loader_exit_allowed();
++            reply = exit_after_ack ? "OK" : "BUSY";
++            len = exit_after_ack ? 2 : 4;
++        }
++    }
++    int maintenance = cdc_ep_tx_busy ? -1 :
++        flash_write_packet(first_write, cdc_read_buffer, nbytes, cdc_write_buffer);
++    if (maintenance >= 0)
++    {
++        if (maintenance)
++        {
++            cdc_ep_tx_busy = true;
++            if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, maintenance) < 0)
++            {
++                cdc_ep_tx_busy = false;
++                flash_write_disconnect();
++            }
++        }
++    }
++    else if (first_write && !cdc_ep_tx_busy && nbytes >= 4 && !memcmp(cdc_read_buffer, "READ", 4))
++    {
++        if (nbytes == 12)
++            len = vs_loader_flash_read(cdc_read_buffer + 4, cdc_write_buffer, 512);
++        else
++        {
++            memcpy(cdc_write_buffer, "RANG", 4);
++            len = 4;
++        }
++        cdc_ep_tx_busy = true;
++        if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, len) < 0)
++            cdc_ep_tx_busy = false;
++    }
++    else if (reply)
++    {
++        memcpy(cdc_write_buffer, reply, len);
++        cdc_ep_tx_busy = true;
++        if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, len) < 0)
++            cdc_ep_tx_busy = exit_after_ack = false;
++    }
++    else if (first_write && nbytes == 4 && memcmp(cdc_read_buffer, "LVR?", 4) == 0)
++    {
++        static const uint8_t version[] = {'V', 'L', 'V', '1', VS_LOADER_VERSION_MAJOR,
++                                          VS_LOADER_VERSION_MINOR, VS_LOADER_VERSION_PATCH};
++        memcpy(cdc_write_buffer, version, sizeof(version));
++        cdc_ep_tx_busy = true;
++        if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, sizeof(version)) < 0)
++            cdc_ep_tx_busy = false;
++    }
++    else if (first_write && nbytes == 4 && memcmp(cdc_read_buffer, "UID?", 4) == 0)
++    {
++        voice_usb_identity_reply(cdc_write_buffer, "VSL1");
++        cdc_ep_tx_busy = true;
++        if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, 36) < 0)
++            cdc_ep_tx_busy = false;
++    }
++    else if (nbytes > 0)
+     {
+ #ifdef DFU_V2_USE_CDC_TRANSPORT
+         /* Feed raw bytes to V2 transport ring buffer.
+@@ -198,6 +313,7 @@
+ #endif
+     }
+ 
++    first_write = false;
+     /* Continue receiving — always re-arm the endpoint */
+     usbd_ep_start_read(busid, CDC_OUT_EP, cdc_read_buffer, CDC_MAX_MPS);
+ }
+@@ -212,6 +328,11 @@
+     else
+     {
+         cdc_ep_tx_busy = false;
++        if (exit_after_ack)
++        {
++            exit_after_ack = false;
++            vs_loader_request_exit();
++        }
+     }
+ }
+ 
+@@ -237,8 +358,8 @@
+     if (!cdc_configured || !cdc_dtr_enable)
+         return -1;
+ 
+-    if (len > sizeof(cdc_write_buffer))
+-        len = sizeof(cdc_write_buffer);
++    if (len > 512)
++        len = 512;
+ 
+     memcpy(cdc_write_buffer, data, len);
+ 
+@@ -288,11 +409,14 @@
+ 
+     if (is_connected && !cdc_last_connected_state)
+     {
++        exit_after_ack = false;
++        first_write = true;
+         cdc_last_connected_state = true;
+         cdc_notify_connection_state(true);
+     }
+     else if (!is_connected && cdc_last_connected_state)
+     {
++        flash_write_disconnect();
+         cdc_last_connected_state = false;
+         cdc_notify_connection_state(false);
+     }
+@@ -330,6 +454,7 @@
+ 
+ int cdc_acm_init(uint8_t busid, uintptr_t reg_base)
+ {
++    voice_usb_init_serial();
+     usbd_desc_register(busid, &cdc_descriptor);
+ 
+     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf0));

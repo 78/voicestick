@@ -79,3 +79,18 @@ AddChildProj("dfu", os.path.abspath("../../loader/project"), False)
 AddFTAB(SIFLI_SDK, rtconfig.CHIP)
 
 GenDownloadScript(env)
+
+# Ship the descriptor inside the existing table image for UART, SDK downloads
+# and factory kits. Linker output below 0x7000 remains the SDK's boot table.
+import sys
+sys.path.insert(0, str(Path("../../tools").resolve()))
+import layout
+for child in GetEnvList():
+    if child.get("name") == "ftab":
+        binary = child["program_binary"]
+        child.Depends(binary, [env["PARTITION_TABLE"], layout.__file__])
+        child["PARTITION_TABLE"] = env["PARTITION_TABLE"]
+        child.AddPostAction(binary, layout.embed)
+        child.Depends(child["program_hex"], binary)
+        child.AddPostAction(child["program_hex"],
+                            f'"{rtconfig.OBJCPY}" -I binary -O ihex --change-addresses 0x12000000 "{binary[0]}" "$TARGET"')

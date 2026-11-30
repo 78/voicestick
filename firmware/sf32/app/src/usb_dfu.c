@@ -13,6 +13,8 @@
 #include <string.h>
 
 #include "usb_dfu.h"
+#include "usb_identity.h"
+#include "usb_commands.h"
 #include "voice_ble.h"
 #include "voice_ota.h"
 #include <flashdb.h>
@@ -77,9 +79,9 @@ static const uint8_t device_quality_descriptor[] = {
 
 static const char *string_descriptors[] = {
     (const char[]){ 0x09, 0x04 },   /* Language */
-    "SiFli",                         /* Manufacturer */
-    "VoiceStick A0 Recorder",               /* Product */
-    "20260304",                      /* Serial */
+    "Tenclass",                      /* Manufacturer */
+    "VoiceStick",                    /* Product */
+    voice_usb_serial,                      /* Serial */
 };
 
 static const uint8_t *device_descriptor_callback(uint8_t speed)
@@ -118,17 +120,68 @@ static const struct usb_descriptor cdc_descriptor = {
 /* --- State --- */
 
 USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_read_buffer[CDC_MAX_MPS];
-USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[CDC_MAX_MPS];
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[1024];
 
 static volatile bool tx_busy;
 static volatile uint32_t verify_length;
-static volatile bool ack_pending;
-static volatile bool g_dfu_trigger_requested = false;
+enum reboot_target { NO_REBOOT, BOOT_APP, BOOT_DFU };
+static volatile enum reboot_target ack_pending;
+static volatile enum reboot_target reboot_requested;
+static const char app_help[] = "{\"mode\":\"app\",\"protocol\":1,\"commands\":{" VS_HELP_COMMON
+    "\"RST!\":\"reboot app\",\"DFU!\":\"reboot into loader; both reply OK or BUSY\","
+    "\"APP?\":\"VSF1 + base,size,board LE u32\",\"IMG?\":\"append LE u32 length; VSC1 + CRC32,loader support LE u32\","
+    "\"BLE?\":\"12 u8: format,ready,owner,pair_window,adv_state,adv_pairing,conn_id(255=none),session,mtu_low,pair_error,disconnect_reason,id_ready\",\"LNK?\":\"VSLP + 5 LE u16: interval(1.25ms),latency,timeout(10ms),profile|attempts<<8,result\","
+    "\"SLP?\":\"VSW1 + 13 LE u32: fast,idle,wait_ms,button_flags,timeouts,events,errors,protocol,5 pin IRQ counts\",\"PWR?\":\"VSP1 + 5 LE u32: ticks,sleep_ticks,tick_hz,power_on_mode,wake_source\","
+    "\"LED?\":\"VSL1 + RGB LE u32\"}}\n";
+_Static_assert(sizeof(app_help) <= sizeof(cdc_write_buffer), "HELP reply too long");
+
+static void usb_reply(uint8_t busid, const void *data, size_t len)
+{
+    memcpy(cdc_write_buffer, data, len);
+    tx_busy = true;
+    if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, len) < 0)
+    {
+        tx_busy = false;
+        ack_pending = NO_REBOOT;
+    }
+}
 
 /* --- Endpoint callbacks --- */
 
 void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
+    if (!tx_busy && nbytes == 4)
+    {
+        if (!memcmp(cdc_read_buffer, "HELP", 4))
+            usb_reply(busid, app_help, sizeof(app_help) - 1);
+        else if (!memcmp(cdc_read_buffer, "VER?", 4))
+            usb_reply(busid, VOICESTICK_VERSION "\n", sizeof(VOICESTICK_VERSION));
+        else if (!memcmp(cdc_read_buffer, "PART", 4))
+        {
+            const struct vs_layout *map = vs_load_layout();
+            if (map)
+            {
+                uint32_t pairs[7][2];
+                for (unsigned i = 0; i < 7; i++)
+                    memcpy(pairs[i], &map->entries[i].base, 8);
+                usb_reply(busid, pairs, sizeof(pairs));
+            }
+            else if (*(const uint32_t *)VS_LAYOUT_ADDR == UINT32_MAX)
+                usb_reply(busid, vs_usb_partitions, sizeof(vs_usb_partitions));
+            else
+                usb_reply(busid, "NMAP", 4);
+        }
+        else if (!memcmp(cdc_read_buffer, "RST!", 4) || !memcmp(cdc_read_buffer, "DFU!", 4))
+        {
+            if (voice_ota_active() || reboot_requested)
+                usb_reply(busid, "BUSY", 4);
+            else
+            {
+                ack_pending = cdc_read_buffer[0] == 'R' ? BOOT_APP : BOOT_DFU;
+                usb_reply(busid, "OK", 2);
+            }
+        }
+    }
     /* Check for DFU trigger magic: AA 55 DF 00 */
     if (!tx_busy && !voice_ota_active() && nbytes == 4 &&
         cdc_read_buffer[0] == DFU_TRIGGER_MAGIC_0 &&
@@ -141,7 +194,8 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
         cdc_write_buffer[1] = DFU_TRIGGER_MAGIC_1;
         cdc_write_buffer[2] = DFU_TRIGGER_MAGIC_2;
         cdc_write_buffer[3] = DFU_TRIGGER_RSP_ACK;
-        tx_busy = ack_pending = true;
+        tx_busy = true;
+        ack_pending = BOOT_DFU;
         if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, 4) < 0)
             tx_busy = ack_pending = false;
     }
@@ -158,6 +212,13 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
         }
     }
 
+    if (!tx_busy && nbytes == 4 && memcmp(cdc_read_buffer, "UID?", 4) == 0)
+    {
+        voice_usb_identity_reply(cdc_write_buffer, "VSA1");
+        tx_busy = true;
+        if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, 36) < 0)
+            tx_busy = false;
+    }
     if (!tx_busy && nbytes == 4 && memcmp(cdc_read_buffer, "APP?", 4) == 0)
     {
         const uint32_t info[] = {HCPU_FLASH_CODE_START_ADDR, HCPU_FLASH_CODE_SIZE,
@@ -224,10 +285,10 @@ void usbd_cdc_acm_bulk_in(uint8_t busid, uint8_t ep, uint32_t nbytes)
         usbd_ep_start_write(busid, ep, NULL, 0) == 0)
         return;
     tx_busy = false;
-    if (ack_pending && nbytes == 4)
+    if (ack_pending)
     {
-        ack_pending = false;
-        g_dfu_trigger_requested = true;
+        reboot_requested = ack_pending;
+        ack_pending = NO_REBOOT;
         board_signal_work();
     }
 }
@@ -306,6 +367,7 @@ static void usbd_event_handler(uint8_t busid, uint8_t event)
 
 static void usb_dfu_init(void)
 {
+    voice_usb_init_serial();
     usbd_desc_register(0, &cdc_descriptor);
     usbd_add_interface(0, usbd_cdc_acm_init_intf(0, &intf0));
     usbd_add_interface(0, usbd_cdc_acm_init_intf(0, &intf1));
@@ -354,9 +416,13 @@ void usb_dfu_poll(void)
         }
         rt_hw_interrupt_enable(irq);
     }
-    if (g_dfu_trigger_requested)
+    if (reboot_requested)
     {
-        g_dfu_trigger_requested = false;
-        dfu_enter_dfu_mode();
+        enum reboot_target target = reboot_requested;
+        reboot_requested = NO_REBOOT;
+        if (target == BOOT_DFU)
+            dfu_enter_dfu_mode();
+        else
+            drv_reboot();
     }
 }

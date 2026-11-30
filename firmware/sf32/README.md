@@ -50,6 +50,10 @@ NOR Flash 以 8 MiB 为容量上限，地址范围为 `0x12000000` 至 `0x127FFF
 
 USB loader 直接更新 A 槽。通过 BLE 升级时，桌面端逐包等待写入应答。App 用 4 KiB 缓冲拼接蓝牙数据，每收满一个扇区就擦写 B 槽，最后一段按实际长度写入。只有收到结束指令、确认长度和镜像布局，并从 B 槽回读核对整包 CRC32 后，才设置待安装标记。中途断开或取消时，仍从 A 槽启动。支持 BLE 升级的 loader 从 B 槽安装已校验的新镜像，校验 A 槽之后才清除待安装标记。在复制过程中掉电时，下次启动会重新校验并继续复制。当前运行地址始终在 A 槽。
 
+从 loader 1.4.0 起，板级 `ptab.json` 同时生成 SiFli 启动表和 VoiceStick 分区描述。描述位于 ftab 内偏移 `0x7000`，随出厂 `ftab.bin` 写入。具有相同 SF32LB52 启动约定、8 MiB NOR 地址窗口、loader 链接地址和升级标志位置的板子可以使用同一份 loader 二进制。App 和启动表仍须与目标布局匹配。旧板需通过 UART 同时安装匹配的描述和 loader；仅通过网页更新 App 不会改变布局。
+
+加载时检查格式版本、CRC32、扇区对齐、角色、重叠、地址边界和 SiFli 启动表中的启动关键分区。USB `MAP?` 返回完整描述：`VSM1`、小端 uint16 版本和条目数、每项四个小端 uint32（角色、标志、绝对起址、长度），末尾为前述字节的 CRC32。角色 1～7 依次是表、loader、bootloader、DFU KV、BLE KV、App A、App B；额外 NOR 区域在 ptab 中声明唯一的整数 `vs_role`（≥8），可配置 `vs_read_only: true` 保护该区免于原始写入。`PART` 保留原七对起址和长度的应答格式。描述缺失或校验失败时 loader 返回 `NMAP`，保留按偏移的 `READ`，拒绝 `WRIT` 和镜像安装。分区查询不读取分区内部的配置记录。
+
 旧板若使用不同分区布局，通过 UART 完整安装同一套固件表、bootloader、USB loader 和 App。新布局改变了 KVDB 和 App 的地址，迁移后可能需要重新配对。
 
 ## 编译
@@ -68,6 +72,18 @@ scons --board=sf32lb52-lcd_n16r8_hcpu -j8
 python firmware/sf32/tools/provision.py --port /dev/ttyUSB0
 ```
 
+新版应用的 USB 串口名为 `VoiceStick`，升级时显示为 `VoiceStick Updater`。两者使用同一块芯片的 eFuse UID 作为 USB 序列号。配套网页在首次选板后会按 UID 自动重连并校验；旧板仍可手动选择串口。
+
+USB loader 的版本在 `loader/project/loader_version.h` 中独立维护。从新打开的 CDC 端口发送 `LVR?`，应答为 4 字节 ASCII `VLV1` 加主、次、修订三个单字节数值。网页在写入前显示这个版本；旧 loader 查询超时后继续使用原 DFU 流程。
+
+从 loader 1.1.0 和配套 App 起，主机可在板载 USB-C 打开 CDC、置 DTR，发送四字节 `HELP`（无换行），读取一行 JSON 确认当前模式和支持的管理命令。每条管理命令单独打开一次 CDC 并作为第一笔写入。两种模式都支持 `VER?`（当前程序的版本文本）、`PART`（七对小端 uint32 起址和长度，顺序见 HELP）和 `RST!`（重启回 App）。App 另支持 `DFU!` 进入 loader。重启请求回复 `OK` 或 `BUSY`；loader 在可安全退出时才接受 `RST!`。DFU 二进制传输沿用 SiFli DFU V2。
+
+loader 1.2.0 的只读命令 `READ` 支持整个产品 NOR 窗口。发送 ASCII `READ`，紧跟两个小端 uint32：相对 `0x12000000` 的字节偏移和本次长度（1～508）。成功返回四字节 `DATA` 加等长原始字节；范围或请求长度错误返回 `RANG`，升级中返回 `BUSY`。按上述 CDC 打开规则逐块读取即可。可用 `PART` 找到分区起址，也可以直接用偏移；读取本身不解析配置格式。配置区原始数据可能包含蓝牙配对信息。
+
+loader 1.3.0 支持按偏移写 Flash。在设备已进入 loader 时运行 `python firmware/sf32/tools/write_flash.py --port /dev/ttyACM0 <偏移> <文件>`。偏移相对于 `0x12000000`；工具按 4 KiB 扇区读、合并、写入并整扇区读回比对，保留首尾扇区内文件范围之外的数据。写入期间保持供电。一次写入跨多个扇区时，每个扇区独立提交，断电后需重新校验。分区表、正在执行的 loader 和 bootloader 通过调试 UART 更新。网页的“开始烧录”继续使用原有 App DFU 流程。
+
+维护协议：在新打开的 CDC 上发送 `WRIT` 加两个小端 uint32（4 KiB 对齐的偏移、完整扇区 CRC32）。检查返回的 `PLAN` 和两个小端 uint32（偏移、擦除长度），然后在同一个连接发送 4096 字节。收到 `RCVD` 表示扇区已完整接收；新打开 CDC 发送 `WSTA` 查询结果。只有 CRC 匹配时才开始擦除，写后逐字节核对才返回 `DONE`。`BUSY` 表示处理中，`CRC!` 表示输入校验失败，`FAIL` 表示失败。检查结果后可用 `READ` 独立回读。传完前关闭串口会丢弃未完成的数据。
+
 日常升级在仓库根目录执行下列命令。工具读取当前 App 的分区信息，检查候选镜像和 USB 物理端口，随后进入 DFU。设备重新枚举后，工具从运行中的 App 读取 CRC，与待烧录镜像比对。
 
 ```bash
@@ -81,7 +97,8 @@ python firmware/sf32/tools/update_usb.py
 已有 A0 先通过上面的 UART 完整烧录流程安装一次新版 bootloader。日常通过 USB 更新的 `main.bin` 只包含 App。
 
 1. 接好电池，按住右侧取消键 SW4，再给主控上电或复位。bootloader 会检查 PA34 连续约 30 ms 为高电平，然后启动独立的 USB DFU loader。设备出现后即可松键，避免持续按到约 10 秒触发硬件复位。
-2. 在上面的工程目录运行以下命令，将端口替换为 loader 实际枚举的端口。手动进入 loader 后省略 `--trigger`。
+2. 在网页选择 SF32，点击“开始烧录”，选择这块板。网页会识别当前模式；如果已经进入 loader，就直接写入。新版 loader 等待时绿灯双闪。若误入且原 App 有效，先松开右键，再短按并松开一次即可重启回 App。擦写开始后会锁住这个退出操作。
+3. 如使用命令行，在上面的工程目录运行以下命令，将端口替换为 loader 实际枚举的端口。手动进入 loader 后省略 `--trigger`。
 
    ```bash
    python "$SIFLI_SDK/example/dfu_v2/cdc/app/dfu_v2_cdc_tool.py" \

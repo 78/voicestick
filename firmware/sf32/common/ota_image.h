@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "ptab.h"
+#include "flash_layout.h"
 
 /* These constants bind BLE updates to a VoiceStick binary built for this
  * flash layout. Host-side release hashes still verify the download. */
@@ -12,6 +13,7 @@ struct vs_image_tag
     uint32_t app_base, app_limit, store_base, store_limit;
 };
 #define VS_TAG(kind) {kind, HCPU_FLASH_CODE_START_ADDR, HCPU_FLASH_CODE_SIZE, APP_SLOT_B_START_ADDR, APP_SLOT_B_SIZE}
+#define VS_RUNTIME_LOADER_TAG {"VS-SF32-loader-map1", 0, 0, 0, 0}
 #define VS_INSTALL_NAME "VoiceStick-staged-v1"
 
 static inline bool vs_find_tag(const uint8_t *image, uint32_t len, const struct vs_image_tag *tag)
@@ -40,8 +42,19 @@ static inline bool vs_loader_supports_install(void)
     static const struct vs_image_tag expected = VS_TAG("VS-SF32-loader-v1");
     const uint8_t *image = (const uint8_t *)DFU_V2_LOADER_START_ADDR;
     uint32_t length = DFU_V2_LOADER_SIZE - 4096;
-    return vs_vectors_valid(image, DFU_V2_LOADER_START_ADDR, length) &&
-           vs_find_tag(image, length, &expected);
+    if (!vs_vectors_valid(image, DFU_V2_LOADER_START_ADDR, length))
+        return false;
+    static const struct vs_image_tag dynamic = VS_RUNTIME_LOADER_TAG;
+    if (vs_find_tag(image, length, &dynamic))
+    {
+        const struct vs_layout *map = vs_load_layout();
+        return map && !map->entries[VS_APP-1].flags && !map->entries[VS_STAGE-1].flags &&
+               map->entries[VS_APP-1].base == expected.app_base &&
+               map->entries[VS_APP-1].size == expected.app_limit &&
+               map->entries[VS_STAGE-1].base == expected.store_base &&
+               map->entries[VS_STAGE-1].size == expected.store_limit;
+    }
+    return vs_find_tag(image, length, &expected);
 }
 
 static inline bool vs_app_image_valid(const uint8_t *image, uint32_t size)
