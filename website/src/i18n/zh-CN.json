@@ -7,9 +7,10 @@
   "hero": {
     "eyebrow": "BLE 随身语音输入器",
     "title": "VoiceStick",
-    "lead": "适用于 M5Stack StickS3、VoiceStick C3 v1 和 MagiClick 2P5 的随身语音输入器。通过 BLE 低功耗蓝牙连接 macOS 或 Windows，并把识别后的文本输入到当前光标位置。",
+    "lead": "适用于 M5Stack StickS3、VoiceStick C3 v1 和 MagiClick 2P5 的随身语音输入器。通过 BLE 低功耗蓝牙连接 macOS、Windows 或 Linux，并把识别后的文本输入到当前光标位置。",
     "downloadMac": "下载 macOS",
     "downloadWindows": "下载 Windows",
+    "downloadLinux": "下载 Linux（.deb，x86-64）",
     "flash": "在线烧录固件",
     "source": "查看源码",
     "imageAlt": "VoiceStick 基于 M5Stack StickS3 的随身语音输入器"

@@ -52,8 +52,8 @@ https://78.github.io/voicestick/appcast.xml
    - `sparkle:edSignature`: content from `build/VoiceStick-<version>.signature`
    - `length`: byte size from `wc -c build/VoiceStick-<version>.zip`
 
-The deployed homepage shows the versions of the current macOS DMG and Windows
-MSI selected from GitHub Releases. The browser flasher reads the selected
+The deployed homepage links to the latest macOS DMG, Windows MSI, and Linux
+amd64 Debian package selected independently from published GitHub releases. The browser flasher reads the selected
 board's manifest and downloads its `merged_url`. The deployed site uses the
 Pages manifests. Local builds default to the corresponding OSS manifests.
 

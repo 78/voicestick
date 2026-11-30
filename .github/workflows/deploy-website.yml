@@ -36,7 +36,7 @@ jobs:
         run: npm ci
         working-directory: website
 
-      - name: Update appcast from the latest macOS and Windows releases
+      - name: Select desktop downloads and update appcast
         run: |
           set -euo pipefail
           curl -fsSL "https://78.github.io/voicestick/appcast.xml" \
@@ -45,18 +45,20 @@ jobs:
             def asset($name): first(.assets[] | select(.name == $name and .size > 0)) // null;
             add
             | map(select((.draft or .prerelease) | not)
-                | select(.tag_name | test("^((macos|windows)-)?v[0-9]+[.][0-9]+[.][0-9]+$")))
-            | map((.tag_name | sub("^((macos|windows)-)?v"; "")) as $version | {
+                | select(.tag_name | test("^((macos|windows|linux)-)?v[0-9]+[.][0-9]+[.][0-9]+$")))
+            | map((.tag_name | sub("^((macos|windows|linux)-)?v"; "")) as $version | {
                 tag: .tag_name, version: $version, notes: (.body // ""),
                 dmg: asset("VoiceStick-" + $version + ".dmg"),
                 zip: asset("VoiceStick-" + $version + ".zip"),
                 signature: asset("VoiceStick-" + $version + ".signature"),
-                msi: asset("VoiceStick_" + $version + ".msi")
+                msi: asset("VoiceStick_" + $version + ".msi"),
+                deb: asset("voicestick_" + $version + "_amd64.deb")
               })
             | sort_by(.version | split(".") | map(tonumber)) | reverse
             | {
                 mac: (first(.[] | select((.tag | test("^(macos-)?v")) and .dmg and .zip and .signature)) // null),
-                windows: (first(.[] | select(.msi)) // null)
+                windows: (first(.[] | select(.msi)) // null),
+                linux: (first(.[] | select((.tag | startswith("linux-v")) and .deb)) // null)
               }
           ')"
           mac_tag="$(jq -er '.mac.tag' <<< "$releases")"
@@ -78,6 +80,10 @@ jobs:
               --msi-length "$(jq -er '.windows.msi.size' <<< "$releases")"
               --msi-release-notes "$(jq -r '.windows.notes' <<< "$releases")"
             )
+          fi
+          if jq -e '.linux' <<< "$releases" > /dev/null; then
+            echo "VITE_LINUX_RELEASE_VERSION=$(jq -er '.linux.version' <<< "$releases")" >> "$GITHUB_ENV"
+            echo "VITE_LINUX_DOWNLOAD_URL=$(jq -er '.linux.deb.browser_download_url' <<< "$releases")" >> "$GITHUB_ENV"
           fi
           python3 scripts/update-appcast.py "${args[@]}"
           echo "VITE_RELEASE_VERSION=$version" >> "$GITHUB_ENV"

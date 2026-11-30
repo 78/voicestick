@@ -13,6 +13,8 @@ const macVersion = import.meta.env.VITE_RELEASE_VERSION || packageInfo.version
 const windowsVersion = import.meta.env.VITE_WINDOWS_RELEASE_VERSION || packageInfo.version
 const macDownloadUrl = import.meta.env.VITE_MAC_DOWNLOAD_URL || `${releaseUrl}/download/v${macVersion}/VoiceStick-${macVersion}.dmg`
 const windowsDownloadUrl = import.meta.env.VITE_WINDOWS_DOWNLOAD_URL || `${releaseUrl}/download/v${windowsVersion}/VoiceStick_${windowsVersion}.msi`
+const linuxVersion = import.meta.env.VITE_LINUX_RELEASE_VERSION
+const linuxDownloadUrl = import.meta.env.VITE_LINUX_DOWNLOAD_URL
 const firmwareBase = 'https://xiaozhi-voice-assistant.oss-cn-shenzhen.aliyuncs.com/voicestick/firmwares'
 const boards = {
   stick_s3: {
@@ -296,6 +298,9 @@ async function flashFirmware() {
           </a>
           <a class="button primary windows" :href="windowsDownloadUrl">
             {{ t('hero.downloadWindows') }} <span class="download-version">{{ windowsVersion }}</span>
+          </a>
+          <a v-if="linuxDownloadUrl && linuxVersion" class="button primary" :href="linuxDownloadUrl">
+            {{ t('hero.downloadLinux') }} <span class="download-version">{{ linuxVersion }}</span>
           </a>
         </div>
       </div>
