@@ -81,7 +81,9 @@ All multibyte fields are **little-endian**. All v2 frames begin with `uint8_t ve
 
 ### Control Single JSON Frame (`type = 0x10`)
 
-Used on `control_rx` and `control_tx` whenever the UTF-8 JSON fits in a single ATT packet (`4 + payload_len <= ATT_MTU - 3`, i.e., `payload_len <= 178` at baseline ATT MTU 185, or `<= 240` at preferred ATT MTU 247):
+Desktop clients limit each control frame to `min(ATT_MTU - 3, 244)` bytes to fit the SF32 control characteristic.
+
+Used on `control_rx` and `control_tx` whenever the UTF-8 JSON fits in the frame budget (`4 + payload_len <= frame_budget`, i.e., `payload_len <= 178` at baseline ATT MTU 185, or `<= 240` at preferred ATT MTU 247):
 
 ```text
 struct ControlJsonFrame {
@@ -544,13 +546,15 @@ The desktop app owns all product workflows on top of Protocol v2 primitives:
 
 ## BLE OTA (v1 — Unchanged)
 
-The firmware uses a custom OTA channel over the same Voice Stick service (`ota_rx` / `ota_tx`). Desktop apps write OTA `begin` and `end` frames with BLE write-with-response, and stream OTA `data` frames with write-without-response using BLE flow control. The device sends progress notifications roughly every 32 KB of accepted firmware data.
+The firmware uses a custom OTA channel over the same Voice Stick service (`ota_rx` / `ota_tx`). Desktop apps write OTA `begin` and `end` frames with BLE write-with-response, and choose the data write mode from the receiver capabilities. SF32 uses one write-with-response per data frame while it programs flash. Other boards can stream write-without-response when supported. The device sends progress notifications roughly every 32 KB of accepted firmware data.
 
 When OTA begins (`OtaBeginFrame`), firmware immediately closes any active v2 streams (emitting `AudioStreamFrame(END)` if `audio_in` was capturing, followed by `stream.closed` with `reason: "ota"`), rejects new `stream.start` requests with `error.code = "busy"`, and pauses display dimming and deep sleep timers.
 
-The desktop app starts OTA for one connected device at a time. It discovers updates from the latest firmware manifest, downloads the manifest `ota_url`, verifies byte size and SHA-256, then sends the verified app-slot image over BLE. The browser flasher uses the manifest `merged_url` instead because USB flashing writes a merged image at offset `0x0`.
+The desktop app starts OTA for one connected device at a time. It discovers updates from the latest firmware manifest, downloads the manifest `ota_url`, verifies byte size and SHA-256, then sends the verified app-slot image over BLE. For ESP boards, the browser flasher uses the manifest `merged_url` instead because USB flashing writes a merged image at offset `0x0`.
 
-The 8 MB flash layout uses two 3 MB OTA app slots and keeps the remaining flash as a reserved SPIFFS data partition:
+On SF32, the loader installs the verified image from slot B into slot A after reboot. See the [SF32 flash layout and USB recovery procedure](../firmware/sf32/README.md).
+
+The ESP32 8 MB flash layout uses two 3 MB OTA app slots and keeps the remaining flash as a reserved SPIFFS data partition:
 
 | Name | Offset | Size |
 | --- | ---: | ---: |

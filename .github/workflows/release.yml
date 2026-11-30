@@ -47,7 +47,8 @@ jobs:
           boards='[
             {"label":"M5Stack StickS3","board":"m5stack_stick_s3","chip":"esp32s3","hardware":"stick_s3","slug":"sticks3","subdir":""},
             {"label":"VoiceStick C3","board":"voicestick_c3","chip":"esp32c3","hardware":"voicestick_c3","slug":"c3","subdir":"/voicestick_c3"},
-            {"label":"MagiClick 2P5","board":"magiclick_2p5","chip":"esp32s3","hardware":"magiclick_2p5","slug":"magiclick_2p5","subdir":"/magiclick_2p5"}
+            {"label":"MagiClick 2P5","board":"magiclick_2p5","chip":"esp32s3","hardware":"magiclick_2p5","slug":"magiclick_2p5","subdir":"/magiclick_2p5"},
+            {"label":"VoiceStick SF32","board":"voicestick_sf32","chip":"sf32lb52","hardware":"voicestick_sf32","slug":"sf32","subdir":"/voicestick_sf32"}
           ]'
           case "$tag_prefix" in
               v) kind=combined; name="VoiceStick $version" ;;
@@ -108,7 +109,35 @@ jobs:
         with:
           ref: refs/tags/${{ needs.resolve-release.outputs.tag }}
 
+      - name: Checkout SiFli SDK
+        if: matrix.chip == 'sf32lb52'
+        uses: actions/checkout@v4
+        with:
+          repository: OpenSiFli/SiFli-SDK
+          ref: v2.5.2
+          submodules: recursive
+          path: sifli-sdk
+
+      - name: Install uv for SiFli
+        if: matrix.chip == 'sf32lb52'
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build SF32 application and UART commissioning kit
+        if: matrix.chip == 'sf32lb52'
+        env:
+          ALIYUN_OSS_PUBLIC_BASE_URL: ${{ vars.ALIYUN_OSS_PUBLIC_BASE_URL }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX }}
+        run: |
+          ./sifli-sdk/install.sh
+          source sifli-sdk/export.sh
+          (cd firmware/sf32/app/project && scons --board=sf32lb52-lcd_n16r8_hcpu -j"$(nproc)")
+          base="${ALIYUN_OSS_PUBLIC_BASE_URL:-https://xiaozhi-voice-assistant.oss-cn-shenzhen.aliyuncs.com}"
+          prefix="${ALIYUN_OSS_PREFIX:-voicestick/firmwares}"
+          python firmware/sf32/tools/package_release.py --out dist/voicestick_sf32 \
+            --public-base "${base%/}/${prefix#/}"
+
       - name: Build firmware and merged image
+        if: matrix.chip != 'sf32lb52'
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: release-v6.1
@@ -126,6 +155,7 @@ jobs:
             python -m esptool --chip ${{ matrix.chip }} merge-bin -o "$out/$name-merged-$version.bin" @flash_args
 
       - name: Stage firmware checksums and manifest
+        if: matrix.chip != 'sf32lb52'
         run: |
           set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" dist
@@ -310,7 +340,12 @@ jobs:
               dir="dist$subdir"
               ota="$dir/voicestick-firmware-$slug-ota-$version.bin"
               merged="$dir/voicestick-firmware-$slug-merged-$version.bin"
-              images=("$ota" "$ota.sha256" "$merged" "$merged.sha256")
+              if [[ "$hardware" == voicestick_sf32 ]]; then
+                  factory="$dir/voicestick-firmware-$slug-factory-$version.zip"
+                  images=("$ota" "$ota.sha256" "$factory" "$factory.sha256")
+              else
+                  images=("$ota" "$ota.sha256" "$merged" "$merged.sha256")
+              fi
               manifest="$dir/manifest.json"
               jq -e --arg hardware "$hardware" --arg version "$version" \
                 '.hardware == $hardware and .version == $version' "$manifest" > /dev/null

@@ -8,7 +8,7 @@ Hold the front button on the StickS3 to record. When you release it, the macOS m
 
 ## Project Layout
 
-- `firmware/`: ESP-IDF firmware, with board support under `firmware/boards/`.
+- `firmware/` contains the ESP-IDF project and its board support under `boards/`. [SF32 A0 firmware](firmware/sf32/) builds separately with SiFli SDK.
 - [Build a VoiceStick C3 v1](hardware/README.md) — KiCad project, PCB fabrication files, printable enclosure and ESP32-C3 flashing instructions.
 - `desktop/macos/`: Swift Package for the native macOS menu bar app.
 - `desktop/windows/`: Windows desktop app workspace.

@@ -3,7 +3,7 @@
 VoiceStick releases have three moving parts:
 
 - macOS app: built, signed, notarized, and uploaded by GitHub Actions.
-- StickS3, VoiceStick C3, and MagiClick 2P5 firmware: built by GitHub Actions and uploaded to Aliyun OSS and GitHub Releases.
+- StickS3, VoiceStick C3, MagiClick 2P5, and VoiceStick SF32 firmware: built by GitHub Actions and uploaded to Aliyun OSS and GitHub Releases.
 - Windows app: built and signed manually on the Windows signing machine, then uploaded to the matching GitHub Release.
 
 The Windows package is the special case because the signing certificate is local hardware or local machine state. The release process supports either order:
@@ -46,17 +46,19 @@ Push a tag that matches that version and the boards you want to release.
 
 | Tag | Firmware published |
 | --- | --- |
-| `firmware-v<version>` | All three boards |
+| `firmware-v<version>` | All four boards |
 | `firmware-m5stack_stick_s3-v<version>` | M5Stack StickS3 |
 | `firmware-voicestick_c3-v<version>` | VoiceStick C3 |
 | `firmware-magiclick_2p5-v<version>` | MagiClick 2P5 |
+| `firmware-voicestick_sf32-v<version>` | VoiceStick SF32 |
 
 For example, tag the release commit with `firmware-magiclick_2p5-v0.5.1`
 to publish MagiClick 2P5 firmware `0.5.1`. To rerun a firmware release manually,
 enter the existing tag in the **Release Build** workflow's `tag` field.
 
-The workflow publishes OTA images, merged images, and manifests for the selected
-boards. Each selected board's OSS `latest/manifest.json` is updated, and GitHub
+The workflow publishes an OTA image and manifest for each selected board.
+ESP boards also get a merged image. SF32 gets a UART factory ZIP containing
+the images and provisioning tool. Each selected board's OSS `latest/manifest.json` is updated, and GitHub
 Pages picks up those manifests on the next deployment. Other boards keep their
 current OTA versions. The desktop apps use separate version and release tags.
 
@@ -71,7 +73,8 @@ the version requirement for that platform. Older apps ignore the field.
 GitHub Pages serves the manifests for current clients. The release also
 updates the existing OSS manifests for installed clients that use those URLs.
 Verify that each selected board's Pages manifest reports the new firmware and
-minimum app versions and that its OTA and merged URLs are reachable.
+minimum app versions. Verify the OTA URL for each board, the merged URL for ESP
+boards, and the factory ZIP in the SF32 release assets.
 
 ## macOS-Only Release
 

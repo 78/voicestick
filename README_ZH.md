@@ -11,7 +11,8 @@ Voice Stick 是一个适用于 macOS、Windows 和 Linux 的蓝牙语音输入�
 | 目录 | 内容 |
 | --- | --- |
 | [hardware/](hardware/README_ZH.md) | 自研硬件的 KiCad 工程、制造文件、外壳和装配说明 |
-| [firmware/](firmware/) | ESP-IDF 固件。每种板型在 `boards/` 下有自己的实现 |
+| [firmware/](firmware/) | ESP-IDF 工程，乐鑫板型在 `boards/` 下 |
+| [firmware/sf32/](firmware/sf32/) | 思澈 A0 固件，使用 SiFli SDK 独立构建 |
 | [desktop/macos/](desktop/macos/) | Swift 原生菜单栏应用 |
 | [desktop/windows/](desktop/windows/README.md) · [desktop/linux/](desktop/linux/README.md) | 各桌面平台的工程和构建说明 |
 | [docs/](docs/) | BLE 协议、火山引擎 ASR 和发布流程 |
