@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ESPLoader, Transport } from 'esptool-js'
+import { checkImage, enterLoader, upload, verifyRunning } from './sf32-dfu'
 import { setLocale } from './i18n'
 import productPhoto from './assets/sticks3.png'
 import packageInfo from '../package.json'
@@ -29,6 +30,12 @@ const boards = {
     manifestUrl: import.meta.env.VITE_C3_FIRMWARE_MANIFEST_URL || `${firmwareBase}/voicestick_c3/latest/manifest.json`,
     flashFreq: 'keep',
   },
+  voicestick_sf32: {
+    name: 'VoiceStick SF32',
+    chip: 'SF32LB52',
+    manifestUrl: import.meta.env.DEV ? '/sf32-release/latest/manifest.json' : `${import.meta.env.BASE_URL}firmwares/voicestick_sf32/latest/manifest.json`,
+    portFilters: [{ usbVendorId: 0x38f4, usbProductId: 1 }],
+  },
   magiclick_2p5: {
     name: 'MagiClick 2P5',
     chip: 'ESP32-S3',
@@ -50,6 +57,8 @@ const serialSupported = computed(() => typeof navigator !== 'undefined' && 'seri
 const canFlash = computed(() => serialSupported.value && !flashing.value)
 
 const flashing = ref(false)
+const sf32Phase = ref('')
+let sf32Update
 const flashStatus = ref('idle')
 const flashProgress = ref(0)
 const showFlashProgress = computed(() =>
@@ -66,6 +75,8 @@ const manifestRequests = new Map()
 const firmwareManifest = computed(() => manifests.value[selectedBoardID.value])
 
 watch(selectedBoardID, (boardID) => {
+  sf32Phase.value = ''
+  sf32Update = undefined
   flashStatus.value = 'idle'
   flashProgress.value = 0
   flashError.value = ''
@@ -130,7 +141,13 @@ async function fetchFirmware(boardID) {
   appendLog(t('flasher.log.downloading'))
 
   const manifest = await loadFirmwareManifest(boardID)
-  const response = await fetch(manifest.merged_url, { cache: 'no-store' })
+  let url = manifest.merged_url
+  if (boardID === 'voicestick_sf32') {
+    url = manifest.ota_url
+    const base = firmwareBase + '/voicestick_sf32/'
+    if (import.meta.env.DEV && url.startsWith(base)) url = '/sf32-release/' + url.slice(base.length)
+  }
+  const response = await fetch(url, { cache: 'no-store' })
   if (!response.ok) {
     throw new Error(t('flasher.error.downloadFailed', { status: response.status }))
   }
@@ -152,7 +169,9 @@ function loadFirmwareManifest(boardID) {
           throw new Error()
         }
         const manifest = await response.json()
-        if (manifest?.hardware !== boardID || !manifest.version || !manifest.merged_url) {
+        if (manifest?.hardware !== boardID || !manifest.version || !(boardID === 'voicestick_sf32'
+          ? manifest.ota_url && /^[a-f0-9]{64}$/.test(manifest.ota_sha256) && Number.isSafeInteger(manifest.ota_size)
+          : manifest.merged_url)) {
           throw new Error()
         }
         manifests.value[boardID] = manifest
@@ -189,6 +208,28 @@ async function flashFirmware() {
 
     port = await navigator.serial.requestPort({ filters: board.portFilters })
     flashStatus.value = 'connecting'
+    if (boardID === 'voicestick_sf32') {
+      if (!sf32Phase.value) {
+        const image = await fetchFirmware(boardID)
+        const checksum = await checkImage(image, firmwareManifest.value)
+        await enterLoader(port)
+        sf32Update = { image, checksum }
+        sf32Phase.value = 'loader'
+        flashStatus.value = 'selectLoader'
+      } else if (sf32Phase.value === 'loader') {
+        flashStatus.value = 'flashing'
+        await upload(port, sf32Update.image, sf32Update.checksum, percent => { flashProgress.value = percent })
+        sf32Phase.value = 'verify'
+        flashStatus.value = 'selectApp'
+      } else {
+        const crc = await verifyRunning(port, sf32Update.image.length, sf32Update.checksum)
+        appendLog('CRC32 ' + crc)
+        sf32Phase.value = ''
+        sf32Update = undefined
+        flashStatus.value = 'done'
+      }
+      return
+    }
     transport = new Transport(port, false)
     const loader = new ESPLoader({
       transport,
@@ -244,7 +285,7 @@ async function flashFirmware() {
     appendLog(t('flasher.log.done'))
   } catch (error) {
     if (flashStatus.value === 'selecting' && error?.name === 'NotFoundError') {
-      flashStatus.value = 'idle'
+      flashStatus.value = sf32Phase.value === 'loader' ? 'selectLoader' : sf32Phase.value === 'verify' ? 'selectApp' : 'idle'
     } else {
       const message = error?.message || String(error)
       flashError.value = message
@@ -361,9 +402,9 @@ async function flashFirmware() {
 
           <div class="flasher-actions">
             <button class="button primary" type="button" :disabled="!canFlash" @click="flashFirmware">
-              {{ t('flasher.button.start') }}
+              {{ t('flasher.button.' + (sf32Phase || 'start')) }}
             </button>
-            <a v-if="firmwareManifest" class="button secondary" :href="firmwareManifest.merged_url">
+            <a v-if="firmwareManifest" class="button secondary" :href="firmwareManifest.merged_url || firmwareManifest.ota_url">
               {{ t('flasher.button.download') }}
             </a>
             <button v-else class="button secondary" type="button" disabled>{{ t('flasher.button.download') }}</button>

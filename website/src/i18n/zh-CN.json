@@ -47,11 +47,14 @@
     "boot": {
       "stick_s3": "如果连接失败，按住侧边复位键直到内部绿色 LED 闪烁，松开后重试。",
       "voicestick_c3": "如果连接失败，按住取消键（BOOT）并重启设备，进入下载模式后松开，再重试。",
-      "magiclick_2p5": "网页会通过 USB 让设备进入下载模式。"
+      "magiclick_2p5": "网页会通过 USB 让设备进入下载模式。",
+      "voicestick_sf32": "需要已安装 VoiceStick USB loader。每次重启后，请重新选择同一块板。"
     },
     "button": {
       "start": "开始烧录",
-      "download": "下载固件"
+      "download": "下载固件",
+      "loader": "选择 loader 并写入",
+      "verify": "校验运行固件"
     },
     "progress": "烧录进度",
     "details": "烧录详情",
@@ -64,7 +67,9 @@
       "resetting": "正在重启设备",
       "done": "烧录完成",
       "restartRequired": "烧录完成，请重启设备以启动新固件。",
-      "error": "烧录失败"
+      "error": "烧录失败",
+      "selectLoader": "选择同一块板的 VoiceStick Updater 端口以写入固件。旧版显示为 DFU V2 OTA。",
+      "selectApp": "等 VoiceStick A0 Recorder 重新出现，选择它以校验运行镜像。"
     },
     "firmware": {
       "version": "固件版本 {version}"
