@@ -3,6 +3,15 @@ name: Release Linux desktop
 on:
   push:
     tags: ["linux-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Linux release tag to build
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -17,19 +26,20 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build g++ pkg-config dpkg-dev \
+          apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build g++ pkg-config dpkg-dev file \
             libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libopus-dev libatspi2.0-dev libssl-dev \
             libx11-dev libxext-dev libxtst-dev libpango1.0-dev
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Build, test and package
         id: package
         shell: bash
         run: |
           set -euo pipefail
           version=$(cat VERSION)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "linux-v$version" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_TAG" == "linux-v$version" ]]
           cmake -S desktop/linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure
@@ -63,6 +73,7 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           name: VoiceStick Linux ${{ needs.build.outputs.version }}
           body: |
             Desktop app for Debian 13 (x86-64), with Bluetooth pairing, voice input and SF32 OTA updates.
