@@ -66,7 +66,6 @@ private:
     using RpcCallback = std::function<void(std::optional<ControlRpcResponse>)>;
 
     struct DeviceSession {
-        std::uint64_t bluetooth_address = 0;
         ConnectedDevice device;
         winrt::Windows::Devices::Bluetooth::BluetoothLEDevice ble_device{nullptr};
         winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession gatt_session{nullptr};
@@ -117,6 +116,11 @@ private:
         std::function<void(bool, std::string)> completion;
         std::atomic_size_t confirmed_bytes{0};
         std::atomic_bool finished{false};
+    };
+
+    struct PendingConnection {
+        std::string device_id;
+        bool cancelled = false;
     };
 
     void StartScan();
@@ -184,10 +188,9 @@ private:
     std::set<std::string> paired_device_ids_;
     std::map<std::string, std::shared_ptr<DeviceSession>> sessions_by_device_id_;
     std::shared_ptr<FirmwareUpdateSession> firmware_update_session_;
-    std::set<std::uint64_t> connecting_addresses_;
+    std::map<std::uint64_t, PendingConnection> pending_connections_;
     bool pairing_dialog_open_ = false;
     std::set<std::uint64_t> pairing_window_addresses_;
-    std::set<std::string> cancelled_device_ids_;
     BleAdvertisementScan scan_;
     std::mutex radio_mutex_;
     winrt::Windows::Devices::Radios::Radio bluetooth_radio_{nullptr};

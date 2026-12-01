@@ -317,8 +317,7 @@ void BleCentralWin::Shutdown() {
     StopScan();
     {
         std::lock_guard lock(mutex_);
-        connecting_addresses_.clear();
-        cancelled_device_ids_.clear();
+        pending_connections_.clear();
     }
     CancelFirmwareUpdate();
     CloseSessions();
@@ -334,15 +333,37 @@ void BleCentralWin::SetPairingDialogOpen(bool open) {
 }
 
 void BleCentralWin::UpdatePairedDeviceIds(const std::vector<std::string>& ids) {
+    std::vector<std::shared_ptr<DeviceSession>> removed_sessions;
+    std::shared_ptr<FirmwareUpdateSession> removed_update;
     {
         std::lock_guard lock(mutex_);
         paired_device_ids_ = std::set<std::string>(ids.begin(), ids.end());
-        connecting_addresses_.clear();
+        for (auto& [_, pending] : pending_connections_) {
+            if (!paired_device_ids_.contains(pending.device_id)) pending.cancelled = true;
+        }
+        for (auto it = sessions_by_device_id_.begin(); it != sessions_by_device_id_.end();) {
+            if (paired_device_ids_.contains(it->first)) {
+                ++it;
+            } else {
+                removed_sessions.push_back(std::move(it->second));
+                it = sessions_by_device_id_.erase(it);
+            }
+        }
+        if (firmware_update_session_ && !paired_device_ids_.contains(firmware_update_session_->device_id)) {
+            removed_update = firmware_update_session_;
+            removed_update->finished = true;
+        }
     }
-    CloseSessions();
+    for (auto& session : removed_sessions) {
+        CloseSession(std::move(session));
+    }
     PublishConnections();
     LogBleLine("paired device list updated; restarting scan");
-    StartScan();
+    if (removed_update) {
+        FinishFirmwareUpdate(removed_update, false, "Device was removed during firmware update.");
+    } else {
+        StartScan();
+    }
 }
 
 void BleCentralWin::ConnectPairedDevice(const std::string& device_id,
@@ -366,18 +387,18 @@ void BleCentralWin::StartDirectConnect(const std::string& device_id,
                                        bool pairing) {
     {
         std::lock_guard lock(mutex_);
-        if (!pairing && pairing_dialog_open_) return;
+        if (shutting_down_ || (!pairing && pairing_dialog_open_)) return;
         paired_device_ids_.insert(device_id);
         if (sessions_by_device_id_.contains(device_id)) {
             LogBleLine("direct connect skipped: VS-" + device_id + " is already connected");
             return;
         }
-        if (connecting_addresses_.contains(bluetooth_address)) {
+        if (pending_connections_.contains(bluetooth_address)) {
             LogBleLine("direct connect skipped: " + FormatBluetoothAddress(bluetooth_address) +
                        " is already connecting");
             return;
         }
-        connecting_addresses_.insert(bluetooth_address);
+        pending_connections_.emplace(bluetooth_address, PendingConnection{device_id});
     }
     LogBleLine(std::string(pairing ? "pairing" : "direct") + " connect requested VS-" + device_id +
                " address=" + FormatBluetoothAddress(bluetooth_address) +
@@ -677,7 +698,9 @@ void BleCentralWin::CancelFirmwareUpdate() {
 
 void BleCentralWin::CancelPendingConnect(const std::string& device_id) {
     std::lock_guard lock(mutex_);
-    cancelled_device_ids_.insert(device_id);
+    for (auto& [_, pending] : pending_connections_) {
+        if (pending.device_id == device_id) pending.cancelled = true;
+    }
     LogBleLine("cancel requested for VS-" + device_id);
 }
 
@@ -764,12 +787,12 @@ void BleCentralWin::HandleAdvertisement(const BluetoothLEAdvertisementWatcher&,
     }
     {
         std::lock_guard lock(mutex_);
-        if (pairing_dialog_open_ || !paired_device_ids_.contains(*device_id)) return;
+        if (shutting_down_ || pairing_dialog_open_ || !paired_device_ids_.contains(*device_id)) return;
         if (sessions_by_device_id_.contains(*device_id)) return;
-        if (connecting_addresses_.contains(bluetooth_address)) return;
+        if (pending_connections_.contains(bluetooth_address)) return;
         // A device in its pairing window is waiting for the pairing dialog.
         if (pairing_window_addresses_.contains(bluetooth_address)) return;
-        connecting_addresses_.insert(bluetooth_address);
+        pending_connections_.emplace(bluetooth_address, PendingConnection{*device_id});
     }
 
     LogBleLine("advertisement matched VS-" + *device_id + " address=" +
@@ -934,7 +957,6 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                                                          std::string device_id,
                                                          bool pairing) {
     auto session = std::make_shared<DeviceSession>();
-    session->bluetooth_address = bluetooth_address;
     session->device = ConnectedDevice{device_id, local_name.empty() ? "VS-" + device_id : local_name};
 
     auto detach_device_handlers = [device_id](std::shared_ptr<DeviceSession> s) {
@@ -955,30 +977,15 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         }
     };
 
-    auto fail = [this, bluetooth_address, device_id, session, detach_device_handlers](const std::string& message) {
-        detach_device_handlers(session);
-        if (session && session->gatt_session) {
-            if (session->max_pdu_size_changed_token.value != 0) {
-                try { session->gatt_session.MaxPduSizeChanged(session->max_pdu_size_changed_token); } catch (...) {}
-            }
-            try {
-                session->gatt_session.MaintainConnection(false);
-                session->gatt_session.Close();
-            } catch (...) {
-            }
-            session->gatt_session = nullptr;
-        }
-        if (session && session->ble_device) {
-            try {
-                session->ble_device.Close();
-            } catch (...) {
-            }
-            session->ble_device = nullptr;
-        }
+    auto fail = [this, bluetooth_address, device_id, session](std::string message) {
+        CloseSession(session);
         {
             std::lock_guard lock(mutex_);
-            connecting_addresses_.erase(bluetooth_address);
-            cancelled_device_ids_.erase(device_id);
+            auto pending = pending_connections_.find(bluetooth_address);
+            if (pending != pending_connections_.end()) {
+                if (pending->second.cancelled) message = "cancelled";
+                pending_connections_.erase(pending);
+            }
         }
         LogBleLine("connect failed VS-" + device_id + " address=" +
                    FormatBluetoothAddress(bluetooth_address) + " reason=" + message);
@@ -989,9 +996,10 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         }
     };
 
-    const auto cancelled = [this, &device_id, pairing] {
+    const auto cancelled = [this, bluetooth_address, pairing] {
         std::lock_guard lock(mutex_);
-        return shutting_down_ || cancelled_device_ids_.contains(device_id) ||
+        const auto pending = pending_connections_.find(bluetooth_address);
+        return shutting_down_ || pending == pending_connections_.end() || pending->second.cancelled ||
                (pairing_dialog_open_ && !pairing);
     };
 
@@ -1507,12 +1515,22 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
             update_max_pdu_size(session->gatt_session, nullptr);
         }
 
-        DispatchToUiThread([this, session, device_id, bluetooth_address] {
+        DispatchToUiThread([this, session, device_id, bluetooth_address, pairing, fail] {
+            bool registered = false;
             {
                 std::lock_guard lock(mutex_);
-                session->ready = true;
-                sessions_by_device_id_[device_id] = session;
-                connecting_addresses_.erase(bluetooth_address);
+                const auto pending = pending_connections_.find(bluetooth_address);
+                if (!shutting_down_ && pending != pending_connections_.end() && !pending->second.cancelled &&
+                    (!pairing_dialog_open_ || pairing) && !sessions_by_device_id_.contains(device_id)) {
+                    session->ready = true;
+                    sessions_by_device_id_.emplace(device_id, session);
+                    pending_connections_.erase(pending);
+                    registered = true;
+                }
+            }
+            if (!registered) {
+                fail("cancelled");
+                return;
             }
             PublishConnections();
             LogBleLine("connected VS-" + device_id + "; starting Protocol v2 handshake");
@@ -2042,7 +2060,6 @@ void BleCentralWin::HandleDeviceDisconnected(const std::string& device_id,
         if (session && it->second != session) return;
         removed = std::move(it->second);
         sessions_by_device_id_.erase(it);
-        if (removed) connecting_addresses_.erase(removed->bluetooth_address);
     }
     std::shared_ptr<FirmwareUpdateSession> update_session;
     {
