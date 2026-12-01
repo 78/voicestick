@@ -1,5 +1,6 @@
 #include "ble_central_bluez.h"
 
+#include "../../shared/audio_input_stream.h"
 #include "../../shared/control_write_queue.h"
 #include "log.h"
 #include "ui_dispatch.h"
@@ -314,9 +315,7 @@ struct BleCentralBluez::Impl {
         bool control_write_in_flight = false;
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
-        std::uint16_t audio_in_stream_id = 0;
-        std::optional<InteractionMode> audio_in_mode;
-        bool audio_in_in_flight = false;
+        std::shared_ptr<AudioInputStream> audio_input = std::make_shared<AudioInputStream>();
         std::uint16_t imu_stream_id = 0;
         bool imu_in_flight = false;
         bool imu_include_gyro = false;
@@ -357,6 +356,7 @@ struct BleCentralBluez::Impl {
     std::map<std::string, guint> notify_subs;
     std::map<std::string, std::vector<GDBusProxy*>> notify_proxies;
     std::map<std::string, gint64> last_connect_try;
+    std::map<std::string, gint64> last_audio_reconnect;
     gint64 last_scan_publish_us = 0;
     std::set<std::string> cancelled;
     std::set<std::string> connecting;
@@ -912,6 +912,60 @@ struct BleCentralBluez::Impl {
         LogBle("Legacy get_device_info + ready sent to " + device_id);
     }
 
+    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode) {
+        std::shared_ptr<AudioInputStream> audio;
+        std::optional<AudioInputStream::Request> request;
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(id);
+            if (it == proto_states.end() || !it->second.initialized) return;
+            audio = it->second.audio_input;
+            request = audio->Set(mode);
+        }
+        SendAudioRequest(id, audio, request);
+    }
+
+    void SendAudioRequest(const std::string& id, std::shared_ptr<AudioInputStream> audio,
+                          std::optional<AudioInputStream::Request> request) {
+        if (!request) return;
+        bool feedback;
+        std::string path;
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(id);
+            if (!alive || it == proto_states.end() || it->second.audio_input != audio) return;
+            feedback = !it->second.info || it->second.info->output_kind.empty();
+            if (request->kind == AudioInputStream::Request::Reconnect) {
+                auto peer = sessions.find(id);
+                if (peer == sessions.end() || ota_active_device_id == id) return;
+                auto now = g_get_monotonic_time();
+                auto last = last_audio_reconnect.find(id);
+                if (last != last_audio_reconnect.end() && now - last->second < 30 * G_USEC_PER_SEC) return;
+                last_audio_reconnect[id] = now;
+                path = peer->second;
+            }
+        }
+        if (request->kind == AudioInputStream::Request::Reconnect) {
+            if (auto* device = MakeProxy(connection, path.c_str(), kDeviceIface)) {
+                Call(device, "Disconnect");
+                g_object_unref(device);
+            }
+            DropSession(id, "recovering audio input");
+            return;
+        }
+        SendRpc(id, [op = *request, feedback](std::uint32_t rpc_id) { return op.Json(rpc_id, feedback); },
+            [this, id, audio](std::optional<ControlRpcResponse> reply) {
+                std::optional<AudioInputStream::Request> next;
+                {
+                    std::lock_guard lock(mutex);
+                    auto it = proto_states.find(id);
+                    if (!alive || it == proto_states.end() || it->second.audio_input != audio) return;
+                    next = audio->Complete(reply);
+                }
+                SendAudioRequest(id, audio, next);
+            });
+    }
+
     void StartV2Handshake(const std::string& device_id) {
         SendRpc(device_id, [](std::uint32_t rpc_id) {
             return BleProtocol::RpcDeviceGetInfo(rpc_id);
@@ -996,10 +1050,7 @@ struct BleCentralBluez::Impl {
                 std::lock_guard lock(mutex);
                 auto state_it = proto_states.find(device_id);
                 if (state_it != proto_states.end()) {
-                    if (state_it->second.audio_in_stream_id == *ev.stream_id) {
-                        state_it->second.audio_in_stream_id = 0;
-                        state_it->second.audio_in_mode.reset();
-                    }
+                    state_it->second.audio_input->Closed(*ev.stream_id);
                     if (state_it->second.imu_stream_id == *ev.stream_id) {
                         state_it->second.imu_stream_id = 0;
                     }
@@ -1015,6 +1066,7 @@ struct BleCentralBluez::Impl {
     }
 
     void HandleInputFrame(const std::string& device_id, const InputStreamFrame& frame) {
+        std::shared_ptr<AudioInputStream> audio;
         bool has_gap = false;
         std::uint32_t prev_mask = 0;
         std::vector<std::string> buttons;
@@ -1029,6 +1081,7 @@ struct BleCentralBluez::Impl {
                 has_gap = true;
             }
             state.last_input_seq = frame.seq;
+            audio = state.audio_input;
             prev_mask = state.buttons_mask;
             state.buttons_mask = frame.buttons_mask;
             if (state.info) buttons = state.info->buttons;
@@ -1042,6 +1095,14 @@ struct BleCentralBluez::Impl {
             const std::uint32_t mask = 1u << bit;
             if ((diff & mask) != 0) {
                 const bool is_down = (frame.buttons_mask & mask) != 0;
+                if (is_down && buttons[bit] == "primary") {
+                    std::optional<AudioInputStream::Request> request;
+                    {
+                        std::lock_guard lock(mutex);
+                        request = audio->Next();
+                    }
+                    SendAudioRequest(device_id, audio, request);
+                }
                 owner->on_button_event(device_id, buttons[bit], is_down, frame.timestamp_ms);
             }
         }
@@ -1177,8 +1238,8 @@ struct BleCentralBluez::Impl {
                                 std::lock_guard lock(impl->mutex);
                                 auto it = impl->proto_states.find(dev_id);
                                 if (it != impl->proto_states.end() &&
-                                    it->second.audio_in_stream_id != 0 &&
-                                    it->second.audio_in_stream_id != frame->stream_id) {
+                                    it->second.audio_input->id() != 0 &&
+                                    it->second.audio_input->id() != frame->stream_id) {
                                     accept = false;
                                 } else if (it != impl->proto_states.end() && frame->IsStart() &&
                                            it->second.info && it->second.info->output_kind.empty()) {
@@ -1669,78 +1730,12 @@ void BleCentralBluez::SetDisplay(const std::string& scene,
     }
 }
 
-void BleCentralBluez::StartAudioIn(const std::string& device_id, InteractionMode mode) {
-    bool local_feedback;
-    std::uint16_t previous_stream_id = 0;
-    {
-        std::lock_guard lock(impl_->mutex);
-        auto it = impl_->proto_states.find(device_id);
-        if (it == impl_->proto_states.end() || !it->second.initialized) return;
-        if (it->second.audio_in_in_flight && it->second.audio_in_mode == mode) return;
-        if (it->second.audio_in_stream_id != 0 && it->second.audio_in_mode == mode) return;
-        previous_stream_id = it->second.audio_in_stream_id;
-        it->second.audio_in_stream_id = 0;
-        local_feedback = !it->second.info || it->second.info->output_kind.empty();
-        it->second.audio_in_mode = mode;
-        it->second.audio_in_in_flight = true;
-    }
-    const std::string trigger = mode == InteractionMode::kHoldToTalk ? "button_hold" : "button_toggle";
-    auto start_new = [this, device_id, trigger, mode, local_feedback] {
-        impl_->SendRpc(device_id, [trigger, local_feedback](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger, "primary", local_feedback);
-        }, [this, device_id, mode](std::optional<ControlRpcResponse> resp) {
-            if (!impl_->alive) return;
-            std::uint16_t stale_id = 0;
-            {
-                std::lock_guard lock(impl_->mutex);
-                auto it = impl_->proto_states.find(device_id);
-                if (it == impl_->proto_states.end()) return;
-                it->second.audio_in_in_flight = false;
-                if (!resp || resp->is_error || !resp->stream_id) {
-                    if (it->second.audio_in_mode == mode) it->second.audio_in_mode.reset();
-                    LogBle("stream.start(audio_in) failed for " + device_id);
-                    return;
-                }
-                if (it->second.audio_in_mode != mode) {
-                    stale_id = *resp->stream_id;
-                } else {
-                    it->second.audio_in_stream_id = *resp->stream_id;
-                }
-            }
-            if (stale_id != 0) {
-                impl_->SendRpc(device_id, [stale_id](std::uint32_t rpc_id) {
-                    return BleProtocol::RpcStreamStop(rpc_id, stale_id);
-                });
-            }
-        });
-    };
-    if (previous_stream_id != 0) {
-        impl_->SendRpc(device_id, [previous_stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, previous_stream_id);
-        }, [start_new = std::move(start_new)](std::optional<ControlRpcResponse>) {
-            start_new();
-        });
-    } else {
-        start_new();
-    }
+void BleCentralBluez::StartAudioIn(const std::string& id, InteractionMode mode) {
+    impl_->SetAudioInput(id, mode);
 }
 
-void BleCentralBluez::StopAudioIn(const std::string& device_id) {
-    std::uint16_t stream_id = 0;
-    {
-        std::lock_guard lock(impl_->mutex);
-        auto it = impl_->proto_states.find(device_id);
-        if (it == impl_->proto_states.end() || !it->second.initialized) return;
-        stream_id = it->second.audio_in_stream_id;
-        it->second.audio_in_stream_id = 0;
-        it->second.audio_in_mode.reset();
-        it->second.audio_in_in_flight = false;
-    }
-    if (stream_id != 0) {
-        impl_->SendRpc(device_id, [stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, stream_id);
-        });
-    }
+void BleCentralBluez::StopAudioIn(const std::string& id) {
+    impl_->SetAudioInput(id, std::nullopt);
 }
 
 void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) {

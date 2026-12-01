@@ -318,7 +318,8 @@ static void dispatch(const char *text)
             error = "busy";
         else
         {
-            if (++next_id == 0)
+            const uint16_t existing_audio = audio ? voice_audio_id() : 0;
+            if (!existing_audio && ++next_id == 0)
                 ++next_id;
             if (audio || imu)
             {
@@ -329,9 +330,11 @@ static void dispatch(const char *text)
                     if (lease && (!(ms >= 1 && ms <= INT32_MAX) || ms != (uint32_t)ms ||
                         strcmp(string_field(cJSON_GetObjectItemCaseSensitive(params, "trigger"), "mode"), "immediate")))
                         error = "invalid_params";
+                    else if (existing_audio && audio_lease_ms != (lease ? (uint32_t)ms : 0))
+                        error = "busy";
                     else
-                        error = voice_audio_open(next_id, params, buttons_mask);
-                    if (!error)
+                        error = voice_audio_open(existing_audio ? existing_audio : next_id, params, buttons_mask);
+                    if (!error && !existing_audio)
                     {
                         audio_lease_ms = lease ? (uint32_t)ms : 0;
                         audio_renewed = now_ms();
@@ -339,7 +342,7 @@ static void dispatch(const char *text)
                 }
                 else
                     error = open_imu(next_id, params);
-                snprintf(result, sizeof(result), "{\"stream_id\":%u}", next_id);
+                snprintf(result, sizeof(result), "{\"stream_id\":%u}", audio ? voice_audio_id() : next_id);
             }
             else
             {

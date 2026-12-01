@@ -423,7 +423,7 @@ std::string BleProtocol::RpcStreamStartAudioIn(std::uint32_t id, std::string_vie
     if (mode == "hold") mode = "button_hold";
     else if (mode == "toggle") mode = "button_toggle";
     return "{\"id\":" + std::to_string(id) +
-           ",\"method\":\"stream.start\",\"params\":{\"kind\":\"audio_in\","
+           ",\"method\":\"stream.start\",\"params\":{\"kind\":\"audio_in\",\"reuse_matching\":true,"
            "\"format\":{\"codec\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_ms\":60},"
            "\"trigger\":{\"mode\":\"" + JsonEscape(mode) + "\",\"button\":\"" +
            JsonEscape(button) + "\"},\"local_display_feedback\":" + (local_feedback ? "true}}" : "false}}");

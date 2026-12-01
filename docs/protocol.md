@@ -342,6 +342,7 @@ Opens a data stream and returns a connection-unique `stream_id` (`uint16`, `1..6
     - `"button_toggle"`: Starts capturing on first `button` down and stops on the next `button` down.
     - `"immediate"`: Starts capturing immediately upon `stream.start` and continues until `stream.stop` (or optional `lease_ms` expiry).
   - `local_display_feedback` (optional bool, default `false`): When `true`, firmware immediately switches the display to `recording` while local capture is active and restores the last `display.set` state when capture ends.
+  - `reuse_matching` (optional bool, default `false`): Firmware returns the current audio stream ID when the requested format, trigger, local feedback and any lease duration match. A host can retry after a lost reply without restarting capture or resetting sequence numbers. Older firmware may return `busy`.
   - `dtx` (optional bool, default `false`): Reserved for future native Opus/VAD discontinuous transmission.
 
 - **`kind: "imu"`** — Opens an uplink IMU stream (`0x03` frames on `stream_tx`) with a mandatory lease:

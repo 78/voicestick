@@ -95,10 +95,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         var lastInputSeq: UInt16?
         var buttonsMask: UInt32 = 0
 
-        var audioInStreamID: UInt16?
-        var audioInMode: InteractionMode?
-        var audioInLocalDisplayFeedback = false
-        var audioInInFlight = false
+        var audioInput: AudioInputStream?
 
         var imuStreamID: UInt16?
         var imuIncludeGyro = false
@@ -134,6 +131,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var pendingAuthorization: [UUID: [CBCharacteristic]] = [:]
     private var peerRemovedPairingIDs: Set<UUID> = []
     private var otaCharacteristics: [UUID: CBCharacteristic] = [:]
+    private var audioReconnectAt: [UUID: TimeInterval] = [:]
     private var sessions: [UUID: PeripheralSession] = [:]
     private var firmwareUpdateSession: FirmwareUpdateSession?
     private var pendingFirmwareStartWorkItem: DispatchWorkItem?
@@ -230,7 +228,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func activeAudioInStreamID(for peripheralID: UUID) -> UInt16? {
-        sessions[peripheralID]?.audioInStreamID
+        sessions[peripheralID]?.audioInput?.streamID
     }
 
     func activeImuStreamID(for peripheralID: UUID) -> UInt16? {
@@ -415,61 +413,12 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func startAudioIn(mode: InteractionMode, localDisplayFeedback: Bool = true, to peripheralID: UUID) {
         guard let session = sessions[peripheralID], session.initialized else { return }
-        if session.audioInStreamID != nil && session.audioInMode == mode {
-            return
-        }
-        if session.audioInInFlight { return }
-        if let existing = session.audioInStreamID {
-            session.audioInInFlight = true
-            session.audioInStreamID = nil
-            session.audioInMode = nil
-            sendRPC(method: "stream.stop", params: ["stream_id": Int(existing)], to: peripheralID) { [weak self] _ in
-                guard let self, let session = self.sessions[peripheralID] else { return }
-                session.audioInInFlight = false
-                self.startAudioIn(mode: mode, localDisplayFeedback: localDisplayFeedback, to: peripheralID)
-            }
-            return
-        }
-
-        session.audioInInFlight = true
-        let triggerMode = mode == .clickToTalk ? "button_toggle" : "button_hold"
-        let useLocalFeedback = localDisplayFeedback && session.info?.display?.output == nil
-        let params: [String: Any] = [
-            "kind": "audio_in",
-            "format": ["codec": "opus", "sample_rate": 16000, "channels": 1, "frame_ms": 60],
-            "trigger": ["mode": triggerMode, "button": "primary"],
-            "local_display_feedback": useLocalFeedback
-        ]
-        sendRPC(method: "stream.start", params: params, to: peripheralID) { [weak self] result in
-            guard let self, let session = self.sessions[peripheralID] else { return }
-            session.audioInInFlight = false
-            switch result {
-            case .success(let (dict, _)):
-                if let sid = dict["stream_id"] as? Int, sid > 0, sid <= Int(UInt16.max) {
-                    session.audioInStreamID = UInt16(sid)
-                    session.audioInMode = mode
-                    session.audioInLocalDisplayFeedback = useLocalFeedback
-                }
-            case .failure(let error):
-                NSLog("BLE startAudioIn failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown"): \(error.localizedDescription)")
-            }
-        }
+        let feedback = localDisplayFeedback && session.info?.display?.output == nil
+        session.audioInput?.set(.init(mode: mode, localFeedback: feedback))
     }
 
-    func stopAudioIn(for peripheralID: UUID, completion: (() -> Void)? = nil) {
-        guard let session = sessions[peripheralID] else {
-            completion?()
-            return
-        }
-        guard let existing = session.audioInStreamID else {
-            completion?()
-            return
-        }
-        session.audioInStreamID = nil
-        session.audioInMode = nil
-        sendRPC(method: "stream.stop", params: ["stream_id": Int(existing)], to: peripheralID) { _ in
-            completion?()
-        }
+    func stopAudioIn(for peripheralID: UUID) {
+        sessions[peripheralID]?.audioInput?.set(nil)
     }
 
     func startImu(
@@ -740,7 +689,24 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         connectedDevices[peripheral.identifier] = discoveredDevices[peripheral.identifier]
             ?? connectedDevice(localName: nil, peripheralName: peripheral.name)
         sessions[peripheral.identifier]?.cancelPendingRPCs()
-        sessions[peripheral.identifier] = PeripheralSession()
+        let id = peripheral.identifier
+        let session = PeripheralSession()
+        sessions[id] = session
+        session.audioInput = AudioInputStream(send: { [weak self, weak session] method, params, completion in
+            guard let self, let session, self.sessions[id] === session, session.initialized else {
+                completion(.failure(RpcError(code: "disconnected", message: "device unavailable")))
+                return
+            }
+            self.sendRPC(method: method, params: params, to: id, completion: completion)
+        }, reconnect: { [weak self, weak session] in
+            guard let self, let session, self.sessions[id] === session,
+                  self.firmwareUpdateSession?.peripheralID != id,
+                  let peer = self.peripherals[id], peer.state == .connected else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = self.audioReconnectAt[id], now - last < 30 { return }
+            self.audioReconnectAt[id] = now
+            self.central.cancelPeripheralConnection(peer)
+        })
         onConnectionChange?(currentConnectedDevices)
 
         characteristics.forEach { characteristic in
@@ -907,10 +873,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             onBatteryChanged?(peripheralID, status)
         case .streamClosed(let streamID, let reason):
             if session.inputStreamID == streamID { session.inputStreamID = nil }
-            if session.audioInStreamID == streamID {
-                session.audioInStreamID = nil
-                session.audioInMode = nil
-            }
+            session.audioInput?.closed(streamID)
             if session.imuStreamID == streamID {
                 session.imuStreamID = nil
                 session.imuIncludeGyro = false
@@ -931,8 +894,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             break
         case BleProtocol.typeAudioIn:
             guard let frame = BleProtocol.parseAudioStreamFrame(data),
-                  session.audioInStreamID == frame.streamID || frame.isEnd else { return }
-            if frame.isStart && session.audioInLocalDisplayFeedback {
+                  session.audioInput?.streamID == frame.streamID || frame.isEnd else { return }
+            if frame.isStart && session.audioInput?.localFeedback == true {
                 session.displayRequest &+= 1
                 session.lastDisplayScene = "recording"
                 session.lastDisplayText = ""
@@ -962,6 +925,9 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     action: isDown ? .down : .up,
                     timestampMs: UInt64(frame.timestampMs)
                 )
+                if isDown && input.id == "primary" {
+                    session.audioInput?.retryIfNeeded()
+                }
                 onButtonInput?(peripheralID, input)
             }
         default:

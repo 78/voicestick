@@ -464,61 +464,60 @@ void BleCentralWin::WriteDisplay(const std::string& device_id, std::shared_ptr<D
     }, std::chrono::milliseconds(3000), ControlUpdate::kDisplay);
 }
 
-void BleCentralWin::StartAudioIn(const std::string& device_id, InteractionMode mode) {
-    std::shared_ptr<DeviceSession> session;
-    std::uint16_t previous_stream_id = 0;
-    {
-        std::lock_guard lock(mutex_);
-        auto it = sessions_by_device_id_.find(device_id);
-        if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
-        session = it->second;
-        if (session->audio_in_stream_id && session->audio_in_mode == mode) return;
-        previous_stream_id = session->audio_in_stream_id;
-        session->audio_in_stream_id = 0;
-    }
-    const std::string trigger = mode == InteractionMode::kHoldToTalk ? "button_hold" : "button_toggle";
-    auto start_new = [this, device_id, session, trigger, mode] {
-        const bool local_feedback = !session->info || session->info->output_kind.empty();
-        SendRpc(device_id, session, [trigger, local_feedback](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartAudioIn(rpc_id, trigger, "primary", local_feedback);
-        }, [this, device_id, session, mode](std::optional<ControlRpcResponse> resp) {
-            if (!resp || resp->is_error || !resp->stream_id) {
-                LogBleLine("stream.start(audio_in) failed VS-" + device_id +
-                           (resp && resp->is_error ? " code=" + resp->error_code : " timeout"));
-                return;
-            }
-            std::lock_guard lock(mutex_);
-            session->audio_in_stream_id = *resp->stream_id;
-            session->audio_in_mode = mode;
-        });
-    };
-    if (previous_stream_id != 0) {
-        SendRpc(device_id, session, [previous_stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, previous_stream_id);
-        }, [start_new = std::move(start_new)](std::optional<ControlRpcResponse>) {
-            start_new();
-        });
-    } else {
-        start_new();
-    }
+void BleCentralWin::StartAudioIn(const std::string& id, InteractionMode mode) {
+    SetAudioInput(id, mode);
 }
 
-void BleCentralWin::StopAudioIn(const std::string& device_id) {
+void BleCentralWin::StopAudioIn(const std::string& id) {
+    SetAudioInput(id, std::nullopt);
+}
+
+void BleCentralWin::SetAudioInput(const std::string& id, std::optional<InteractionMode> mode) {
     std::shared_ptr<DeviceSession> session;
-    std::uint16_t stream_id = 0;
+    std::optional<AudioInputStream::Request> request;
     {
         std::lock_guard lock(mutex_);
-        auto it = sessions_by_device_id_.find(device_id);
-        if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
+        auto it = sessions_by_device_id_.find(id);
+        if (it == sessions_by_device_id_.end() || !it->second->initialized) return;
         session = it->second;
-        stream_id = session->audio_in_stream_id;
-        session->audio_in_stream_id = 0;
+        request = session->audio_input.Set(mode);
     }
-    if (stream_id != 0) {
-        SendRpc(device_id, session, [stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, stream_id);
+    SendAudioRequest(id, session, request);
+}
+
+void BleCentralWin::SendAudioRequest(const std::string& id, std::shared_ptr<DeviceSession> session,
+                                    std::optional<AudioInputStream::Request> request) {
+    if (!request) return;
+    bool feedback;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = sessions_by_device_id_.find(id);
+        if (it == sessions_by_device_id_.end() || it->second != session || !session->ready) return;
+        feedback = !session->info || session->info->output_kind.empty();
+        if (request->kind == AudioInputStream::Request::Reconnect) {
+            if (firmware_update_session_ && firmware_update_session_->device_id == id) return;
+            auto now = std::chrono::steady_clock::now();
+            auto last = last_audio_reconnect_.find(id);
+            if (last != last_audio_reconnect_.end() && now - last->second < std::chrono::seconds(30)) return;
+            last_audio_reconnect_[id] = now;
+        }
+    }
+    if (request->kind == AudioInputStream::Request::Reconnect) {
+        LogBleLine("Reconnecting to recover audio input VS-" + id);
+        HandleDeviceDisconnected(id, session);
+        return;
+    }
+    SendRpc(id, session, [op = *request, feedback](std::uint32_t rpc_id) { return op.Json(rpc_id, feedback); },
+        [this, id, session](std::optional<ControlRpcResponse> reply) {
+            std::optional<AudioInputStream::Request> next;
+            {
+                std::lock_guard lock(mutex_);
+                auto it = sessions_by_device_id_.find(id);
+                if (it == sessions_by_device_id_.end() || it->second != session) return;
+                next = session->audio_input.Complete(reply);
+            }
+            SendAudioRequest(id, session, next);
         });
-    }
 }
 
 void BleCentralWin::StartImu(const std::string& device_id,
@@ -1365,7 +1364,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                         if (!current) return;
                         {
                             std::lock_guard lock(mutex_);
-                            if (current->audio_in_stream_id != 0 && current->audio_in_stream_id != f.stream_id) {
+                            if (current->audio_input.id() != 0 && current->audio_input.id() != f.stream_id) {
                                 return;
                             }
                             if (f.IsStart() && current->info && current->info->output_kind.empty()) {
@@ -1768,7 +1767,7 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
     } else if (ev.event == "stream.closed" && ev.stream_id) {
         {
             std::lock_guard lock(mutex_);
-            if (session->audio_in_stream_id == *ev.stream_id) session->audio_in_stream_id = 0;
+            session->audio_input.Closed(*ev.stream_id);
             if (session->imu_stream_id == *ev.stream_id) session->imu_stream_id = 0;
             if (session->input_stream_id == *ev.stream_id) session->input_stream_id = 0;
         }
@@ -1803,6 +1802,14 @@ void BleCentralWin::HandleInputFrame(const std::string& device_id,
         const std::uint32_t mask = 1u << bit;
         if ((diff & mask) != 0) {
             const bool is_down = (frame.buttons_mask & mask) != 0;
+            if (is_down && buttons[bit] == "primary") {
+                std::optional<AudioInputStream::Request> request;
+                {
+                    std::lock_guard lock(mutex_);
+                    request = session->audio_input.Next();
+                }
+                SendAudioRequest(device_id, session, request);
+            }
             on_button_event(device_id, buttons[bit], is_down, frame.timestamp_ms);
         }
     }

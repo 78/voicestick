@@ -1,3 +1,4 @@
+#include "../../shared/tests/audio_input_stream_test.h"
 #include "../../shared/tests/control_write_queue_test.h"
 #include "asr_protocol.h"
 #include "ble_protocol.h"
@@ -1443,6 +1444,7 @@ int main() {
     TestFirmwareLinuxAppVersionRequirement();
     TestCoordinatorRequiresInputProtocolOnEachConnection();
     TestRapidTapControlQueue();
+    TestLostAudioReplies();
     TestCoordinatorCancelsShortPrimaryPress();
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
     TestCoordinatorRecoversWhenAudioEndIsMissing();

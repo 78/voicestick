@@ -71,7 +71,8 @@ static void finish(void)
 
 const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
 {
-    if (stream_id || recorder_active())
+    const bool reuse = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "reuse_matching"));
+    if ((stream_id || recorder_active()) && (!reuse || !stream_id || closing || fault))
         return "busy";
     const cJSON *fmt = cJSON_GetObjectItemCaseSensitive(params, "format");
     const cJSON *tr = cJSON_GetObjectItemCaseSensitive(params, "trigger");
@@ -82,14 +83,16 @@ const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
         cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(fmt, "channels")) != 1 ||
         cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(fmt, "frame_ms")) != 60)
         return "unsupported";
+    int requested_trigger;
+    uint32_t requested_key = 0;
     if (field_is(tr, "mode", "immediate"))
-        trigger = IMMEDIATE;
+        requested_trigger = IMMEDIATE;
     else
     {
         if (field_is(tr, "mode", "button_hold"))
-            trigger = HOLD;
+            requested_trigger = HOLD;
         else if (field_is(tr, "mode", "button_toggle"))
-            trigger = TOGGLE;
+            requested_trigger = TOGGLE;
         else
             return "unsupported";
         static const char *const keys[] = {"primary", "secondary", "prev", "next"};
@@ -98,12 +101,15 @@ const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
             ++i;
         if (i == 4 || (i >= 2 && board_revision() != BOARD_A0))
             return "invalid_params";
-        key = 1u << i;
+        requested_key = 1u << i;
     }
     const cJSON *feedback = cJSON_GetObjectItemCaseSensitive(params, "local_display_feedback");
     if (feedback && !cJSON_IsBool(feedback))
         return "invalid_params";
-    local_feedback = cJSON_IsTrue(feedback);
+    const bool requested_feedback = cJSON_IsTrue(feedback);
+    if (stream_id)
+        return trigger == requested_trigger && key == requested_key && local_feedback == requested_feedback
+            ? NULL : "busy";
     if (!voice_ble_stream_ready(sizeof(packet)))
         return "busy";
     int error;
@@ -113,6 +119,9 @@ const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
     opus_encoder_ctl(encoder, OPUS_SET_BITRATE(20000));
     opus_encoder_ctl(encoder, OPUS_SET_VBR(0));
     opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(2));
+    trigger = requested_trigger;
+    key = requested_key;
+    local_feedback = requested_feedback;
     stream_id = id;
     sequence = 0;
     last_buttons = buttons;

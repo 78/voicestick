@@ -679,7 +679,8 @@ static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *par
     }
 
     if (strcmp(kind, "audio_in") == 0) {
-        if (s_audio_stream.active) {
+        const bool reuse = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "reuse_matching"));
+        if (s_audio_stream.active && !reuse) {
             send_rpc_error(has_id, id_num, "busy", "audio_in stream already active");
             return;
         }
@@ -755,6 +756,19 @@ static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *par
                 return;
             }
             local_feedback = cJSON_IsTrue(fb);
+        }
+
+        if (s_audio_stream.active) {
+            if (s_audio_stream.trigger_mode != trig_mode || s_audio_stream.trigger_button_idx != trig_btn ||
+                s_audio_stream.local_display_feedback != local_feedback) {
+                send_rpc_error(has_id, id_num, "busy", "audio_in stream already active");
+                return;
+            }
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddNumberToObject(res, "stream_id", s_audio_stream.stream_id);
+            send_rpc_result(has_id, id_num, res);
+            ESP_LOGI(TAG, "reused audio_in stream id=%u", s_audio_stream.stream_id);
+            return;
         }
 
         const uint16_t id = alloc_stream_id();

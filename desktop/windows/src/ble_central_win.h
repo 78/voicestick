@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../shared/audio_input_stream.h"
 #include "../../shared/control_write_queue.h"
 #include "ble_advertisement_scan.h"
 #include "voice_stick_coordinator.h"
@@ -94,8 +95,7 @@ private:
         std::map<std::uint32_t, RpcCallback> pending_rpcs;
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
-        std::uint16_t audio_in_stream_id = 0;
-        std::optional<InteractionMode> audio_in_mode;
+        AudioInputStream audio_input;
         std::uint16_t imu_stream_id = 0;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
@@ -170,6 +170,10 @@ private:
     static ByteVector BytesFromBuffer(const winrt::Windows::Storage::Streams::IBuffer& buffer);
     void PublishConnections();
 
+    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode);
+    void SendAudioRequest(const std::string& id, std::shared_ptr<DeviceSession> session,
+                          std::optional<AudioInputStream::Request> request);
+    std::map<std::string, std::chrono::steady_clock::time_point> last_audio_reconnect_;
     void DispatchToUiThread(std::function<void()> callback);
 
     HWND dispatch_hwnd_ = nullptr;
