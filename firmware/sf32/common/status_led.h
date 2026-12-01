@@ -9,10 +9,11 @@
 
 enum led_scene {
     LED_OFF, LED_PAIRING, LED_READY, LED_RECORDING, LED_THINKING,
-    LED_UPDATE, LED_REBOOT, LED_ERROR, LED_LOW_BATTERY, LED_FACTORY_PASS, LED_BOOT, LED_HOST, LED_DFU_WAIT
+    LED_UPDATE, LED_REBOOT, LED_ERROR, LED_LOW_BATTERY, LED_FACTORY_PASS, LED_BOOT, LED_HOST, LED_DFU_WAIT,
+    LED_CONNECTED
 };
 
-enum { LED_BOOT_MS = 100, LED_PAIR_ON_MS = 80, LED_PAIR_PERIOD_MS = 1600 };
+enum { LED_BOOT_MS = 100, LED_CONNECTED_MS = 300, LED_PAIR_ON_MS = 80, LED_PAIR_PERIOD_MS = 1600 };
 
 struct status_led {
     rt_device_t device;
@@ -27,6 +28,7 @@ static inline uint32_t status_led_color(enum led_scene scene, uint32_t ms)
 {
     switch (scene) {
     case LED_BOOT:         return ms < LED_BOOT_MS ? 0x060606 : 0;
+    case LED_CONNECTED:    return ms < LED_CONNECTED_MS ? 0x000600 : 0;
     case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? 0x000006 : 0;
     case LED_READY:        return 0;
     case LED_RECORDING:    return 0x060000;

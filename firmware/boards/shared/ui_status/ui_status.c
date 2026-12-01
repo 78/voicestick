@@ -425,6 +425,11 @@ bool board_has_display(void)
     return true;
 }
 
+void ui_status_flash_connected(void)
+{
+    /* LCD boards show the connected state in their regular status view. */
+}
+
 void ui_status_set_idle_hint(const char *hint)
 {
     _lock_acquire(&s_lvgl_lock);

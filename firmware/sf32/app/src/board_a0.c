@@ -43,6 +43,7 @@ static volatile uint32_t pin_interrupts[5], protocol_wakes;
 static rt_tick_t last_activity;
 static bool host_low_battery_hint;
 static enum led_scene display_scene = LED_READY;
+static bool was_ble_ready;
 static volatile rt_tick_t factory_started;
 static volatile bool factory_light;
 
@@ -109,7 +110,7 @@ void board_display_rgb(uint32_t rgb, bool low_battery_hint, uint32_t period_ms)
     uint32_t color = (((rgb >> 16) * peak + 127) / 255 << 16) |
                      ((((rgb >> 8) & 255) * peak + 127) / 255 << 8) |
                      (((rgb & 255) * peak + 127) / 255);
-    if (display_scene != LED_HOST || led.host_period_ms != period_ms || led.host_rgb != color)
+    if (led.scene == LED_HOST && (led.host_period_ms != period_ms || led.host_rgb != color))
         led.started = rt_tick_get();
     led.host_period_ms = period_ms;
     host_low_battery_hint = low_battery_hint;
@@ -220,6 +221,10 @@ void board_a0_poll(void)
         factory_light = false;
     bool factory_pass = factory_light;
     rt_exit_critical();
+    bool ready = voice_ble_ready();
+    bool show_connected = ready && (!was_ble_ready ||
+        (led.scene == LED_CONNECTED && now - led.started < rt_tick_from_millisecond(LED_CONNECTED_MS)));
+    was_ble_ready = ready;
     enum led_scene scene = LED_OFF;
     if (voice_ota_committed())
         scene = LED_REBOOT;
@@ -233,10 +238,12 @@ void board_a0_poll(void)
         scene = LED_BOOT;
     else if (voice_ble_pairing())
         scene = LED_PAIRING;
-    else if (voice_ble_ready())
+    else if (ready)
     {
         scene = display_scene;
-        if (scene == LED_READY || (scene == LED_HOST && host_low_battery_hint))
+        if (show_connected && (scene == LED_READY || (scene == LED_HOST && !led.host_rgb)))
+            scene = LED_CONNECTED;
+        else if (scene == LED_READY || (scene == LED_HOST && host_low_battery_hint))
         {
             struct battery_state battery = board_battery();
             if (battery.valid && battery.percent <= 10 && !battery.usb && !battery.charging)
@@ -275,12 +282,14 @@ void board_wait_for_work(void)
         rt_int32_t nop_wait = voice_ble_window_wait();
         if (nop_wait != RT_WAITING_FOREVER && (timeout == RT_WAITING_FOREVER || nop_wait < timeout))
             timeout = nop_wait;
-        if (led.scene == LED_BOOT || led.scene == LED_PAIRING)
+        if (led.scene == LED_BOOT || led.scene == LED_CONNECTED || led.scene == LED_PAIRING)
         {
             rt_tick_t elapsed = rt_tick_get() - led.started;
             rt_int32_t remaining;
             if (led.scene == LED_BOOT)
                 remaining = (rt_int32_t)rt_tick_from_millisecond(LED_BOOT_MS) - (rt_int32_t)elapsed;
+            else if (led.scene == LED_CONNECTED)
+                remaining = (rt_int32_t)rt_tick_from_millisecond(LED_CONNECTED_MS) - (rt_int32_t)elapsed;
             else
             {
                 rt_tick_t period = rt_tick_from_millisecond(LED_PAIR_PERIOD_MS);

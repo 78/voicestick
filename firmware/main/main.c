@@ -1374,6 +1374,9 @@ static void app_event_task(void *arg)
             }
             reset_runtime_state(false, NULL);
             note_activity();
+            if (voice_ble_is_connected()) {
+                ui_status_flash_connected();
+            }
             break;
         case APP_EVENT_BLE_DISCONNECTED:
             s_ota_updating = false;

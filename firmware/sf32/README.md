@@ -23,6 +23,7 @@ A0 and A1 share an SF32LB52 image. Use the onboard USB-C port for application up
 | Waiting for a paired host | Off |
 | Power-on or application restart | One dim white flash, about 100 ms |
 | Pairing window | Blue for 80 ms every 1.6 seconds |
+| Authorized Bluetooth connection | One green flash, about 300 ms |
 | App ready | Off |
 | Recording | Dim red breathing on a two-second cycle, solid red with older apps. Recording takes priority over pairing. |
 | Processing or awaiting confirmation | Green breathing on a two-second cycle after release. At confirmation the app turns the LED off before closing the NOP window. Older apps flash purple during processing. |

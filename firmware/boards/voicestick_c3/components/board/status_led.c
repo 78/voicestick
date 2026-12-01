@@ -19,6 +19,7 @@ static const char *TAG = "status_led";
 #define ACTIVE_BRIGHTNESS 128
 #define LOW_BATTERY_PERCENT 10
 #define ERROR_BLINK_US (3 * 1000 * 1000)
+#define CONNECT_FLASH_US (300 * 1000)
 #define RAIL_SETTLE_US 1000
 
 typedef enum {
@@ -63,6 +64,7 @@ static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_blink_timer;
 static scene_t s_scene = SCENE_BOOT;
 static int64_t s_scene_started_us;
+static int64_t s_connect_flash_until_us;
 static uint8_t s_brightness = ACTIVE_BRIGHTNESS;
 static bool s_idle_dimmed;
 static bool s_low_battery_shown;
@@ -146,6 +148,16 @@ static bool pattern_oneshot(const pattern_t *pattern)
 /* Caller holds s_lock. */
 static void render(void)
 {
+    (void)esp_timer_stop(s_blink_timer);
+    if (s_connect_flash_until_us) {
+        const int64_t remaining = s_connect_flash_until_us - esp_timer_get_time();
+        if (remaining > 0 && s_brightness != 0) {
+            write_led(0, scale(255, LED_MAX_LEVEL), 0);
+            (void)esp_timer_start_once(s_blink_timer, remaining);
+            return;
+        }
+        s_connect_flash_until_us = 0;
+    }
     const pattern_t *p = current_pattern();
     const bool oneshot = pattern_oneshot(p);
     const bool off = s_brightness == 0 || ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_idle_dimmed);
@@ -154,7 +166,6 @@ static void render(void)
     }
     const bool lit = !off && (oneshot ? s_blink_on : (p->period_ms == 0 || s_blink_on));
 
-    (void)esp_timer_stop(s_blink_timer);
     if (lit && p == &s_host_color && s_host_period_ms) {
         uint32_t ms = (esp_timer_get_time() - s_scene_started_us) / 1000;
         write_led(rgb_breathe_channel(scale(p->r, RGB_BREATHE_PEAK), ms, s_host_period_ms),
@@ -178,7 +189,9 @@ static void blink_timer_cb(void *arg)
 {
     (void)arg;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_blink_on = !s_blink_on;
+    if (!s_connect_flash_until_us) {
+        s_blink_on = !s_blink_on;
+    }
     render();
     xSemaphoreGive(s_lock);
 }
@@ -188,6 +201,9 @@ static void set_scene(scene_t scene)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     /* Repeated calls (OTA progress) must not restart the blink phase. */
     if (scene != s_scene || scene == SCENE_ERROR || !s_rendered) {
+        if (scene != SCENE_READY) {
+            s_connect_flash_until_us = 0;
+        }
         s_scene = scene;
         s_scene_started_us = esp_timer_get_time();
         s_blink_on = true;
@@ -227,6 +243,7 @@ esp_err_t ui_status_set_brightness(uint8_t brightness)
 void ui_status_prepare_deep_sleep(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_connect_flash_until_us = 0;
     (void)esp_timer_stop(s_blink_timer);
     write_led(0, 0, 0);
     gpio_reset_pin(VS_PIN_LED_DIN);
@@ -248,6 +265,16 @@ void ui_status_set_pairing(const char *device_name)
 {
     (void)device_name;
     set_scene(SCENE_PAIRING);
+}
+
+void ui_status_flash_connected(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_scene == SCENE_READY) {
+        s_connect_flash_until_us = esp_timer_get_time() + CONNECT_FLASH_US;
+        render();
+    }
+    xSemaphoreGive(s_lock);
 }
 
 void ui_status_set_idle_hint(const char *hint)
@@ -293,6 +320,9 @@ void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hin
     (void)text;
     (void)icon;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (rgb) {
+        s_connect_flash_until_us = 0;
+    }
     if (s_scene != SCENE_HOST || s_host_period_ms != period_ms ||
         s_host_color.r != (uint8_t)(rgb >> 16) || s_host_color.g != (uint8_t)(rgb >> 8) ||
         s_host_color.b != (uint8_t)rgb)
