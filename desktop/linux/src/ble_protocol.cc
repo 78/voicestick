@@ -426,7 +426,8 @@ std::string BleProtocol::RpcStreamStartAudioIn(std::uint32_t id, std::string_vie
            ",\"method\":\"stream.start\",\"params\":{\"kind\":\"audio_in\",\"reuse_matching\":true,"
            "\"format\":{\"codec\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_ms\":60},"
            "\"trigger\":{\"mode\":\"" + JsonEscape(mode) + "\",\"button\":\"" +
-           JsonEscape(button) + "\"},\"local_display_feedback\":" + (local_feedback ? "true}}" : "false}}");
+           JsonEscape(button) + "\"}" + (mode == "button_hold" ? ",\"start_if_held\":true" : "") +
+           (local_feedback ? ",\"local_display_feedback\":true}}" : "}}");
 }
 
 std::string BleProtocol::RpcStreamStartImu(std::uint32_t id, std::string_view axes,

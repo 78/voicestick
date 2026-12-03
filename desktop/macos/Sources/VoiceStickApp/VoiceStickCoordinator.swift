@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OSLog
 
 final class VoiceStickCoordinator {
     private enum PendingPasteState {
@@ -293,7 +294,8 @@ final class VoiceStickCoordinator {
 
         ble.onDeviceInfo = { [weak self] peripheralID, info in
             guard let self else { return }
-            NSLog("Connected VoiceStick v2 hardware=\(info.hardware) firmware=\(info.firmwareVersion)")
+            Logger(subsystem: "app.voicestick.mac", category: "connection")
+                .notice("Connected VoiceStick v2 hardware=\(info.hardware, privacy: .public) firmware=\(info.firmwareVersion, privacy: .public)")
             self.updateDeviceFirmwareInfo(
                 hardware: info.hardware,
                 firmwareVersion: info.firmwareVersion,
@@ -696,7 +698,7 @@ final class VoiceStickCoordinator {
         motionWebBridge.receive(frame, from: peripheralID)
     }
 
-    private func handleButton(_ button: ButtonInput, peripheralID: UUID) {
+    func handleButton(_ button: ButtonInput, peripheralID: UUID) {
         let heldFor: UInt64?
         if button.action == .down {
             buttonPresses[peripheralID, default: [:]][button.id] = button.timestampMs
@@ -1685,6 +1687,9 @@ final class VoiceStickCoordinator {
     }
 
     private func handleFrontButtonDuringPendingPaste(peripheralID: UUID) -> Bool {
+        if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
+            ble.consumeConfirmationPress(from: peripheralID)
+        }
         switch pendingPasteState {
         case .idle:
             return false

@@ -100,6 +100,19 @@ final class RecordingRecoveryTests: XCTestCase {
         XCTAssertTrue(hasEditableDraft("Countdown paused"))
     }
 
+    func testCountdownClickOpensConfirmationAndIgnoresAudioFromThatPress() {
+        let asr = RecordingASR()
+        let coordinator = makeCoordinator(asr: asr)
+        sendRecording(to: coordinator)
+        sendFrame(to: coordinator, seq: 3, at: 1_700, flags: BleProtocol.audioFlagEnd)
+        asr.onFinal?(ASRFinalResult(text: "Review this draft"))
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 2_000), peripheralID: peripheralID)
+        sendFrame(to: coordinator, seq: 4, at: 2_001, flags: BleProtocol.audioFlagStart)
+        coordinator.handleButton(.init(id: "primary", action: .up, timestampMs: 2_100), peripheralID: peripheralID)
+        XCTAssertTrue(hasEditableDraft("Review this draft"))
+        XCTAssertEqual(asr.startCount, 1)
+    }
+
     private func makeCoordinator(target: OutputTarget = .focusedApp, asr: RecordingASR) -> VoiceStickCoordinator {
         var config = AppConfig.defaults
         config.pairedDeviceIDs = ["AAAA"]

@@ -780,7 +780,10 @@ static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *par
         s_audio_stream.trigger_button_idx = trig_btn;
         s_audio_stream.local_display_feedback = local_feedback;
 
-        if (trig_mode == AUDIO_TRIGGER_IMMEDIATE && !start_audio_capture()) {
+        const bool resume_held = trig_mode == AUDIO_TRIGGER_BUTTON_HOLD &&
+            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "start_if_held")) &&
+            (s_buttons_mask & (1u << trig_btn)) != 0;
+        if ((trig_mode == AUDIO_TRIGGER_IMMEDIATE || resume_held) && !start_audio_capture()) {
             s_audio_stream.active = false;
             send_rpc_error(has_id, id_num, "internal", "failed to start audio capture");
             return;

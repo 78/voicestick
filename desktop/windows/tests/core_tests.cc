@@ -77,6 +77,10 @@ public:
                     const std::optional<std::string>& device_id) override {
         sent_displays.push_back(SentDisplay{scene, text, device_id});
     }
+    std::vector<std::string> confirmation_presses;
+    void ConsumeConfirmationPress(const std::string& device_id) override {
+        confirmation_presses.push_back(device_id);
+    }
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override {
         started_audio_in.emplace_back(device_id, mode);
     }
@@ -992,6 +996,7 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
     assert(ui.paused_finals.empty());
     ble_ptr->on_button_event("5A74", "primary", true, 2000);
+    assert(ble_ptr->confirmation_presses.size() == 1 && ble_ptr->confirmation_presses.back() == "5A74");
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 4));
 
     assert(ui.final_countdowns.size() == 1);
@@ -1026,6 +1031,7 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
 
     input.paste_succeeds = true;
     ble_ptr->on_button_event("5A74", "primary", true, 3000);
+    assert(ble_ptr->confirmation_presses.size() == 2 && ble_ptr->confirmation_presses.back() == "5A74");
     assert(input.pasted_text == "edited");
     assert(input.used_current_field && !input.pasted_enter);
     assert(ui.concealed_confirmations == 2);

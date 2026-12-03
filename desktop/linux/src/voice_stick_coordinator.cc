@@ -1601,6 +1601,7 @@ bool VoiceStickCoordinator::RestoreLastInputConfirmation(std::optional<std::stri
 bool VoiceStickCoordinator::HandleFrontButtonDuringPendingPaste(const std::string& device_id) {
     if (pending_paste_state_.IsIdle()) return false;
     if (active_device_id_ != device_id) return true;
+    ble_->ConsumeConfirmationPress(device_id);
     if (pending_paste_state_.kind == PendingPasteKind::kWaitingToPaste) {
         EnterPausedConfirmation(pending_paste_state_.text, "pause_pending_paste");
         return true;

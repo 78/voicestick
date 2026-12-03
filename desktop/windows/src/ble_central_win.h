@@ -44,6 +44,7 @@ public:
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
+    void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;
     void StartImu(const std::string& device_id,
@@ -174,7 +175,9 @@ private:
     static ByteVector BytesFromBuffer(const winrt::Windows::Storage::Streams::IBuffer& buffer);
     void PublishConnections();
 
-    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode);
+    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode, bool confirmation_press = false);
+    void DeliverAudio(const std::string& id, const std::shared_ptr<DeviceSession>& session,
+                      AudioStreamFrame frame, bool replay = false);
     void SendAudioRequest(const std::string& id, std::shared_ptr<DeviceSession> session,
                           std::optional<AudioInputStream::Request> request);
     std::map<std::string, std::chrono::steady_clock::time_point> last_audio_reconnect_;

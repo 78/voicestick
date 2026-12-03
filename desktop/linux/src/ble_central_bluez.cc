@@ -361,8 +361,6 @@ struct BleCentralBluez::Impl {
     std::set<std::string> cancelled;
     std::set<std::string> connecting;
     std::set<std::string> stale_bond_ids;
-    std::vector<std::pair<std::string, AudioStreamFrame>> audio_queue;
-    guint audio_idle = 0;
     std::atomic<bool> alive{true};
     std::shared_ptr<std::atomic<bool>> alive_token = std::make_shared<std::atomic<bool>>(true);
     std::atomic<std::uint64_t> pairing_generation{0};
@@ -912,7 +910,7 @@ struct BleCentralBluez::Impl {
         LogBle("Legacy get_device_info + ready sent to " + device_id);
     }
 
-    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode) {
+    void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode, bool confirmation_press = false) {
         std::shared_ptr<AudioInputStream> audio;
         std::optional<AudioInputStream::Request> request;
         {
@@ -920,9 +918,26 @@ struct BleCentralBluez::Impl {
             auto it = proto_states.find(id);
             if (it == proto_states.end() || !it->second.initialized) return;
             audio = it->second.audio_input;
-            request = audio->Set(mode);
+            request = confirmation_press ? audio->ConsumeConfirmationPress() : audio->Set(mode);
         }
         SendAudioRequest(id, audio, request);
+    }
+
+    void DeliverAudio(const std::string& id, const std::shared_ptr<AudioInputStream>& audio,
+                      AudioStreamFrame frame, bool replay = false) {
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(id);
+            if (!alive || it == proto_states.end() || it->second.audio_input != audio) return;
+            if (!(replay ? audio->CanReplay(frame) : audio->Receive(frame))) return;
+            auto& state = it->second;
+            if (frame.IsStart() && state.info && state.info->output_kind.empty()) {
+                state.display_request = 0;
+                state.last_display_scene = "recording";
+                state.last_display_text.clear();
+            }
+        }
+        if (owner && owner->on_audio_frame) owner->on_audio_frame(id, std::move(frame));
     }
 
     void SendAudioRequest(const std::string& id, std::shared_ptr<AudioInputStream> audio,
@@ -954,14 +969,16 @@ struct BleCentralBluez::Impl {
             return;
         }
         SendRpc(id, [op = *request, feedback](std::uint32_t rpc_id) { return op.Json(rpc_id, feedback); },
-            [this, id, audio](std::optional<ControlRpcResponse> reply) {
+            [this, id, audio, op = *request](std::optional<ControlRpcResponse> reply) {
+                std::vector<AudioStreamFrame> recovered;
                 std::optional<AudioInputStream::Request> next;
                 {
                     std::lock_guard lock(mutex);
                     auto it = proto_states.find(id);
                     if (!alive || it == proto_states.end() || it->second.audio_input != audio) return;
-                    next = audio->Complete(reply);
+                    next = audio->Complete(op, reply, recovered);
                 }
+                for (auto& frame : recovered) DeliverAudio(id, audio, std::move(frame), true);
                 SendAudioRequest(id, audio, next);
             });
     }
@@ -1095,11 +1112,11 @@ struct BleCentralBluez::Impl {
             const std::uint32_t mask = 1u << bit;
             if ((diff & mask) != 0) {
                 const bool is_down = (frame.buttons_mask & mask) != 0;
-                if (is_down && buttons[bit] == "primary") {
+                if (buttons[bit] == "primary") {
                     std::optional<AudioInputStream::Request> request;
                     {
                         std::lock_guard lock(mutex);
-                        request = audio->Next();
+                        request = audio->PrimaryButton(is_down);
                     }
                     SendAudioRequest(device_id, audio, request);
                 }
@@ -1233,36 +1250,16 @@ struct BleCentralBluez::Impl {
                     if (payload[1] == BleProtocol::type_nop) return;
                     if (payload[1] == BleProtocol::type_audio_in) {
                         if (auto frame = BleProtocol::ParseAudioStreamFrame(payload)) {
-                            bool accept = true;
+                            std::shared_ptr<AudioInputStream> audio;
                             {
                                 std::lock_guard lock(impl->mutex);
                                 auto it = impl->proto_states.find(dev_id);
-                                if (it != impl->proto_states.end() &&
-                                    it->second.audio_input->id() != 0 &&
-                                    it->second.audio_input->id() != frame->stream_id) {
-                                    accept = false;
-                                } else if (it != impl->proto_states.end() && frame->IsStart() &&
-                                           it->second.info && it->second.info->output_kind.empty()) {
-                                    it->second.display_request = 0;
-                                    it->second.last_display_scene = "recording";
-                                    it->second.last_display_text = "";
-                                }
+                                if (it == impl->proto_states.end()) return;
+                                audio = it->second.audio_input;
                             }
-                            if (!accept) return;
-                            impl->audio_queue.emplace_back(dev_id, std::move(*frame));
-                            if (!impl->audio_idle) {
-                                impl->audio_idle = g_idle_add([](gpointer data) -> gboolean {
-                                    auto* impl = static_cast<Impl*>(data);
-                                    impl->audio_idle = 0;
-                                    auto batch = std::move(impl->audio_queue);
-                                    auto* owner = impl->owner;
-                                    if (!owner || !owner->on_audio_frame) return G_SOURCE_REMOVE;
-                                    for (auto& [device_id, frame] : batch) {
-                                        owner->on_audio_frame(device_id, frame);
-                                    }
-                                    return G_SOURCE_REMOVE;
-                                }, impl);
-                            }
+                            RunOnUiThread([impl, alive = impl->alive_token, dev_id, audio, f = std::move(*frame)]() mutable {
+                                if (alive->load()) impl->DeliverAudio(dev_id, audio, std::move(f));
+                            });
                         }
                     } else if (payload[1] == BleProtocol::type_imu) {
                         if (auto frame = BleProtocol::ParseImuStreamFrame(payload)) {
@@ -1730,6 +1727,10 @@ void BleCentralBluez::SetDisplay(const std::string& scene,
     }
 }
 
+void BleCentralBluez::ConsumeConfirmationPress(const std::string& id) {
+    impl_->SetAudioInput(id, std::nullopt, true);
+}
+
 void BleCentralBluez::StartAudioIn(const std::string& id, InteractionMode mode) {
     impl_->SetAudioInput(id, mode);
 }
@@ -1992,11 +1993,6 @@ void BleCentralBluez::Shutdown() {
         g_source_remove(impl_->watch_timeout);
         impl_->watch_timeout = 0;
     }
-    if (impl_->audio_idle) {
-        g_source_remove(impl_->audio_idle);
-        impl_->audio_idle = 0;
-    }
-    impl_->audio_queue.clear();
     if (!impl_->connection) return;
     if (impl_->discovering && impl_->adapter) {
         Call(impl_->adapter, "StopDiscovery");

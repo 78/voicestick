@@ -1409,6 +1409,7 @@ bool VoiceStickCoordinator::RestoreLastInputConfirmation(std::optional<std::stri
 bool VoiceStickCoordinator::HandleFrontButtonDuringPendingPaste(const std::string& device_id) {
     if (pending_paste_state_.IsIdle()) return false;
     if (active_device_id_ != device_id) return true;
+    ble_->ConsumeConfirmationPress(device_id);
     if (pending_paste_state_.kind == PendingPasteKind::kWaitingToPaste) {
         EnterPausedConfirmation(pending_paste_state_.text, "pause_pending_paste");
         return true;
@@ -1636,10 +1637,10 @@ void VoiceStickCoordinator::EnterReady(std::string_view reason, bool hide_overla
     const auto previous_device = active_device_id_;
     SetSessionState(SessionState::kReady, reason);
     ui_->SetStatus("Ready");
-    SendDisplayState("ready", "", previous_device);
     if (previous_device) {
         ble_->StartAudioIn(*previous_device, config_.interaction_mode);
     }
+    SendDisplayState("ready", "", previous_device);
     if (hide_overlay) ui_->HideOverlay();
     active_device_id_.reset();
 }

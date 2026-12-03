@@ -417,6 +417,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         session.audioInput?.set(.init(mode: mode, localFeedback: feedback))
     }
 
+    func consumeConfirmationPress(from peripheralID: UUID) {
+        sessions[peripheralID]?.audioInput?.consumeConfirmationPress()
+    }
+
     func stopAudioIn(for peripheralID: UUID) {
         sessions[peripheralID]?.audioInput?.set(nil)
     }
@@ -706,6 +710,14 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             if let last = self.audioReconnectAt[id], now - last < 30 { return }
             self.audioReconnectAt[id] = now
             self.central.cancelPeripheralConnection(peer)
+        }, deliver: { [weak self, weak session] frame in
+            guard let self, let session, self.sessions[id] === session else { return }
+            if frame.isStart && session.audioInput?.localFeedback == true {
+                session.displayRequest &+= 1
+                session.lastDisplayScene = "recording"
+                session.lastDisplayText = ""
+            }
+            self.onAudioFrame?(id, frame)
         })
         onConnectionChange?(currentConnectedDevices)
 
@@ -893,14 +905,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         case BleProtocol.typeNop:
             break
         case BleProtocol.typeAudioIn:
-            guard let frame = BleProtocol.parseAudioStreamFrame(data),
-                  session.audioInput?.streamID == frame.streamID || frame.isEnd else { return }
-            if frame.isStart && session.audioInput?.localFeedback == true {
-                session.displayRequest &+= 1
-                session.lastDisplayScene = "recording"
-                session.lastDisplayText = ""
-            }
-            onAudioFrame?(peripheralID, frame)
+            guard let frame = BleProtocol.parseAudioStreamFrame(data) else { return }
+            session.audioInput?.receive(frame)
         case BleProtocol.typeImu:
             guard let frame = BleProtocol.parseImuStreamFrame(data),
                   session.imuStreamID == frame.streamID else { return }
@@ -925,8 +931,12 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     action: isDown ? .down : .up,
                     timestampMs: UInt64(frame.timestampMs)
                 )
-                if isDown && input.id == "primary" {
-                    session.audioInput?.retryIfNeeded()
+                if input.id == "primary" {
+                    if isDown {
+                        session.audioInput?.primaryPressed()
+                    } else {
+                        session.audioInput?.primaryReleased()
+                    }
                 }
                 onButtonInput?(peripheralID, input)
             }

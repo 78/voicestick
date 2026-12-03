@@ -63,6 +63,7 @@ public:
     virtual void SetDisplay(const std::string& scene,
                             const std::string& text,
                             const std::optional<std::string>& device_id) = 0;
+    virtual void ConsumeConfirmationPress(const std::string& device_id) = 0;
     virtual void StartAudioIn(const std::string& device_id, InteractionMode mode) = 0;
     virtual void StopAudioIn(const std::string& device_id) = 0;
     virtual void StartImu(const std::string& device_id,

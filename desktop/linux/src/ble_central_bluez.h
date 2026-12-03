@@ -49,6 +49,7 @@ public:
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
+    void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;
     void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) override;
