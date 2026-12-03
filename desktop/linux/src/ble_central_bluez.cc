@@ -934,7 +934,7 @@ struct BleCentralBluez::Impl {
             if (frame.IsStart() && state.info && state.info->output_kind.empty()) {
                 state.display_request = 0;
                 state.last_display_scene = "recording";
-                state.last_display_text.clear();
+                state.last_display_text = "";
             }
         }
         if (owner && owner->on_audio_frame) owner->on_audio_frame(id, std::move(frame));

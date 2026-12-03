@@ -520,7 +520,7 @@ void BleCentralWin::DeliverAudio(const std::string& id, const std::shared_ptr<De
         if (frame.IsStart() && session->info && session->info->output_kind.empty()) {
             ++session->display_request;
             session->last_display_scene = "recording";
-            session->last_display_text.clear();
+            session->last_display_text = "";
         }
     }
     if (on_audio_frame) on_audio_frame(id, std::move(frame));
