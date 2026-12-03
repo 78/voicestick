@@ -23,6 +23,26 @@ final class RecordingRecoveryTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFirmwareResultWindowAllowsIdleDoubleClickButRecordingStaysBusy() {
+        let coordinator = makeCoordinator(asr: RecordingASR())
+        coordinator.firmwareUpdateWindowState = .updating
+        XCTAssertTrue(coordinator.isVoiceBusy())
+
+        coordinator.firmwareUpdateWindowState = .showingResult
+        let clicks = SecondaryButtonClicks()
+        let eligible = { !coordinator.isVoiceBusy() }
+        var toggles = 0
+        for timestamp in [UInt64(100), 220] {
+            clicks.press(from: peripheralID, at: timestamp, canDoubleClick: eligible())
+            clicks.release(from: peripheralID, at: timestamp + 40, heldFor: 40,
+                           canDoubleClick: eligible, onSingleClick: { XCTFail("Unexpected single click") },
+                           onDoubleClick: { toggles += 1 })
+        }
+        XCTAssertEqual(toggles, 1)
+        sendRecording(to: coordinator)
+        XCTAssertTrue(coordinator.isVoiceBusy())
+    }
+
     func testBatchedVoiceAndSubtitleAudioUseDeviceTimeAcrossClockWrap() {
         for target in [OutputTarget.focusedApp, .subtitle] {
             let asr = RecordingASR()

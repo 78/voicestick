@@ -328,17 +328,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.coordinator?.cancelFirmwareUpdate()
         }
         firmwareUpdateWindowController = updateWindow
-        coordinator?.isFirmwareUpdateWindowOpen = true
+        coordinator?.firmwareUpdateWindowState = .updating
         showDockIconWhileWindowVisible(updateWindow)
         updateWindow.show()
 
-        coordinator?.updateFirmwareFromLatest(for: deviceID, progress: { [weak self] progress in
+        coordinator?.updateFirmwareFromLatest(for: deviceID, progress: { [weak updateWindow] progress in
             DispatchQueue.main.async {
-                self?.firmwareUpdateWindowController?.update(progress: progress)
+                updateWindow?.update(progress: progress)
             }
-        }, completion: { [weak self] result in
+        }, completion: { [weak self, weak updateWindow] result in
             DispatchQueue.main.async {
-                self?.firmwareUpdateWindowController?.finish(result: result)
+                guard let self, let updateWindow, self.firmwareUpdateWindowController === updateWindow else { return }
+                self.coordinator?.firmwareUpdateWindowState = .showingResult
+                updateWindow.finish(result: result)
             }
         })
     }
@@ -415,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dockIconWindowIDs.remove(ObjectIdentifier(window))
             if window === firmwareUpdateWindowController?.window {
                 firmwareUpdateWindowController = nil
-                coordinator?.isFirmwareUpdateWindowOpen = false
+                coordinator?.firmwareUpdateWindowState = .closed
             }
             if window === firmwareRequirementWindowController?.window {
                 firmwareRequirementWindowController = nil

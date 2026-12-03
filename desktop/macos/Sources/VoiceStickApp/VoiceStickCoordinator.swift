@@ -223,9 +223,13 @@ final class VoiceStickCoordinator {
         }
     }
     private var activeSubtitleSessions: [UUID: UInt32] = [:]
-    var isFirmwareUpdateWindowOpen = false {
+    enum FirmwareUpdateWindowState {
+        case closed, updating, showingResult
+    }
+
+    var firmwareUpdateWindowState: FirmwareUpdateWindowState = .closed {
         didSet {
-            if !isFirmwareUpdateWindowOpen { scheduleFirmwareUpdatePrompt() }
+            if firmwareUpdateWindowState == .closed { scheduleFirmwareUpdatePrompt() }
         }
     }
     var isFirmwareRequirementWindowOpen = false {
@@ -259,8 +263,8 @@ final class VoiceStickCoordinator {
 
     private lazy var motionWebBridge = MotionWebBridge(ble: ble)
 
-    private func isVoiceBusy() -> Bool {
-        mainInputState.isBusy || !subtitleCycles.isEmpty || isFirmwareUpdateWindowOpen
+    func isVoiceBusy() -> Bool {
+        mainInputState.isBusy || !subtitleCycles.isEmpty || firmwareUpdateWindowState == .updating
     }
 
     func start() {
@@ -1920,7 +1924,7 @@ final class VoiceStickCoordinator {
     }
 
     private func showFirmwareUpdatePromptIfReady() {
-        guard !mainInputState.isBusy, subtitleCycles.isEmpty, !isFirmwareUpdateWindowOpen,
+        guard !mainInputState.isBusy, subtitleCycles.isEmpty, firmwareUpdateWindowState == .closed,
               !isFirmwareRequirementWindowOpen, !isShowingFirmwareUpdatePrompt, NSApp.modalWindow == nil else { return }
 
         if let onFirmwareRequirement {
