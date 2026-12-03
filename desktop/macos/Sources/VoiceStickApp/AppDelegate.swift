@@ -57,15 +57,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let effectiveInteractionMode = config.externalInput.enabled
             ? config.externalInput.interactionMode
             : config.interactionMode
+        let effectiveAutoEnter = config.externalInput.enabled
+            ? config.externalInput.autoEnter
+            : config.autoEnter
         let statusController = StatusController(
             pairedDeviceIDs: config.pairedDeviceIDs,
             deviceThemeColors: config.deviceThemeColors,
             deviceOverlayPositions: config.deviceOverlayPositions,
             interactionMode: effectiveInteractionMode,
-            autoEnter: config.autoEnter,
+            autoEnter: effectiveAutoEnter,
             defaultOutputProfile: config.defaultOutputProfile,
             deviceOutputProfiles: config.deviceOutputProfiles,
-            externalInputSummary: Self.externalInputMenuSummary(for: config)
+            externalInputSummary: Self.externalInputMenuSummary(for: config),
+            externalConfirmationDelayMs: Self.externalConfirmationDelayMs(for: config)
         )
         let coordinator = VoiceStickCoordinator(config: config, statusController: statusController)
 
@@ -120,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusController.onSetAutoEnter = { [weak self] autoEnter in
             self?.updateInputOptions(interactionMode: nil, autoEnter: autoEnter)
         }
+        statusController.onSetConfirmationMode = { [weak self] mode in
+            self?.updateExternalConfirmationMode(mode)
+        }
         statusController.onSetDefaultOutputProfile = { [weak self] profile in
             self?.updateDefaultOutputProfile(profile)
         }
@@ -164,16 +171,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let effectiveInteractionMode = config.externalInput.enabled
             ? config.externalInput.interactionMode
             : config.interactionMode
+        let effectiveAutoEnter = config.externalInput.enabled
+            ? config.externalInput.autoEnter
+            : config.autoEnter
         statusController?.setPairedDeviceIDs(config.pairedDeviceIDs)
         statusController?.setDeviceThemeColors(config.deviceThemeColors)
         statusController?.setDeviceOverlayPositions(config.deviceOverlayPositions)
         statusController?.setInputOptions(
             interactionMode: effectiveInteractionMode,
-            autoEnter: config.autoEnter
+            autoEnter: effectiveAutoEnter
         )
         statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
         statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
-        statusController?.setExternalInputSummary(Self.externalInputMenuSummary(for: config))
+        statusController?.setExternalInputSummary(
+            Self.externalInputMenuSummary(for: config),
+            confirmationDelayMs: Self.externalConfirmationDelayMs(for: config)
+        )
         coordinator?.updateConfig(config)
     }
 
@@ -186,6 +199,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return "External Input: \(shortcut)"
     }
 
+    private static func externalConfirmationDelayMs(for config: AppConfig) -> Int? {
+        guard config.externalInput.enabled else { return nil }
+        return config.externalInput.autoEnter ? config.externalInput.autoEnterDelayMs : ConfirmationMode.manual.rawValue
+    }
+
+    private func updateExternalConfirmationMode(_ mode: ConfirmationMode) {
+        guard config.externalInput.enabled else { return }
+        var updated = config
+        if mode == .manual {
+            updated.externalInput.autoEnter = false
+        } else {
+            updated.externalInput.autoEnter = true
+            updated.externalInput.autoEnterDelayMs = mode.rawValue
+        }
+        do {
+            try updated.save()
+            applyLoadedConfig(updated)
+        } catch {
+            statusController?.setStatus("Input save failed")
+        }
+    }
+
     private func updateInputOptions(interactionMode: InteractionMode?, autoEnter: Bool?) {
         var config = self.config
         if let interactionMode {
@@ -196,19 +231,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if let autoEnter {
-            config.autoEnter = autoEnter
+            if config.externalInput.enabled {
+                config.externalInput.autoEnter = autoEnter
+            } else {
+                config.autoEnter = autoEnter
+            }
         }
         do {
             try config.save()
-            self.config = config
-            let effectiveInteractionMode = config.externalInput.enabled
-                ? config.externalInput.interactionMode
-                : config.interactionMode
-            statusController?.setInputOptions(
-                interactionMode: effectiveInteractionMode,
-                autoEnter: config.autoEnter
-            )
-            coordinator?.updateConfig(config)
+            applyLoadedConfig(config)
         } catch {
             statusController?.setStatus("Input save failed")
         }

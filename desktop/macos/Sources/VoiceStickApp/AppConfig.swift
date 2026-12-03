@@ -176,6 +176,8 @@ struct ExternalInputConfig: Equatable {
     var virtualAudioDevice: String
     var audioGain: Double
     var stopDelayMs: Int
+    var autoEnter: Bool
+    var autoEnterDelayMs: Int
 
     static let `default` = ExternalInputConfig(
         enabled: false,
@@ -187,7 +189,9 @@ struct ExternalInputConfig: Equatable {
         secondaryDoubleClickMs: 280,
         virtualAudioDevice: "BlackHole 2ch",
         audioGain: 1.0,
-        stopDelayMs: 180
+        stopDelayMs: 180,
+        autoEnter: false,
+        autoEnterDelayMs: 1500
     )
 
     var parsedPrimaryShortcut: ShortcutSpec? {
@@ -200,6 +204,10 @@ struct ExternalInputConfig: Equatable {
 
     var parsedSecondaryDoubleClickShortcut: ShortcutSpec? {
         ShortcutSpec.parse(secondaryDoubleClickShortcut)
+    }
+
+    var resolvedAutoEnterShortcut: ShortcutSpec {
+        parsedSecondarySingleClickShortcut ?? ShortcutSpec(rawValue: "return", kind: .key(keyCode: 0x24, modifiers: []))
     }
 
     var routesVirtualAudio: Bool {
@@ -401,9 +409,12 @@ struct AppConfig {
         virtual_audio_device = "\(externalInput.virtualAudioDevice.tomlEscaped)"
         audio_gain = \(externalInput.audioGain)
         stop_delay_ms = \(externalInput.stopDelayMs)
+        auto_enter = \(externalInput.autoEnter.tomlValue)
+        auto_enter_delay_ms = \(externalInput.autoEnterDelayMs)
         """
         let deviceText = deviceOutputProfileText
-        try (text + deviceText).write(to: url, atomically: true, encoding: .utf8)
+        let separator = deviceText.isEmpty ? "" : "\n"
+        try (text + separator + deviceText + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     private static func loadLegacy(text: String, defaults: AppConfig) -> AppConfig {
@@ -500,6 +511,7 @@ struct AppConfig {
         let doubleClickMs = max(100, min(1_000, file.secondary_double_click_ms ?? defaultValue.secondaryDoubleClickMs))
         let gain = max(0.0, min(8.0, file.audio_gain ?? defaultValue.audioGain))
         let stopDelayMs = max(0, min(2_000, file.stop_delay_ms ?? defaultValue.stopDelayMs))
+        let autoEnterDelayMs = max(0, min(30_000, file.auto_enter_delay_ms ?? defaultValue.autoEnterDelayMs))
         return ExternalInputConfig(
             enabled: file.enabled ?? defaultValue.enabled,
             primaryShortcut: file.primary_shortcut ?? defaultValue.primaryShortcut,
@@ -510,7 +522,9 @@ struct AppConfig {
             secondaryDoubleClickMs: doubleClickMs,
             virtualAudioDevice: file.virtual_audio_device ?? defaultValue.virtualAudioDevice,
             audioGain: gain,
-            stopDelayMs: stopDelayMs
+            stopDelayMs: stopDelayMs,
+            autoEnter: file.auto_enter ?? defaultValue.autoEnter,
+            autoEnterDelayMs: autoEnterDelayMs
         )
     }
 
@@ -721,6 +735,8 @@ private struct ExternalInputConfigFile: Decodable {
     var virtual_audio_device: String?
     var audio_gain: Double?
     var stop_delay_ms: Int?
+    var auto_enter: Bool?
+    var auto_enter_delay_ms: Int?
 }
 
 private struct OutputConfigFile: Decodable {

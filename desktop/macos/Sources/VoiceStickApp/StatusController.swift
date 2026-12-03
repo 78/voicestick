@@ -83,6 +83,7 @@ final class StatusController {
     var onRestoreLastInput: (() -> Bool)?
     var onSetInteractionMode: ((InteractionMode) -> Void)?
     var onSetAutoEnter: ((Bool) -> Void)?
+    var onSetConfirmationMode: ((ConfirmationMode) -> Void)?
     var onSetDefaultOutputProfile: ((OutputProfile) -> Void)?
     var onSetDeviceOutputProfile: ((String, OutputProfile) -> Void)?
     var onCheckForUpdates: (() -> Void)? {
@@ -111,6 +112,7 @@ final class StatusController {
     private var defaultOutputProfile: OutputProfile
     private var deviceOutputProfiles: [String: OutputProfile]
     private var externalInputSummary: String?
+    private var externalConfirmationDelayMs: Int?
 
     init(pairedDeviceIDs: [String] = [],
          deviceThemeColors: [String: OverlayThemeColor] = [:],
@@ -119,7 +121,8 @@ final class StatusController {
          autoEnter: Bool = true,
          defaultOutputProfile: OutputProfile = .default,
          deviceOutputProfiles: [String: OutputProfile] = [:],
-         externalInputSummary: String? = nil) {
+         externalInputSummary: String? = nil,
+         externalConfirmationDelayMs: Int? = nil) {
         self.pairedDeviceIDs = pairedDeviceIDs
         self.deviceThemeColors = deviceThemeColors
         self.deviceOverlayPositions = deviceOverlayPositions
@@ -128,6 +131,7 @@ final class StatusController {
         self.defaultOutputProfile = defaultOutputProfile
         self.deviceOutputProfiles = deviceOutputProfiles
         self.externalInputSummary = externalInputSummary
+        self.externalConfirmationDelayMs = externalConfirmationDelayMs
         self.needsPairing = pairedDeviceIDs.isEmpty
         updateStatusButton()
         rebuildMenu()
@@ -200,9 +204,10 @@ final class StatusController {
         rebuildMenu()
     }
 
-    func setExternalInputSummary(_ summary: String?) {
-        guard externalInputSummary != summary else { return }
+    func setExternalInputSummary(_ summary: String?, confirmationDelayMs: Int? = nil) {
+        guard externalInputSummary != summary || externalConfirmationDelayMs != confirmationDelayMs else { return }
         externalInputSummary = summary
+        externalConfirmationDelayMs = confirmationDelayMs
         rebuildMenu()
     }
 
@@ -296,7 +301,20 @@ final class StatusController {
             action: nil
         )
         let confirmationSubmenu = NSMenu()
-        let confirmationMode = ConfirmationMode.preferred
+        let activeConfirmationMode: ConfirmationMode?
+        if let externalConfirmationDelayMs {
+            activeConfirmationMode = ConfirmationMode(rawValue: externalConfirmationDelayMs)
+            if activeConfirmationMode == nil && externalConfirmationDelayMs > 0 {
+                let secondsText = String(format: "%.1fs", Double(externalConfirmationDelayMs) / 1_000.0)
+                let customItem = NSMenuItem(title: "Custom (\(secondsText))", action: nil, keyEquivalent: "")
+                customItem.isEnabled = false
+                customItem.state = .on
+                confirmationSubmenu.addItem(customItem)
+                confirmationSubmenu.addItem(NSMenuItem.separator())
+            }
+        } else {
+            activeConfirmationMode = ConfirmationMode.preferred
+        }
         for mode in ConfirmationMode.allCases {
             let item = NSMenuItem(
                 title: mode.displayName,
@@ -305,7 +323,7 @@ final class StatusController {
             )
             item.target = self
             item.tag = mode.rawValue
-            item.state = mode == confirmationMode ? .on : .off
+            item.state = mode == activeConfirmationMode ? .on : .off
             confirmationSubmenu.addItem(item)
         }
         confirmationItem.submenu = confirmationSubmenu
@@ -892,8 +910,15 @@ final class StatusController {
 
     @objc private func selectConfirmationMode(_ sender: NSMenuItem) {
         guard let mode = ConfirmationMode(rawValue: sender.tag) else { return }
+        if externalConfirmationDelayMs != nil {
+            externalConfirmationDelayMs = mode.rawValue
+            rebuildMenu()
+            onSetConfirmationMode?(mode)
+            return
+        }
         ConfirmationMode.preferred = mode
         rebuildMenu()
+        onSetConfirmationMode?(mode)
     }
 
     @objc private func selectOutputTarget(_ sender: NSMenuItem) {

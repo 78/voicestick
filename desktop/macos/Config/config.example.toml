@@ -44,6 +44,10 @@ virtual_audio_device = "BlackHole 2ch"
 audio_gain = 1.0
 # Delay (ms) before sending the stop shortcut so the last BLE audio frames finish playing into the virtual mic
 stop_delay_ms = 180
+# Automatically press Return (or secondary_single_click_shortcut) after the external IME finishes transcribing
+auto_enter = false
+# Delay (ms) after the stop shortcut before auto_enter fires (gives the external IME time to insert text)
+auto_enter_delay_ms = 1500
 
 # Optional per-device output overrides:
 # [device.C3D8.output]

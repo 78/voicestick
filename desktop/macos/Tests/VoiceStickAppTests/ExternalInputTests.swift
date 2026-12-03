@@ -64,7 +64,9 @@ final class ExternalInputTests: XCTestCase {
             secondaryDoubleClickMs: 320,
             virtualAudioDevice: "BlackHole 2ch",
             audioGain: 1.5,
-            stopDelayMs: 220
+            stopDelayMs: 220,
+            autoEnter: true,
+            autoEnterDelayMs: 1800
         )
         try config.save(to: configURL)
 
@@ -332,6 +334,96 @@ final class ExternalInputTests: XCTestCase {
         XCTAssertFalse(coordinator.isVoiceBusy())
         XCTAssertEqual(shortcuts.events, [.press("right_option"), .release("right_option")])
         XCTAssertEqual(audio.flushCount, 1)
+    }
+
+    func testDelayedAutoEnterFiresAfterStopAndRespectsManualCancellation() {
+        let shortcuts = MockShortcutDispatcher()
+        let audio = MockVirtualAudioOutput()
+        var external = ExternalInputConfig.default
+        external.enabled = true
+        external.primaryShortcut = "right_option"
+        external.interactionMode = .clickToTalk
+        external.triggerMode = .tap
+        external.secondarySingleClickShortcut = "return"
+        external.secondaryDoubleClickShortcut = "escape"
+        external.secondaryDoubleClickMs = 120
+        external.stopDelayMs = 40
+        external.autoEnter = true
+        external.autoEnterDelayMs = 160
+
+        let coordinator = makeCoordinator(external: external, shortcuts: shortcuts, audio: audio, asr: SpyASR())
+
+        // 1) Normal dictation: start -> stop -> delayed auto-enter fires Return automatically.
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 1_000), peripheralID: peripheralID)
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 1_500), peripheralID: peripheralID)
+
+        let autoEnterFired = expectation(description: "delayed auto-enter fires return")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+            autoEnterFired.fulfill()
+        }
+        wait(for: [autoEnterFired], timeout: 1.0)
+        XCTAssertEqual(shortcuts.events, [.tap("right_option"), .tap("right_option"), .tap("return")])
+
+        // 2) Starting a second sentence during countdown cancels the pending auto-enter.
+        let beforeCount = shortcuts.events.count
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 3_000), peripheralID: peripheralID)
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 3_300), peripheralID: peripheralID)
+        let restartDuringCountdown = expectation(description: "restart cancels first auto-enter")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) {
+            coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 3_400), peripheralID: self.peripheralID)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(320)) {
+            restartDuringCountdown.fulfill()
+        }
+        wait(for: [restartDuringCountdown], timeout: 1.0)
+        let newEvents = Array(shortcuts.events.dropFirst(beforeCount))
+        XCTAssertEqual(newEvents, [.tap("right_option"), .tap("right_option"), .tap("right_option")])
+
+        // 3) Double-clicking secondary during countdown cancels auto-enter and sends escape (no return).
+        let beforeCancelCount = shortcuts.events.count
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 5_000), peripheralID: peripheralID)
+        let cancelCountdown = expectation(description: "double-click secondary cancels pending auto-enter")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) {
+            coordinator.handleButton(.init(id: "secondary", action: .down, timestampMs: 5_100), peripheralID: self.peripheralID)
+            coordinator.handleButton(.init(id: "secondary", action: .up, timestampMs: 5_120), peripheralID: self.peripheralID)
+            coordinator.handleButton(.init(id: "secondary", action: .down, timestampMs: 5_160), peripheralID: self.peripheralID)
+            coordinator.handleButton(.init(id: "secondary", action: .up, timestampMs: 5_180), peripheralID: self.peripheralID)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(320)) {
+            cancelCountdown.fulfill()
+        }
+        wait(for: [cancelCountdown], timeout: 1.0)
+        let cancelEvents = Array(shortcuts.events.dropFirst(beforeCancelCount))
+        XCTAssertEqual(cancelEvents, [.tap("right_option"), .tap("escape")])
+    }
+
+    func testManualSecondarySingleClickDuringAutoEnterDoesNotDoubleSendReturn() {
+        let shortcuts = MockShortcutDispatcher()
+        let audio = MockVirtualAudioOutput()
+        var external = ExternalInputConfig.default
+        external.enabled = true
+        external.primaryShortcut = "right_option"
+        external.interactionMode = .clickToTalk
+        external.triggerMode = .tap
+        external.secondarySingleClickShortcut = "return"
+        external.secondaryDoubleClickShortcut = ""
+        external.stopDelayMs = 0
+        external.autoEnter = true
+        external.autoEnterDelayMs = 200
+
+        let coordinator = makeCoordinator(external: external, shortcuts: shortcuts, audio: audio, asr: SpyASR())
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 1_000), peripheralID: peripheralID)
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 1_500), peripheralID: peripheralID)
+        // User manually clicks secondary early to send right away.
+        coordinator.handleButton(.init(id: "secondary", action: .down, timestampMs: 1_550), peripheralID: peripheralID)
+        coordinator.handleButton(.init(id: "secondary", action: .up, timestampMs: 1_580), peripheralID: peripheralID)
+
+        let settled = expectation(description: "auto-enter timer stays cancelled after manual send")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 1.0)
+        XCTAssertEqual(shortcuts.events, [.tap("right_option"), .tap("right_option"), .tap("return")])
     }
 
     private func makeCoordinator(
