@@ -40,6 +40,7 @@ struct DeviceFirmwareInfo {
     var buttons: [String]?
     var currentVersion: String?
     var latestVersion: String?
+    var supportsDisplayPowerControl = false
     var requiresInputFirmware = false
     var updateAvailable = false
     var isChecking = false

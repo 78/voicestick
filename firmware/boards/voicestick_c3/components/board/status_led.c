@@ -240,6 +240,11 @@ esp_err_t ui_status_set_brightness(uint8_t brightness)
     return ESP_OK;
 }
 
+esp_err_t ui_status_set_screen_off(bool off)
+{
+    return ui_status_set_brightness(off ? 0 : ACTIVE_BRIGHTNESS);
+}
+
 void ui_status_prepare_deep_sleep(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);

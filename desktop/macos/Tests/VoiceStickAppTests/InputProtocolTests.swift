@@ -139,4 +139,85 @@ final class InputProtocolTests: XCTestCase {
         let packet = BleProtocol.otaDataPayload(transferID: 42, offset: 0, chunk: Data(count: chunkSize))
         XCTAssertEqual(packet.count, 20)
     }
+
+    func testDisplayPowerControlCapabilityDecoding() throws {
+        let lcdJSON = """
+        {
+          "id": 1,
+          "result": {
+            "protocol_version": 2,
+            "hardware": "stick_s3",
+            "firmware_version": "0.6.4",
+            "buttons": ["primary", "secondary"],
+            "display": {
+              "output": "lcd",
+              "power_control": true,
+              "scenes": ["idle", "recording", "busy", "error"]
+            }
+          }
+        }
+        """
+        let lcdInfo = try XCTUnwrap(BleProtocol.decodeDeviceInfoResult(from: Data(lcdJSON.utf8)))
+        XCTAssertEqual(lcdInfo.display?.supportsPowerControl, true)
+
+        let rgbJSON = """
+        {
+          "id": 2,
+          "result": {
+            "protocol_version": 2,
+            "hardware": "voicestick_c3",
+            "firmware_version": "0.6.4",
+            "buttons": ["primary"],
+            "display": {
+              "output": "rgb",
+              "power_control": true,
+              "scenes": ["idle", "recording", "busy", "error"]
+            }
+          }
+        }
+        """
+        let rgbInfo = try XCTUnwrap(BleProtocol.decodeDeviceInfoResult(from: Data(rgbJSON.utf8)))
+        XCTAssertEqual(rgbInfo.display?.supportsPowerControl, false)
+
+        let olderLCDJSON = """
+        {
+          "id": 3,
+          "result": {
+            "protocol_version": 2,
+            "hardware": "stick_s3",
+            "firmware_version": "0.6.4",
+            "buttons": ["primary", "secondary"],
+            "display": {
+              "output": "lcd",
+              "scenes": ["idle", "recording", "busy", "error"]
+            }
+          }
+        }
+        """
+        let olderInfo = try XCTUnwrap(BleProtocol.decodeDeviceInfoResult(from: Data(olderLCDJSON.utf8)))
+        XCTAssertEqual(olderInfo.display?.supportsPowerControl, false)
+    }
+
+    func testDeviceScreenOffConfigRoundTrip() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voicestick-screen-off-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let configURL = tmpDir.appendingPathComponent("config.toml")
+
+        var config = AppConfig.defaults
+        XCTAssertFalse(config.deviceScreenOff)
+        config.deviceScreenOff = true
+        try config.save(to: configURL)
+
+        let loaded = AppConfig.load(from: configURL)
+        XCTAssertTrue(loaded.deviceScreenOff)
+
+        try "device_screen_off = false\n".write(
+            to: configURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertFalse(AppConfig.load(from: configURL).deviceScreenOff)
+    }
 }

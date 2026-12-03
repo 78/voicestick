@@ -109,6 +109,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         var displayRequest = 0
         var lastDisplayScene: String?
         var lastDisplayText: String?
+        var displayPoweredOff = false
+        var lastRequestedDisplayPowerOff: Bool?
 
         func cancelPendingRPCs() {
             outputQueue = OutputRequestQueue()
@@ -341,6 +343,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     func setVoiceWindow(_ active: Bool, to id: UUID) {
         guard let session = sessions[id], session.info?.supportsVoiceWindow == true else { return }
         if active {
+            guard !session.displayPoweredOff else { return }
             guard session.windowTimer == nil else { return }
             let renew = { [weak self, weak session] in
                 guard let self, let session, self.sessions[id] === session else { return }
@@ -355,10 +358,59 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
     }
 
+    func setDisplayPower(enabled: Bool, to peripheralID: UUID? = nil) {
+        let targets: [UUID] = peripheralID.map { [$0] } ?? Array(sessions.keys)
+        for id in targets {
+            guard let session = sessions[id], session.initialized,
+                  session.info?.display?.supportsPowerControl == true else { continue }
+            let wantOff = !enabled
+            if session.lastRequestedDisplayPowerOff == wantOff {
+                continue
+            }
+            if enabled && session.lastRequestedDisplayPowerOff == nil {
+                continue
+            }
+
+            session.displayPoweredOff = wantOff
+            session.lastRequestedDisplayPowerOff = wantOff
+            session.displayRequest &+= 1
+            session.lastDisplayScene = nil
+            session.lastDisplayText = nil
+            if wantOff {
+                setVoiceWindow(false, to: id)
+            }
+
+            let devID = deviceID(for: id) ?? "unknown"
+            sendRPC(method: "display.set_power", params: ["enabled": enabled], to: id) { [weak self, weak session] result in
+                guard let self, let session, self.sessions[id] === session else { return }
+                switch result {
+                case .success(let (dict, _)):
+                    let actualEnabled = dict["enabled"] as? Bool ?? enabled
+                    NSLog(
+                        "BLE display.set_power ok dev=VS-%@ enabled=%@",
+                        devID,
+                        actualEnabled ? "true" : "false"
+                    )
+                case .failure(let error):
+                    NSLog("BLE display.set_power failed dev=VS-%@: %@", devID, error.localizedDescription)
+                    if session.lastRequestedDisplayPowerOff == wantOff {
+                        session.lastRequestedDisplayPowerOff = nil
+                        if wantOff {
+                            session.displayPoweredOff = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func setDisplay(scene: String, text: String = "", to peripheralID: UUID? = nil) {
         let targets: [UUID] = peripheralID.map { [$0] } ?? Array(sessions.keys)
         for id in targets {
             guard let session = sessions[id], session.initialized, session.info?.display != nil else { continue }
+            if session.displayPoweredOff {
+                continue
+            }
             if session.lastDisplayScene == scene && session.lastDisplayText == text {
                 continue
             }

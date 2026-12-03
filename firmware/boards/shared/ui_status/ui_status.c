@@ -46,6 +46,10 @@ static const char *TAG = "ui_status";
 
 static _lock_t s_lvgl_lock;
 static bool s_ready;
+static esp_timer_handle_t s_lvgl_tick_timer;
+static TaskHandle_t s_lvgl_task;
+static bool s_screen_off;
+static bool s_backlight_paused;
 static lv_display_t *s_display;
 static lv_obj_t *s_screen;
 static lv_obj_t *s_top_label;
@@ -91,16 +95,29 @@ static void lvgl_tick_cb(void *arg)
     lv_tick_inc(LVGL_TICK_PERIOD_MS);
 }
 
+static void wake_lvgl_task_if_active(void)
+{
+    if (s_lvgl_task && !s_screen_off) {
+        xTaskNotifyGive(s_lvgl_task);
+    }
+}
+
 static void lvgl_task(void *arg)
 {
+    (void)arg;
     while (true) {
         _lock_acquire(&s_lvgl_lock);
+        if (s_screen_off) {
+            _lock_release(&s_lvgl_lock);
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
         uint32_t delay_ms = lv_timer_handler();
         _lock_release(&s_lvgl_lock);
 
         delay_ms = MAX(delay_ms, LVGL_TASK_MIN_DELAY_MS);
         delay_ms = MIN(delay_ms, LVGL_TASK_MAX_DELAY_MS);
-        usleep(delay_ms * 1000);
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms));
     }
 }
 
@@ -266,6 +283,7 @@ static void set_scene(ui_status_icon_scene_t scene, const char *status, const ch
     strlcpy(s_hint_text, hint ? hint : "", sizeof(s_hint_text));
     render_current_locked();
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 esp_err_t ui_status_init(void)
@@ -354,9 +372,8 @@ esp_err_t ui_status_init(void)
         .name = "lvgl_tick",
         .skip_unhandled_events = true,
     };
-    esp_timer_handle_t tick_timer = NULL;
-    ESP_RETURN_ON_ERROR(esp_timer_create(&tick_timer_args, &tick_timer), TAG, "create lvgl tick");
-    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(tick_timer, LVGL_TICK_PERIOD_MS * 1000),
+    ESP_RETURN_ON_ERROR(esp_timer_create(&tick_timer_args, &s_lvgl_tick_timer), TAG, "create lvgl tick");
+    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(s_lvgl_tick_timer, LVGL_TICK_PERIOD_MS * 1000),
                         TAG, "start lvgl tick");
 
     _lock_acquire(&s_lvgl_lock);
@@ -364,7 +381,7 @@ esp_err_t ui_status_init(void)
     _lock_release(&s_lvgl_lock);
 
     BaseType_t task_ok = xTaskCreate(lvgl_task, "lvgl", LVGL_TASK_STACK_SIZE,
-                                     NULL, LVGL_TASK_PRIORITY, NULL);
+                                     NULL, LVGL_TASK_PRIORITY, &s_lvgl_task);
     ESP_RETURN_ON_FALSE(task_ok == pdPASS, ESP_ERR_NO_MEM, TAG, "create lvgl task");
 
     ESP_RETURN_ON_ERROR(ui_status_set_brightness(LCD_BACKLIGHT_DEFAULT), TAG, "set backlight");
@@ -374,6 +391,24 @@ esp_err_t ui_status_init(void)
 
 esp_err_t ui_status_set_brightness(uint8_t brightness)
 {
+    if (brightness == 0) {
+        ESP_RETURN_ON_ERROR(ledc_stop(LCD_BACKLIGHT_LEDC_MODE,
+                                      LCD_BACKLIGHT_LEDC_CHANNEL,
+                                      0),
+                            TAG, "stop backlight channel");
+        if (!s_backlight_paused) {
+            esp_err_t err = ledc_timer_pause(LCD_BACKLIGHT_LEDC_MODE, LCD_BACKLIGHT_LEDC_TIMER);
+            if (err == ESP_OK) {
+                s_backlight_paused = true;
+            }
+        }
+        return ESP_OK;
+    }
+    if (s_backlight_paused) {
+        ESP_RETURN_ON_ERROR(ledc_timer_resume(LCD_BACKLIGHT_LEDC_MODE, LCD_BACKLIGHT_LEDC_TIMER),
+                            TAG, "resume backlight timer");
+        s_backlight_paused = false;
+    }
     ESP_RETURN_ON_ERROR(ledc_set_duty(LCD_BACKLIGHT_LEDC_MODE,
                                       LCD_BACKLIGHT_LEDC_CHANNEL,
                                       brightness),
@@ -381,18 +416,74 @@ esp_err_t ui_status_set_brightness(uint8_t brightness)
     return ledc_update_duty(LCD_BACKLIGHT_LEDC_MODE, LCD_BACKLIGHT_LEDC_CHANNEL);
 }
 
-void ui_status_prepare_deep_sleep(void)
+esp_err_t ui_status_set_screen_off(bool off)
 {
-    (void)ui_status_set_brightness(0);
+    if (off) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(ui_status_set_brightness(0));
+
+        _lock_acquire(&s_lvgl_lock);
+        if (!s_screen_off) {
+            s_screen_off = true;
+            if (s_lvgl_tick_timer) {
+                esp_err_t stop_err = esp_timer_stop(s_lvgl_tick_timer);
+                if (stop_err != ESP_OK && stop_err != ESP_ERR_INVALID_STATE) {
+                    ESP_LOGW(TAG, "stop lvgl tick failed: %s", esp_err_to_name(stop_err));
+                }
+            }
+            if (s_display) {
+                esp_lcd_panel_handle_t panel = lv_display_get_user_data(s_display);
+                if (panel) {
+                    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_disp_on_off(panel, false));
+                    esp_err_t sleep_err = esp_lcd_panel_disp_sleep(panel, true);
+                    if (sleep_err != ESP_OK && sleep_err != ESP_ERR_NOT_SUPPORTED) {
+                        ESP_LOGW(TAG, "panel sleep enter failed: %s", esp_err_to_name(sleep_err));
+                    }
+                }
+            }
+        }
+        _lock_release(&s_lvgl_lock);
+
+        if (s_lvgl_task) {
+            xTaskNotifyGive(s_lvgl_task);
+        }
+        return ESP_OK;
+    }
 
     _lock_acquire(&s_lvgl_lock);
-    if (s_display) {
-        esp_lcd_panel_handle_t panel = lv_display_get_user_data(s_display);
-        if (panel) {
-            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_disp_on_off(panel, false));
+    if (s_screen_off) {
+        if (s_display) {
+            esp_lcd_panel_handle_t panel = lv_display_get_user_data(s_display);
+            if (panel) {
+                esp_err_t wake_err = esp_lcd_panel_disp_sleep(panel, false);
+                if (wake_err != ESP_OK && wake_err != ESP_ERR_NOT_SUPPORTED) {
+                    ESP_LOGW(TAG, "panel sleep exit failed: %s", esp_err_to_name(wake_err));
+                }
+                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_disp_on_off(panel, true));
+            }
+        }
+        if (s_lvgl_tick_timer) {
+            esp_err_t start_err = esp_timer_start_periodic(s_lvgl_tick_timer, LVGL_TICK_PERIOD_MS * 1000);
+            if (start_err != ESP_OK && start_err != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "restart lvgl tick failed: %s", esp_err_to_name(start_err));
+            }
+        }
+        s_screen_off = false;
+        if (s_ready && s_screen) {
+            render_current_locked();
+            lv_obj_invalidate(s_screen);
         }
     }
     _lock_release(&s_lvgl_lock);
+
+    if (s_lvgl_task) {
+        xTaskNotifyGive(s_lvgl_task);
+    }
+    return ESP_OK;
+}
+
+void ui_status_prepare_deep_sleep(void)
+{
+    (void)ui_status_set_screen_off(true);
 }
 
 void ui_status_set_device_name(const char *device_name)
@@ -405,6 +496,7 @@ void ui_status_set_device_name(const char *device_name)
         lv_label_set_text(s_top_label, s_device_name);
     }
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 void ui_status_set_advertising(void)
@@ -439,6 +531,7 @@ void ui_status_set_idle_hint(const char *hint)
         render_current_locked();
     }
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 void ui_status_set_idle(void)
@@ -456,6 +549,7 @@ void ui_status_set_idle_dimmed(bool dimmed)
         render_current_locked();
     }
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 void ui_status_set_recording(uint32_t session_id)
@@ -469,6 +563,7 @@ void ui_status_set_recording(uint32_t session_id)
     strlcpy(s_hint_text, "Speak now", sizeof(s_hint_text));
     render_current_locked();
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 void ui_status_set_battery(int level_percent, bool charging, bool usb_powered)
@@ -491,6 +586,7 @@ void ui_status_set_battery(int level_percent, bool charging, bool usb_powered)
         lv_label_set_text_fmt(s_battery_label, "%d%%", level_percent);
     }
     _lock_release(&s_lvgl_lock);
+    wake_lvgl_task_if_active();
 }
 
 const char *ui_status_output_kind(void) { return "lcd"; }
