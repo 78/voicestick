@@ -2,7 +2,19 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-final class InputInjector {
+protocol ShortcutDispatching: AnyObject {
+    func pressShortcut(_ shortcut: ShortcutSpec)
+    func releaseShortcut(_ shortcut: ShortcutSpec)
+    func tapShortcut(_ shortcut: ShortcutSpec)
+    func doubleTapShortcut(_ shortcut: ShortcutSpec)
+    func releaseAllHeldShortcuts()
+}
+
+final class InputInjector: ShortcutDispatching {
+    private var heldShortcuts: [ShortcutSpec] = []
+    private var pendingShortcutWorkItems: [DispatchWorkItem] = []
+    private let tapHoldDurationMs = 45
+    private let doubleTapGapMs = 80
     struct PasteTarget {
         fileprivate let application: NSRunningApplication
         fileprivate let element: AXUIElement?
@@ -283,6 +295,124 @@ final class InputInjector {
         } else {
             event?.post(tap: .cghidEventTap)
         }
+    }
+
+    // MARK: - Shortcut Dispatching (External Input Mode)
+
+    func pressShortcut(_ shortcut: ShortcutSpec) {
+        guard ensurePostEventAccess(for: shortcut) else { return }
+        if !heldShortcuts.contains(shortcut) {
+            heldShortcuts.append(shortcut)
+        }
+        postShortcutDown(shortcut)
+    }
+
+    func releaseShortcut(_ shortcut: ShortcutSpec) {
+        heldShortcuts.removeAll { $0 == shortcut }
+        guard ensurePostEventAccess(for: shortcut) else { return }
+        postShortcutUp(shortcut)
+    }
+
+    func tapShortcut(_ shortcut: ShortcutSpec) {
+        guard ensurePostEventAccess(for: shortcut) else { return }
+        postShortcutDown(shortcut)
+        scheduleShortcutWork(afterMs: tapHoldDurationMs) { [weak self] in
+            self?.postShortcutUp(shortcut)
+        }
+    }
+
+    func doubleTapShortcut(_ shortcut: ShortcutSpec) {
+        guard ensurePostEventAccess(for: shortcut) else { return }
+        postShortcutDown(shortcut)
+        scheduleShortcutWork(afterMs: tapHoldDurationMs) { [weak self] in
+            self?.postShortcutUp(shortcut)
+        }
+        let secondPressDelay = tapHoldDurationMs + doubleTapGapMs
+        scheduleShortcutWork(afterMs: secondPressDelay) { [weak self] in
+            self?.postShortcutDown(shortcut)
+        }
+        scheduleShortcutWork(afterMs: secondPressDelay + tapHoldDurationMs) { [weak self] in
+            self?.postShortcutUp(shortcut)
+        }
+    }
+
+    func releaseAllHeldShortcuts() {
+        let items = pendingShortcutWorkItems
+        pendingShortcutWorkItems.removeAll()
+        items.forEach { $0.cancel() }
+
+        let shortcuts = heldShortcuts
+        heldShortcuts.removeAll()
+        for shortcut in shortcuts.reversed() {
+            postShortcutUp(shortcut)
+        }
+    }
+
+    private func ensurePostEventAccess(for shortcut: ShortcutSpec) -> Bool {
+        if !CGPreflightPostEventAccess() {
+            NSLog("VoiceStick shortcut '%@': Accessibility post-event access not granted", shortcut.rawValue)
+            return false
+        }
+        return true
+    }
+
+    private func scheduleShortcutWork(afterMs delayMs: Int, _ action: @escaping () -> Void) {
+        var workItem: DispatchWorkItem!
+        workItem = DispatchWorkItem { [weak self] in
+            self?.pendingShortcutWorkItems.removeAll { $0 === workItem }
+            action()
+        }
+        pendingShortcutWorkItems.append(workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+    }
+
+    private func postShortcutDown(_ shortcut: ShortcutSpec) {
+        switch shortcut.kind {
+        case .standaloneModifier(let modifier):
+            postModifierFlagsChanged(modifier, isDown: true, flagsRawValue: modifier.combinedFlagRawValue)
+        case .key(let keyCode, let modifiers):
+            guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+            var flagsRawValue: UInt64 = 0
+            for modifier in modifiers {
+                flagsRawValue |= modifier.combinedFlagRawValue
+                postModifierFlagsChanged(modifier, isDown: true, flagsRawValue: flagsRawValue)
+            }
+            if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+                keyDown.flags = CGEventFlags(rawValue: flagsRawValue)
+                keyDown.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func postShortcutUp(_ shortcut: ShortcutSpec) {
+        switch shortcut.kind {
+        case .standaloneModifier(let modifier):
+            postModifierFlagsChanged(modifier, isDown: false, flagsRawValue: 0)
+        case .key(let keyCode, let modifiers):
+            guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+            var flagsRawValue = modifiers.reduce(UInt64(0)) { $0 | $1.combinedFlagRawValue }
+            if let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                keyUp.flags = CGEventFlags(rawValue: flagsRawValue)
+                keyUp.post(tap: .cghidEventTap)
+            }
+            for modifier in modifiers.reversed() {
+                flagsRawValue &= ~modifier.combinedFlagRawValue
+                postModifierFlagsChanged(modifier, isDown: false, flagsRawValue: flagsRawValue)
+            }
+        }
+    }
+
+    private func postModifierFlagsChanged(
+        _ modifier: ModifierKeyDescriptor,
+        isDown: Bool,
+        flagsRawValue: UInt64
+    ) {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let event = CGEvent(keyboardEventSource: source, virtualKey: modifier.keyCode, keyDown: isDown)
+        else { return }
+        event.type = .flagsChanged
+        event.flags = CGEventFlags(rawValue: flagsRawValue)
+        event.post(tap: .cghidEventTap)
     }
 }
 

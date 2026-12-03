@@ -147,8 +147,19 @@ final class VoiceStickCoordinator {
     private let subtitleController = SubtitleController()
     private let oggMuxer = OggOpusMuxer(sampleRate: 16_000, channels: 1)
     private let inputInjector = InputInjector()
+    private let shortcutDispatcher: any ShortcutDispatching
+    private let virtualAudio: any VirtualAudioRouting
     private let firmwareManifestClient = FirmwareManifestClient()
     private var debugAudioRecorder: DebugAudioRecorder
+    private var externalSessionActive = false
+    private var externalActivePeripheralID: UUID?
+    private var externalAudioDrainPeripheralID: UUID?
+    private var externalDebugRecordingActive = false
+    private var externalDebugReceivedFrames = 0
+    private var pendingExternalStopWorkItem: DispatchWorkItem?
+    private var pendingExternalStartWorkItem: DispatchWorkItem?
+    private var pendingExternalStopShortcut: ShortcutSpec?
+    private var pendingExternalStopTriggerMode: ExternalInputTriggerMode?
     private let minimumRecordingDuration: TimeInterval = 0.5
     private let audioEndTimeout: TimeInterval = 1.0
     private let firmwareManifestCacheDuration: TimeInterval = 24 * 60 * 60
@@ -245,7 +256,9 @@ final class VoiceStickCoordinator {
     init(
         config: AppConfig,
         statusController: StatusController,
-        asrFactory: @escaping (AppConfig) -> any ASRClient = VoiceStickCoordinator.makeASRClient
+        asrFactory: @escaping (AppConfig) -> any ASRClient = VoiceStickCoordinator.makeASRClient,
+        shortcutDispatcher: (any ShortcutDispatching)? = nil,
+        virtualAudio: (any VirtualAudioRouting)? = nil
     ) {
         self.config = config
         self.statusController = statusController
@@ -254,9 +267,16 @@ final class VoiceStickCoordinator {
         self.asrFactory = asrFactory
         self.asr = asrFactory(config)
         self.textClient = LLMTextClient(config: config)
+        self.shortcutDispatcher = shortcutDispatcher ?? self.inputInjector
+        self.virtualAudio = virtualAudio ?? VirtualAudioOutput()
         self.debugAudioRecorder = DebugAudioRecorder(
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
+        )
+        self.secondaryButtonClicks.setIntervalMs(
+            config.externalInput.enabled
+                ? config.externalInput.secondaryDoubleClickMs
+                : SecondaryButtonClicks.defaultIntervalMs
         )
         configureASRCallbacks()
     }
@@ -264,7 +284,13 @@ final class VoiceStickCoordinator {
     private lazy var motionWebBridge = MotionWebBridge(ble: ble)
 
     func isVoiceBusy() -> Bool {
-        mainInputState.isBusy || !subtitleCycles.isEmpty || firmwareUpdateWindowState == .updating
+        mainInputState.isBusy || externalSessionActive || !subtitleCycles.isEmpty || firmwareUpdateWindowState == .updating
+    }
+
+    func shutdown() {
+        cancelExternalInputSession(rearmDevice: false, flushAudio: true)
+        shortcutDispatcher.releaseAllHeldShortcuts()
+        virtualAudio.stop()
     }
 
     func start() {
@@ -356,12 +382,25 @@ final class VoiceStickCoordinator {
         ble.onStreamClosed = { [weak self] peripheralID, streamID, reason in
             guard let self else { return }
             NSLog("BLE stream closed id=\(streamID) reason=\(reason) dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
+            if self.config.externalInput.enabled {
+                if self.externalSessionActive && self.externalActivePeripheralID == peripheralID {
+                    self.stopExternalInputSession(peripheralID: peripheralID, triggerStopShortcut: true, immediate: true)
+                }
+                return
+            }
             if self.activeCaptureUtterance.removeValue(forKey: peripheralID) != nil {
                 self.handleCaptureStop(peripheralID: peripheralID, reason: "stream_closed")
             }
             if self.shakePeripheralID == peripheralID && reason != "ota" {
                 self.stopShakeConfirmation()
             }
+        }
+
+        if config.externalInput.enabled && config.externalInput.routesVirtualAudio {
+            virtualAudio.configure(
+                deviceName: config.externalInput.virtualAudioDevice,
+                gain: config.externalInput.audioGain
+            )
         }
 
         ble.start()
@@ -384,18 +423,26 @@ final class VoiceStickCoordinator {
         refreshConfirmationShortcuts()
         if case .pausedConfirmation = mainInputState {
             statusController.setStatus("Awaiting confirmation")
-        } else if !mainInputState.isBusy {
+        } else if !mainInputState.isBusy && !externalSessionActive {
             statusController.setStatus(pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
         }
     }
 
     deinit {
+        pendingExternalStopWorkItem?.cancel()
+        pendingExternalStartWorkItem?.cancel()
+        shortcutDispatcher.releaseAllHeldShortcuts()
+        virtualAudio.stop()
         audioEndTimeoutTimer?.invalidate()
         firmwareManifestRefreshTimer?.invalidate()
         shakeRenewTimer?.invalidate()
     }
 
     func updateConfig(_ config: AppConfig) {
+        let wasExternalActive = externalSessionActive || pendingExternalStopWorkItem != nil || pendingExternalStartWorkItem != nil
+        if wasExternalActive {
+            cancelExternalInputSession(rearmDevice: false, flushAudio: true)
+        }
         let wasRecognizing = asrStarted || mainInputState.isBusy || isWaitingForFinalText || !subtitleCycles.isEmpty
         if wasRecognizing {
             stopShakeConfirmation()
@@ -421,9 +468,26 @@ final class VoiceStickCoordinator {
             finishRecognitionCycle()
         }
 
+        let previousExternal = self.config.externalInput
         let interactionChanged = self.config.interactionMode != config.interactionMode
+        let externalModeChanged = previousExternal.enabled != config.externalInput.enabled ||
+            previousExternal.interactionMode != config.externalInput.interactionMode ||
+            previousExternal.routesVirtualAudio != config.externalInput.routesVirtualAudio
         self.config = config
-        if interactionChanged || wasRecognizing {
+        secondaryButtonClicks.setIntervalMs(
+            config.externalInput.enabled
+                ? config.externalInput.secondaryDoubleClickMs
+                : SecondaryButtonClicks.defaultIntervalMs
+        )
+        if config.externalInput.enabled && config.externalInput.routesVirtualAudio {
+            virtualAudio.configure(
+                deviceName: config.externalInput.virtualAudioDevice,
+                gain: config.externalInput.audioGain
+            )
+        } else {
+            virtualAudio.stop()
+        }
+        if interactionChanged || externalModeChanged || wasRecognizing || wasExternalActive {
             for id in ble.connectedReadyPeripheralIDs() {
                 restoreVoiceMode(for: id)
             }
@@ -625,7 +689,8 @@ final class VoiceStickCoordinator {
     }
 
     private var idleDisplayHint: String {
-        config.interactionMode == .clickToTalk ? "Click to Talk" : "Hold to Talk"
+        let mode = config.externalInput.enabled ? config.externalInput.interactionMode : config.interactionMode
+        return mode == .clickToTalk ? "Click to Talk" : "Hold to Talk"
     }
 
     private func sendDisplayState(_ state: String, text: String = "", to peripheralID: UUID?) {
@@ -652,6 +717,20 @@ final class VoiceStickCoordinator {
     private func restoreVoiceMode(for peripheralID: UUID) {
         guard ble.supportsProtocolV2(peripheralID),
               !motionWebBridge.ownsDevice(peripheralID) else { return }
+        if config.externalInput.enabled {
+            if config.externalInput.routesVirtualAudio {
+                virtualAudio.prepare()
+                ble.startAudioIn(
+                    mode: config.externalInput.interactionMode,
+                    localDisplayFeedback: true,
+                    to: peripheralID
+                )
+            } else {
+                ble.stopAudioIn(for: peripheralID)
+            }
+            sendDisplayState("ready", to: peripheralID)
+            return
+        }
         if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
             return
         }
@@ -720,6 +799,11 @@ final class VoiceStickCoordinator {
         }
         if webOwnsButton { return }
 
+        if config.externalInput.enabled {
+            handleExternalInputButton(button, heldFor: heldFor, peripheralID: peripheralID)
+            return
+        }
+
         let timestampMs = UInt32(truncatingIfNeeded: button.timestampMs)
         switch (button.id, button.action) {
         case ("primary", .down):
@@ -739,6 +823,294 @@ final class VoiceStickCoordinator {
         default:
             break
         }
+    }
+
+    // MARK: - External Input Mode (Shortcut + Virtual Audio Bridge)
+
+    private func handleExternalInputButton(_ button: ButtonInput, heldFor: UInt64?, peripheralID: UUID) {
+        switch (button.id, button.action) {
+        case ("primary", .down):
+            switch config.externalInput.interactionMode {
+            case .clickToTalk:
+                if externalSessionActive {
+                    if externalActivePeripheralID == peripheralID {
+                        stopExternalInputSession(peripheralID: peripheralID, triggerStopShortcut: true, immediate: false)
+                    }
+                } else {
+                    startExternalInputSession(peripheralID: peripheralID)
+                }
+            case .holdToTalk:
+                if !externalSessionActive {
+                    startExternalInputSession(peripheralID: peripheralID)
+                }
+            }
+        case ("primary", .up):
+            if config.externalInput.interactionMode == .holdToTalk,
+               externalSessionActive,
+               externalActivePeripheralID == peripheralID {
+                stopExternalInputSession(peripheralID: peripheralID, triggerStopShortcut: true, immediate: false)
+            }
+        case ("secondary", _):
+            handleExternalSecondaryButton(button, heldFor: heldFor, peripheralID: peripheralID)
+        default:
+            break
+        }
+    }
+
+    private func canExternalSecondaryDoubleClick() -> Bool {
+        config.externalInput.parsedSecondaryDoubleClickShortcut != nil
+    }
+
+    private func handleExternalSecondaryButton(_ button: ButtonInput, heldFor: UInt64?, peripheralID: UUID) {
+        if button.action == .down {
+            secondaryButtonClicks.press(
+                from: peripheralID,
+                at: button.timestampMs,
+                canDoubleClick: canExternalSecondaryDoubleClick()
+            )
+            return
+        }
+        guard let heldFor else { return }
+        secondaryButtonClicks.release(
+            from: peripheralID,
+            at: button.timestampMs,
+            heldFor: heldFor,
+            canDoubleClick: { [weak self] in self?.canExternalSecondaryDoubleClick() == true },
+            onSingleClick: { [weak self] in self?.handleExternalSecondarySingleClick(peripheralID: peripheralID) },
+            onDoubleClick: { [weak self] in self?.handleExternalSecondaryDoubleClick(peripheralID: peripheralID) }
+        )
+    }
+
+    private func handleExternalSecondarySingleClick(peripheralID: UUID) {
+        guard let shortcut = config.externalInput.parsedSecondarySingleClickShortcut else { return }
+        NSLog("External input secondary single-click -> %@", shortcut.rawValue)
+        shortcutDispatcher.tapShortcut(shortcut)
+    }
+
+    private func handleExternalSecondaryDoubleClick(peripheralID: UUID) {
+        let hadActiveOrDraining = externalSessionActive ||
+            pendingExternalStopWorkItem != nil ||
+            pendingExternalStartWorkItem != nil
+        if hadActiveOrDraining {
+            cancelExternalInputSession(rearmDevice: true, flushAudio: true)
+        }
+        guard let shortcut = config.externalInput.parsedSecondaryDoubleClickShortcut else { return }
+        NSLog("External input secondary double-click -> %@ (wasActive=%@)", shortcut.rawValue, hadActiveOrDraining ? "true" : "false")
+        shortcutDispatcher.tapShortcut(shortcut)
+    }
+
+    private func startExternalInputSession(peripheralID: UUID) {
+        let hadPendingStop = pendingExternalStopWorkItem != nil
+        if hadPendingStop {
+            flushPendingExternalStop(triggerShortcut: true)
+        }
+        pendingExternalStartWorkItem?.cancel()
+        pendingExternalStartWorkItem = nil
+
+        externalSessionActive = true
+        externalActivePeripheralID = peripheralID
+        externalAudioDrainPeripheralID = nil
+
+        if config.externalInput.routesVirtualAudio {
+            virtualAudio.beginUtterance()
+        }
+        startExternalDebugRecordingIfEnabled(peripheralID: peripheralID)
+
+        statusController.setStatus("Listening")
+        sendDisplayState("recording", to: peripheralID)
+
+        if hadPendingStop {
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self, self.externalSessionActive, self.externalActivePeripheralID == peripheralID else {
+                    return
+                }
+                self.pendingExternalStartWorkItem = nil
+                self.dispatchExternalPrimaryStart()
+            }
+            pendingExternalStartWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: workItem)
+        } else {
+            dispatchExternalPrimaryStart()
+        }
+    }
+
+    private func stopExternalInputSession(peripheralID: UUID, triggerStopShortcut: Bool, immediate: Bool) {
+        let cancelledPendingStart = pendingExternalStartWorkItem != nil
+        pendingExternalStartWorkItem?.cancel()
+        pendingExternalStartWorkItem = nil
+
+        externalSessionActive = false
+        externalActivePeripheralID = nil
+
+        statusController.setStatus(pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
+        sendDisplayState("ready", to: peripheralID)
+
+        if cancelledPendingStart {
+            virtualAudio.endUtterance()
+            finishExternalDebugRecording()
+            externalAudioDrainPeripheralID = nil
+            return
+        }
+
+        let shortcut = config.externalInput.parsedPrimaryShortcut
+        let triggerMode = config.externalInput.triggerMode
+        let delayMs = (immediate || !config.externalInput.routesVirtualAudio) ? 0 : config.externalInput.stopDelayMs
+
+        if delayMs > 0 {
+            externalAudioDrainPeripheralID = peripheralID
+            pendingExternalStopShortcut = triggerStopShortcut ? shortcut : nil
+            pendingExternalStopTriggerMode = triggerStopShortcut ? triggerMode : nil
+            pendingExternalStopWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.finishPendingExternalStop(triggerShortcut: triggerStopShortcut)
+            }
+            pendingExternalStopWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+        } else {
+            externalAudioDrainPeripheralID = nil
+            virtualAudio.endUtterance()
+            finishExternalDebugRecording()
+            if triggerStopShortcut, let shortcut {
+                dispatchExternalPrimaryStop(shortcut: shortcut, triggerMode: triggerMode)
+            }
+        }
+    }
+
+    private func flushPendingExternalStop(triggerShortcut: Bool) {
+        guard pendingExternalStopWorkItem != nil else { return }
+        pendingExternalStopWorkItem?.cancel()
+        finishPendingExternalStop(triggerShortcut: triggerShortcut)
+    }
+
+    private func finishPendingExternalStop(triggerShortcut: Bool) {
+        let shortcut = pendingExternalStopShortcut
+        let triggerMode = pendingExternalStopTriggerMode
+        pendingExternalStopWorkItem = nil
+        pendingExternalStopShortcut = nil
+        pendingExternalStopTriggerMode = nil
+        externalAudioDrainPeripheralID = nil
+        virtualAudio.endUtterance()
+        finishExternalDebugRecording()
+        if triggerShortcut, let shortcut, let triggerMode {
+            dispatchExternalPrimaryStop(shortcut: shortcut, triggerMode: triggerMode)
+        }
+    }
+
+    private func cancelExternalInputSession(rearmDevice: Bool, flushAudio: Bool) {
+        pendingExternalStartWorkItem?.cancel()
+        pendingExternalStartWorkItem = nil
+        pendingExternalStopWorkItem?.cancel()
+        pendingExternalStopWorkItem = nil
+        pendingExternalStopShortcut = nil
+        pendingExternalStopTriggerMode = nil
+
+        let previousPeripheral = externalActivePeripheralID ?? externalAudioDrainPeripheralID
+        let wasActive = externalSessionActive
+        externalSessionActive = false
+        externalActivePeripheralID = nil
+        externalAudioDrainPeripheralID = nil
+        discardExternalDebugRecording()
+
+        shortcutDispatcher.releaseAllHeldShortcuts()
+        if flushAudio {
+            virtualAudio.flush()
+        }
+        if rearmDevice, let peripheralID = previousPeripheral {
+            ble.stopAudioIn(for: peripheralID)
+            if config.externalInput.enabled && config.externalInput.routesVirtualAudio {
+                ble.startAudioIn(
+                    mode: config.externalInput.interactionMode,
+                    localDisplayFeedback: true,
+                    to: peripheralID
+                )
+            }
+            sendDisplayState("ready", to: peripheralID)
+        }
+        if wasActive {
+            statusController.setStatus(pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
+        }
+    }
+
+    private func dispatchExternalPrimaryStart() {
+        guard let shortcut = config.externalInput.parsedPrimaryShortcut else {
+            NSLog("External input primary shortcut is empty or invalid: '%@'", config.externalInput.primaryShortcut)
+            return
+        }
+        NSLog("External input primary START -> %@ (%@)", shortcut.rawValue, config.externalInput.triggerMode.rawValue)
+        switch config.externalInput.triggerMode {
+        case .tap:
+            shortcutDispatcher.tapShortcut(shortcut)
+        case .hold:
+            shortcutDispatcher.pressShortcut(shortcut)
+        case .doubleTap:
+            shortcutDispatcher.doubleTapShortcut(shortcut)
+        }
+    }
+
+    private func dispatchExternalPrimaryStop(shortcut: ShortcutSpec, triggerMode: ExternalInputTriggerMode) {
+        NSLog("External input primary STOP -> %@ (%@)", shortcut.rawValue, triggerMode.rawValue)
+        switch triggerMode {
+        case .tap:
+            shortcutDispatcher.tapShortcut(shortcut)
+        case .hold:
+            shortcutDispatcher.releaseShortcut(shortcut)
+        case .doubleTap:
+            shortcutDispatcher.doubleTapShortcut(shortcut)
+        }
+    }
+
+    private func handleExternalAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
+        guard config.externalInput.routesVirtualAudio else { return }
+        let isActivePeripheral = externalSessionActive && externalActivePeripheralID == peripheralID
+        let isDrainingPeripheral = externalAudioDrainPeripheralID == peripheralID
+        guard isActivePeripheral || isDrainingPeripheral else { return }
+
+        if !frame.payload.isEmpty {
+            virtualAudio.appendOpusFrame(frame.payload)
+            if externalDebugRecordingActive {
+                externalDebugReceivedFrames += 1
+                let oggChunk = oggMuxer.append(opusPayload: frame.payload, isLast: frame.isEnd)
+                debugAudioRecorder.append(oggChunk)
+            }
+        }
+        if frame.isEnd {
+            virtualAudio.endUtterance()
+            finishExternalDebugRecording(appendEmptyFinalPage: frame.payload.isEmpty)
+        }
+    }
+
+    private func startExternalDebugRecordingIfEnabled(peripheralID: UUID) {
+        discardExternalDebugRecording()
+        guard config.debugAudioCache else { return }
+        let utteranceID = nextUtteranceID
+        nextUtteranceID &+= 1
+        if nextUtteranceID == 0 { nextUtteranceID = 1 }
+        oggMuxer.reset()
+        externalDebugReceivedFrames = 0
+        externalDebugRecordingActive = true
+        debugAudioRecorder.start(deviceID: deviceID(for: peripheralID), sessionID: utteranceID)
+    }
+
+    private func finishExternalDebugRecording(appendEmptyFinalPage: Bool = true) {
+        guard externalDebugRecordingActive else { return }
+        externalDebugRecordingActive = false
+        if externalDebugReceivedFrames == 0 {
+            debugAudioRecorder.discard()
+            return
+        }
+        if appendEmptyFinalPage {
+            debugAudioRecorder.append(oggMuxer.finish())
+        }
+        debugAudioRecorder.finish()
+        externalDebugReceivedFrames = 0
+    }
+
+    private func discardExternalDebugRecording() {
+        guard externalDebugRecordingActive else { return }
+        externalDebugRecordingActive = false
+        externalDebugReceivedFrames = 0
+        debugAudioRecorder.discard()
     }
 
     private func canDoubleClick(_ peripheralID: UUID) -> Bool {
@@ -833,6 +1205,10 @@ final class VoiceStickCoordinator {
     }
 
     func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
+        if config.externalInput.enabled {
+            handleExternalAudioFrame(frame, peripheralID: peripheralID)
+            return
+        }
         if frame.isStart {
             guard pendingPasteState.isIdle else { return }
             let utteranceID = nextUtteranceID
@@ -1760,6 +2136,15 @@ final class VoiceStickCoordinator {
     }
 
     private func handleDisconnectedCaptures() {
+        if config.externalInput.enabled {
+            if let activeID = externalActivePeripheralID, !ble.isConnected(activeID) {
+                stopExternalInputSession(peripheralID: activeID, triggerStopShortcut: true, immediate: true)
+                virtualAudio.flush()
+            } else if let drainID = externalAudioDrainPeripheralID, !ble.isConnected(drainID) {
+                flushPendingExternalStop(triggerShortcut: true)
+                virtualAudio.flush()
+            }
+        }
         let disconnectedSubtitleKeys = subtitleCycles.keys.filter { !ble.isConnected($0.peripheralID) }
         for key in disconnectedSubtitleKeys {
             guard let cycle = subtitleCycles[key] else { continue }
@@ -1924,7 +2309,7 @@ final class VoiceStickCoordinator {
     }
 
     private func showFirmwareUpdatePromptIfReady() {
-        guard !mainInputState.isBusy, subtitleCycles.isEmpty, firmwareUpdateWindowState == .closed,
+        guard !mainInputState.isBusy, !externalSessionActive, subtitleCycles.isEmpty, firmwareUpdateWindowState == .closed,
               !isFirmwareRequirementWindowOpen, !isShowingFirmwareUpdatePrompt, NSApp.modalWindow == nil else { return }
 
         if let onFirmwareRequirement {

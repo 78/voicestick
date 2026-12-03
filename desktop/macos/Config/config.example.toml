@@ -17,6 +17,34 @@ target = "focused_app"
 transform = "original" # original, polish, or translate
 translation_target = "en"
 
+# External voice input method bridge (shortcut trigger + virtual microphone audio routing):
+# When enabled = true, pressing the VoiceStick button triggers the configured macOS shortcut
+# and routes the VoiceStick microphone audio to the selected virtual audio output device
+# (e.g. BlackHole 2ch) instead of calling VoiceStick's built-in ASR.
+[external_input]
+enabled = false
+# Primary button shortcut: e.g. "right_option", "left_option", "right_command",
+# "f5", "f13", "option+space", "ctrl+shift+v", "cmd+shift+m"
+primary_shortcut = "right_option"
+# Physical VoiceStick button mode: "click_to_talk" (tap to start/stop) or "hold_to_talk" (hold to speak)
+interaction_mode = "click_to_talk"
+# Keyboard shortcut action sent to the external IME:
+# - "tap"        : tap shortcut on start, tap shortcut again on stop
+# - "hold"       : hold shortcut down while speaking, release on stop
+# - "double_tap" : double-tap shortcut on start and on stop
+trigger_mode = "tap"
+# Secondary button shortcuts (leave "" or "none" to disable):
+# Single-click sends (default "return"), double-click cancels (default "escape")
+secondary_single_click_shortcut = "return"
+secondary_double_click_shortcut = "escape"
+secondary_double_click_ms = 280
+# Virtual audio output device name (e.g. "BlackHole 2ch"). Leave "" to disable audio forwarding.
+virtual_audio_device = "BlackHole 2ch"
+# Virtual microphone output gain multiplier (1.0 = original level, up to 8.0)
+audio_gain = 1.0
+# Delay (ms) before sending the stop shortcut so the last BLE audio frames finish playing into the virtual mic
+stop_delay_ms = 180
+
 # Optional per-device output overrides:
 # [device.C3D8.output]
 # transform = "translate"

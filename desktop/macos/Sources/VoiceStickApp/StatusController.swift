@@ -73,6 +73,7 @@ final class StatusController {
     var onQuit: (() -> Void)?
     var onOpenGames: (() -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onReloadConfig: (() -> Void)?
     var onPairDevice: (() -> Void)?
     var onForgetDevice: ((String) -> Void)?
     var onCheckFirmwareDevice: ((String) -> Void)?
@@ -109,6 +110,7 @@ final class StatusController {
     private var autoEnter: Bool
     private var defaultOutputProfile: OutputProfile
     private var deviceOutputProfiles: [String: OutputProfile]
+    private var externalInputSummary: String?
 
     init(pairedDeviceIDs: [String] = [],
          deviceThemeColors: [String: OverlayThemeColor] = [:],
@@ -116,7 +118,8 @@ final class StatusController {
          interactionMode: InteractionMode = .holdToTalk,
          autoEnter: Bool = true,
          defaultOutputProfile: OutputProfile = .default,
-         deviceOutputProfiles: [String: OutputProfile] = [:]) {
+         deviceOutputProfiles: [String: OutputProfile] = [:],
+         externalInputSummary: String? = nil) {
         self.pairedDeviceIDs = pairedDeviceIDs
         self.deviceThemeColors = deviceThemeColors
         self.deviceOverlayPositions = deviceOverlayPositions
@@ -124,6 +127,7 @@ final class StatusController {
         self.autoEnter = autoEnter
         self.defaultOutputProfile = defaultOutputProfile
         self.deviceOutputProfiles = deviceOutputProfiles
+        self.externalInputSummary = externalInputSummary
         self.needsPairing = pairedDeviceIDs.isEmpty
         updateStatusButton()
         rebuildMenu()
@@ -196,6 +200,12 @@ final class StatusController {
         rebuildMenu()
     }
 
+    func setExternalInputSummary(_ summary: String?) {
+        guard externalInputSummary != summary else { return }
+        externalInputSummary = summary
+        rebuildMenu()
+    }
+
     private func rebuildMenu() {
         menu.removeAllItems()
         if hasRecoverableInput {
@@ -222,6 +232,12 @@ final class StatusController {
             symbolName: "gearshape",
             action: #selector(openSettings),
             keyEquivalent: ","
+        ))
+
+        menu.addItem(makeMenuItem(
+            title: "Reload Config",
+            symbolName: "arrow.clockwise",
+            action: #selector(reloadConfig)
         ))
 
         menu.addItem(NSMenuItem.separator())
@@ -257,6 +273,13 @@ final class StatusController {
     }
 
     private func addInputItems() {
+        if let externalInputSummary {
+            let modeItem = NSMenuItem(title: externalInputSummary, action: nil, keyEquivalent: "")
+            modeItem.isEnabled = false
+            modeItem.image = Self.symbolImage(named: "keyboard", accessibilityDescription: externalInputSummary)
+            menu.addItem(modeItem)
+        }
+
         addOutputItems()
 
         let afterPasteItem = makeMenuItem(
@@ -775,6 +798,10 @@ final class StatusController {
 
     @objc private func openSettings() {
         onOpenSettings?()
+    }
+
+    @objc private func reloadConfig() {
+        onReloadConfig?()
     }
 
     @objc private func pairDevice() {

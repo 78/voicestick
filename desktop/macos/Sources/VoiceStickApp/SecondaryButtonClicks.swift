@@ -6,14 +6,23 @@ final class SecondaryButtonClicks {
         let perform: () -> Void
     }
 
-    private static let intervalMs = 180
+    static let defaultIntervalMs = 180
+    private var intervalMs: Int
     private var pendingClicks: [UUID: PendingClick] = [:]
     private var secondPresses: [UUID: PendingClick] = [:]
+
+    init(intervalMs: Int = defaultIntervalMs) {
+        self.intervalMs = max(100, intervalMs)
+    }
+
+    func setIntervalMs(_ ms: Int) {
+        intervalMs = max(100, ms)
+    }
 
     func press(from peripheralID: UUID, at timestampMs: UInt64, canDoubleClick: Bool) {
         guard let first = pendingClicks.removeValue(forKey: peripheralID) else { return }
         if canDoubleClick, timestampMs >= first.releaseMs,
-           timestampMs - first.releaseMs <= Self.intervalMs {
+           timestampMs - first.releaseMs <= UInt64(intervalMs) {
             secondPresses[peripheralID] = first
         } else {
             first.perform()
@@ -29,7 +38,7 @@ final class SecondaryButtonClicks {
         onDoubleClick: () -> Void
     ) {
         if let first = secondPresses.removeValue(forKey: peripheralID) {
-            if durationMs <= Self.intervalMs, canDoubleClick() {
+            if durationMs <= UInt64(intervalMs), canDoubleClick() {
                 onDoubleClick()
                 return
             }
@@ -44,7 +53,8 @@ final class SecondaryButtonClicks {
         pendingClicks[peripheralID] = PendingClick(releaseMs: timestampMs) {
             if canDoubleClick() { onSingleClick() }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Self.intervalMs)) { [weak self] in
+        let delayMs = intervalMs
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
             guard let self, self.pendingClicks[peripheralID]?.releaseMs == timestampMs else { return }
             self.pendingClicks.removeValue(forKey: peripheralID)?.perform()
         }

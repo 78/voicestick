@@ -23,6 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.shutdown()
+    }
+
     private func configureMainMenu() {
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
@@ -50,14 +54,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startApp(config: AppConfig) {
         self.config = config
+        let effectiveInteractionMode = config.externalInput.enabled
+            ? config.externalInput.interactionMode
+            : config.interactionMode
         let statusController = StatusController(
             pairedDeviceIDs: config.pairedDeviceIDs,
             deviceThemeColors: config.deviceThemeColors,
             deviceOverlayPositions: config.deviceOverlayPositions,
-            interactionMode: config.interactionMode,
+            interactionMode: effectiveInteractionMode,
             autoEnter: config.autoEnter,
             defaultOutputProfile: config.defaultOutputProfile,
-            deviceOutputProfiles: config.deviceOutputProfiles
+            deviceOutputProfiles: config.deviceOutputProfiles,
+            externalInputSummary: Self.externalInputMenuSummary(for: config)
         )
         let coordinator = VoiceStickCoordinator(config: config, statusController: statusController)
 
@@ -65,21 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.coordinator = coordinator
 
         statusController.onQuit = { NSApp.terminate(nil) }
+        statusController.onReloadConfig = { [weak self] in
+            self?.reloadConfigFromDisk()
+        }
         statusController.onOpenSettings = { [weak self] in
             let controller = self?.settingsWindowController ?? SettingsWindowController()
             self?.settingsWindowController = controller
             controller.onConfigChanged = { [weak self] config in
-                self?.config = config
-                self?.statusController?.setPairedDeviceIDs(config.pairedDeviceIDs)
-                self?.statusController?.setDeviceThemeColors(config.deviceThemeColors)
-                self?.statusController?.setDeviceOverlayPositions(config.deviceOverlayPositions)
-                self?.statusController?.setInputOptions(
-                    interactionMode: config.interactionMode,
-                    autoEnter: config.autoEnter
-                )
-                self?.statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
-                self?.statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
-                self?.coordinator?.updateConfig(config)
+                self?.applyLoadedConfig(config)
             }
             self?.showDockIconWhileWindowVisible(controller)
             controller.show()
@@ -152,10 +153,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.start()
     }
 
+    private func reloadConfigFromDisk() {
+        let reloaded = AppConfig.load()
+        applyLoadedConfig(reloaded)
+        NSLog("Reloaded VoiceStick config from %@", AppConfig.configURL.path)
+    }
+
+    private func applyLoadedConfig(_ config: AppConfig) {
+        self.config = config
+        let effectiveInteractionMode = config.externalInput.enabled
+            ? config.externalInput.interactionMode
+            : config.interactionMode
+        statusController?.setPairedDeviceIDs(config.pairedDeviceIDs)
+        statusController?.setDeviceThemeColors(config.deviceThemeColors)
+        statusController?.setDeviceOverlayPositions(config.deviceOverlayPositions)
+        statusController?.setInputOptions(
+            interactionMode: effectiveInteractionMode,
+            autoEnter: config.autoEnter
+        )
+        statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
+        statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
+        statusController?.setExternalInputSummary(Self.externalInputMenuSummary(for: config))
+        coordinator?.updateConfig(config)
+    }
+
+    private static func externalInputMenuSummary(for config: AppConfig) -> String? {
+        guard config.externalInput.enabled else { return nil }
+        let shortcut = config.externalInput.primaryShortcut.isEmpty ? "unassigned" : config.externalInput.primaryShortcut
+        if config.externalInput.routesVirtualAudio {
+            return "External Input: \(shortcut) → \(config.externalInput.virtualAudioDevice)"
+        }
+        return "External Input: \(shortcut)"
+    }
+
     private func updateInputOptions(interactionMode: InteractionMode?, autoEnter: Bool?) {
         var config = self.config
         if let interactionMode {
-            config.interactionMode = interactionMode
+            if config.externalInput.enabled {
+                config.externalInput.interactionMode = interactionMode
+            } else {
+                config.interactionMode = interactionMode
+            }
         }
         if let autoEnter {
             config.autoEnter = autoEnter
@@ -163,8 +201,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try config.save()
             self.config = config
+            let effectiveInteractionMode = config.externalInput.enabled
+                ? config.externalInput.interactionMode
+                : config.interactionMode
             statusController?.setInputOptions(
-                interactionMode: config.interactionMode,
+                interactionMode: effectiveInteractionMode,
                 autoEnter: config.autoEnter
             )
             coordinator?.updateConfig(config)

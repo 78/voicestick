@@ -165,6 +165,48 @@ struct OutputProfile: Equatable {
     }
 }
 
+struct ExternalInputConfig: Equatable {
+    var enabled: Bool
+    var primaryShortcut: String
+    var interactionMode: InteractionMode
+    var triggerMode: ExternalInputTriggerMode
+    var secondarySingleClickShortcut: String
+    var secondaryDoubleClickShortcut: String
+    var secondaryDoubleClickMs: Int
+    var virtualAudioDevice: String
+    var audioGain: Double
+    var stopDelayMs: Int
+
+    static let `default` = ExternalInputConfig(
+        enabled: false,
+        primaryShortcut: "right_option",
+        interactionMode: .clickToTalk,
+        triggerMode: .tap,
+        secondarySingleClickShortcut: "return",
+        secondaryDoubleClickShortcut: "escape",
+        secondaryDoubleClickMs: 280,
+        virtualAudioDevice: "BlackHole 2ch",
+        audioGain: 1.0,
+        stopDelayMs: 180
+    )
+
+    var parsedPrimaryShortcut: ShortcutSpec? {
+        ShortcutSpec.parse(primaryShortcut)
+    }
+
+    var parsedSecondarySingleClickShortcut: ShortcutSpec? {
+        ShortcutSpec.parse(secondarySingleClickShortcut)
+    }
+
+    var parsedSecondaryDoubleClickShortcut: ShortcutSpec? {
+        ShortcutSpec.parse(secondaryDoubleClickShortcut)
+    }
+
+    var routesVirtualAudio: Bool {
+        !virtualAudioDevice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 struct AppConfig {
     static let openAIBaseURL = "https://api.openai.com/v1"
 
@@ -184,6 +226,7 @@ struct AppConfig {
     var deviceOverlayPositions: [String: OverlayPosition]
     var defaultOutputProfile: OutputProfile
     var deviceOutputProfiles: [String: OutputProfile]
+    var externalInput: ExternalInputConfig
     var autoEnter: Bool
     var debugAudioCache: Bool
     var debugAudioDirectory: URL
@@ -260,6 +303,7 @@ struct AppConfig {
             deviceOverlayPositions: [:],
             defaultOutputProfile: .default,
             deviceOutputProfiles: [:],
+            externalInput: .default,
             autoEnter: true,
             debugAudioCache: false,
             debugAudioDirectory: defaultDebugAudioDirectory
@@ -307,6 +351,10 @@ struct AppConfig {
                     default: defaults.defaultOutputProfile
                 )
             ),
+            externalInput: externalInputConfig(
+                file.external_input,
+                default: defaults.externalInput
+            ),
             autoEnter: file.auto_enter ?? defaults.autoEnter,
             debugAudioCache: file.debug_audio_cache ?? defaults.debugAudioCache,
             debugAudioDirectory: directoryValue(file.debug_audio_dir, default: defaults.debugAudioDirectory)
@@ -341,6 +389,18 @@ struct AppConfig {
         target = "\(defaultOutputProfile.target.rawValue)"
         transform = "\(defaultOutputProfile.transform.rawValue)"
         translation_target = "\(defaultOutputProfile.translationTarget.tomlEscaped)"
+
+        [external_input]
+        enabled = \(externalInput.enabled.tomlValue)
+        primary_shortcut = "\(externalInput.primaryShortcut.tomlEscaped)"
+        interaction_mode = "\(externalInput.interactionMode.rawValue)"
+        trigger_mode = "\(externalInput.triggerMode.rawValue)"
+        secondary_single_click_shortcut = "\(externalInput.secondarySingleClickShortcut.tomlEscaped)"
+        secondary_double_click_shortcut = "\(externalInput.secondaryDoubleClickShortcut.tomlEscaped)"
+        secondary_double_click_ms = \(externalInput.secondaryDoubleClickMs)
+        virtual_audio_device = "\(externalInput.virtualAudioDevice.tomlEscaped)"
+        audio_gain = \(externalInput.audioGain)
+        stop_delay_ms = \(externalInput.stopDelayMs)
         """
         let deviceText = deviceOutputProfileText
         try (text + deviceText).write(to: url, atomically: true, encoding: .utf8)
@@ -379,6 +439,7 @@ struct AppConfig {
                 default: defaults.defaultOutputProfile
             ),
             deviceOutputProfiles: [:],
+            externalInput: defaults.externalInput,
             autoEnter: boolValue(values["auto_enter"], default: defaults.autoEnter),
             debugAudioCache: boolValue(values["debug_audio_cache"], default: defaults.debugAudioCache),
             debugAudioDirectory: directoryValue(values["debug_audio_dir"], default: defaults.debugAudioDirectory)
@@ -421,6 +482,36 @@ struct AppConfig {
     private static func interactionModeValue(_ text: String?, default defaultValue: InteractionMode) -> InteractionMode {
         guard let text, let mode = InteractionMode(rawValue: text) else { return defaultValue }
         return mode
+    }
+
+    private static func externalInputTriggerModeValue(
+        _ text: String?,
+        default defaultValue: ExternalInputTriggerMode
+    ) -> ExternalInputTriggerMode {
+        guard let text, let mode = ExternalInputTriggerMode(rawValue: text.lowercased()) else { return defaultValue }
+        return mode
+    }
+
+    private static func externalInputConfig(
+        _ file: ExternalInputConfigFile?,
+        default defaultValue: ExternalInputConfig
+    ) -> ExternalInputConfig {
+        guard let file else { return defaultValue }
+        let doubleClickMs = max(100, min(1_000, file.secondary_double_click_ms ?? defaultValue.secondaryDoubleClickMs))
+        let gain = max(0.0, min(8.0, file.audio_gain ?? defaultValue.audioGain))
+        let stopDelayMs = max(0, min(2_000, file.stop_delay_ms ?? defaultValue.stopDelayMs))
+        return ExternalInputConfig(
+            enabled: file.enabled ?? defaultValue.enabled,
+            primaryShortcut: file.primary_shortcut ?? defaultValue.primaryShortcut,
+            interactionMode: interactionModeValue(file.interaction_mode, default: defaultValue.interactionMode),
+            triggerMode: externalInputTriggerModeValue(file.trigger_mode, default: defaultValue.triggerMode),
+            secondarySingleClickShortcut: file.secondary_single_click_shortcut ?? defaultValue.secondarySingleClickShortcut,
+            secondaryDoubleClickShortcut: file.secondary_double_click_shortcut ?? defaultValue.secondaryDoubleClickShortcut,
+            secondaryDoubleClickMs: doubleClickMs,
+            virtualAudioDevice: file.virtual_audio_device ?? defaultValue.virtualAudioDevice,
+            audioGain: gain,
+            stopDelayMs: stopDelayMs
+        )
     }
 
     private static func outputTargetValue(_ text: String?, default defaultValue: OutputTarget) -> OutputTarget {
@@ -615,7 +706,21 @@ private struct ConfigFile: Decodable {
     var debug_audio_cache: Bool?
     var debug_audio_dir: String?
     var output: OutputConfigFile?
+    var external_input: ExternalInputConfigFile?
     var device: [String: DeviceConfigFile]?
+}
+
+private struct ExternalInputConfigFile: Decodable {
+    var enabled: Bool?
+    var primary_shortcut: String?
+    var interaction_mode: String?
+    var trigger_mode: String?
+    var secondary_single_click_shortcut: String?
+    var secondary_double_click_shortcut: String?
+    var secondary_double_click_ms: Int?
+    var virtual_audio_device: String?
+    var audio_gain: Double?
+    var stop_delay_ms: Int?
 }
 
 private struct OutputConfigFile: Decodable {
