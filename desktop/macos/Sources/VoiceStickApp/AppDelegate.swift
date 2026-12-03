@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             deviceOverlayPositions: config.deviceOverlayPositions,
             interactionMode: config.interactionMode,
             autoEnter: config.autoEnter,
+            deviceScreenOffIDs: config.deviceScreenOffIDs,
             defaultOutputProfile: config.defaultOutputProfile,
             deviceOutputProfiles: config.deviceOutputProfiles
         )
@@ -77,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     interactionMode: config.interactionMode,
                     autoEnter: config.autoEnter
                 )
+                self?.statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
                 self?.statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
                 self?.statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
                 self?.coordinator?.updateConfig(config)
@@ -118,6 +120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusController.onSetAutoEnter = { [weak self] autoEnter in
             self?.updateInputOptions(interactionMode: nil, autoEnter: autoEnter)
+        }
+        statusController.onSetDeviceScreenOff = { [weak self] deviceID, screenOff in
+            self?.updateDeviceScreenOff(deviceID: deviceID, screenOff: screenOff)
         }
         statusController.onSetDefaultOutputProfile = { [weak self] profile in
             self?.updateDefaultOutputProfile(profile)
@@ -170,6 +175,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator?.updateConfig(config)
         } catch {
             statusController?.setStatus("Input save failed")
+        }
+    }
+
+    private func updateDeviceScreenOff(deviceID: String, screenOff: Bool) {
+        let normalized = AppConfig.normalizedDeviceID(deviceID)
+        var updated = config
+        if screenOff {
+            updated.deviceScreenOffIDs.insert(normalized)
+        } else {
+            updated.deviceScreenOffIDs.remove(normalized)
+        }
+        do {
+            try updated.save()
+            self.config = updated
+            statusController?.setDeviceScreenOffIDs(updated.deviceScreenOffIDs)
+            coordinator?.updateConfig(updated)
+        } catch {
+            statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
+            statusController?.setStatus("Screen option save failed")
         }
     }
 

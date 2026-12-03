@@ -304,6 +304,7 @@ final class VoiceStickCoordinator {
                 hardware: info.hardware,
                 firmwareVersion: info.firmwareVersion,
                 buttons: info.buttons,
+                supportsDisplayPowerControl: info.display?.supportsPowerControl == true,
                 requiresUpgrade: !info.supportsProtocolV2,
                 peripheralID: peripheralID
             )
@@ -319,6 +320,7 @@ final class VoiceStickCoordinator {
                 hardware: legacy.hardware,
                 firmwareVersion: legacy.firmwareVersion,
                 buttons: nil,
+                supportsDisplayPowerControl: false,
                 requiresUpgrade: true,
                 peripheralID: peripheralID
             )
@@ -326,6 +328,7 @@ final class VoiceStickCoordinator {
 
         ble.onDeviceReady = { [weak self] peripheralID, _ in
             guard let self else { return }
+            self.applyDisplayPower(for: peripheralID)
             if self.activePeripheralID == peripheralID, case .paused = self.pendingPasteState {
                 self.sendDisplayState("pending_confirmation", to: peripheralID)
                 self.startShakeConfirmation(for: peripheralID)
@@ -421,11 +424,30 @@ final class VoiceStickCoordinator {
             finishRecognitionCycle()
         }
 
+        let previousDeviceScreenOffIDs = self.config.deviceScreenOffIDs
         let interactionChanged = self.config.interactionMode != config.interactionMode
+        let changedScreenOffIDs = previousDeviceScreenOffIDs.symmetricDifference(config.deviceScreenOffIDs)
+        let turnedBackOnIDs = previousDeviceScreenOffIDs.subtracting(config.deviceScreenOffIDs)
         self.config = config
+        if !changedScreenOffIDs.isEmpty {
+            for id in ble.connectedReadyPeripheralIDs() {
+                guard let deviceID = ble.deviceID(for: id) else { continue }
+                let normalized = AppConfig.normalizedDeviceID(deviceID)
+                guard changedScreenOffIDs.contains(normalized) else { continue }
+                ble.setDisplayPower(enabled: !config.deviceScreenOffIDs.contains(normalized), to: id)
+            }
+        }
         if interactionChanged || wasRecognizing {
             for id in ble.connectedReadyPeripheralIDs() {
                 restoreVoiceMode(for: id)
+            }
+        }
+        if !turnedBackOnIDs.isEmpty {
+            for id in ble.connectedReadyPeripheralIDs() {
+                guard let deviceID = ble.deviceID(for: id) else { continue }
+                let normalized = AppConfig.normalizedDeviceID(deviceID)
+                guard turnedBackOnIDs.contains(normalized) else { continue }
+                restoreDisplayScene(for: id)
             }
         }
         debugAudioRecorder = DebugAudioRecorder(
@@ -650,9 +672,28 @@ final class VoiceStickCoordinator {
         }
     }
 
+    private func applyDisplayPower(for peripheralID: UUID? = nil) {
+        let targets = peripheralID.map { [$0] } ?? ble.connectedReadyPeripheralIDs()
+        for id in targets {
+            guard let deviceID = ble.deviceID(for: id) else { continue }
+            let screenOff = config.isDeviceScreenOff(for: deviceID)
+            ble.setDisplayPower(enabled: !screenOff, to: id)
+        }
+    }
+
+    private func restoreDisplayScene(for peripheralID: UUID) {
+        guard !motionWebBridge.ownsDevice(peripheralID) else { return }
+        if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
+            sendDisplayState("pending_confirmation", to: peripheralID)
+        } else {
+            sendDisplayState("ready", to: peripheralID)
+        }
+    }
+
     private func restoreVoiceMode(for peripheralID: UUID) {
         guard ble.supportsProtocolV2(peripheralID),
               !motionWebBridge.ownsDevice(peripheralID) else { return }
+        applyDisplayPower(for: peripheralID)
         if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
             return
         }
@@ -1805,12 +1846,14 @@ final class VoiceStickCoordinator {
         hardware: String?,
         firmwareVersion: String?,
         buttons: [String]?,
+        supportsDisplayPowerControl: Bool,
         requiresUpgrade: Bool,
         peripheralID: UUID
     ) {
         guard let deviceID = ble.deviceID(for: peripheralID) else { return }
         var info = firmwareInfoByDeviceID[deviceID] ?? DeviceFirmwareInfo()
         info.requiresInputFirmware = requiresUpgrade
+        info.supportsDisplayPowerControl = supportsDisplayPowerControl
         if hardware != nil, firmwareVersion != nil, ble.isConnected(peripheralID) {
             if firmwareReportingPeripherals[deviceID] != peripheralID || info.requiresInputFirmware {
                 info.buttons = nil
