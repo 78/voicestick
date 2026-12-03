@@ -69,7 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defaultOutputProfile: config.defaultOutputProfile,
             deviceOutputProfiles: config.deviceOutputProfiles,
             externalInputSummary: Self.externalInputMenuSummary(for: config),
-            externalConfirmationDelayMs: Self.externalConfirmationDelayMs(for: config)
+            externalConfirmationDelayMs: Self.externalConfirmationDelayMs(for: config),
+            externalConfirmationCustomLabel: Self.externalConfirmationCustomLabel(for: config)
         )
         let coordinator = VoiceStickCoordinator(config: config, statusController: statusController)
 
@@ -185,7 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
         statusController?.setExternalInputSummary(
             Self.externalInputMenuSummary(for: config),
-            confirmationDelayMs: Self.externalConfirmationDelayMs(for: config)
+            confirmationDelayMs: Self.externalConfirmationDelayMs(for: config),
+            confirmationCustomLabel: Self.externalConfirmationCustomLabel(for: config)
         )
         coordinator?.updateConfig(config)
     }
@@ -204,6 +206,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return config.externalInput.autoEnter ? config.externalInput.autoEnterDelayMs : ConfirmationMode.manual.rawValue
     }
 
+    private static func externalConfirmationCustomLabel(for config: AppConfig) -> String? {
+        guard config.externalInput.enabled,
+              config.externalInput.autoEnter,
+              !config.externalInput.parsedAutoEnterDelayTiers.isEmpty else { return nil }
+        return "Stepped (\(config.externalInput.autoEnterDelayTiers))"
+    }
+
     private func updateExternalConfirmationMode(_ mode: ConfirmationMode) {
         guard config.externalInput.enabled else { return }
         var updated = config
@@ -212,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             updated.externalInput.autoEnter = true
             updated.externalInput.autoEnterDelayMs = mode.rawValue
+            updated.externalInput.autoEnterDelayTiers = ""
         }
         do {
             try updated.save()

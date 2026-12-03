@@ -48,6 +48,9 @@ stop_delay_ms = 180
 auto_enter = false
 # Delay (ms) after the stop shortcut before auto_enter fires (gives the external IME time to insert text)
 auto_enter_delay_ms = 1500
+# Optional stepped delay tiers by utterance duration: "maxSeconds:delayMs,..." with "*" for longer speech.
+# Example: "5:1000,15:1800,*:3000" (<5s -> 1.0s, 5-15s -> 1.8s, >=15s -> 3.0s). Leave "" for fixed delay.
+auto_enter_delay_tiers = ""
 
 # Optional per-device output overrides:
 # [device.C3D8.output]

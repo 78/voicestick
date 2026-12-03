@@ -66,7 +66,8 @@ final class ExternalInputTests: XCTestCase {
             audioGain: 1.5,
             stopDelayMs: 220,
             autoEnter: true,
-            autoEnterDelayMs: 1800
+            autoEnterDelayMs: 1800,
+            autoEnterDelayTiers: "5:1000,15:1800,*:3000"
         )
         try config.save(to: configURL)
 
@@ -426,11 +427,96 @@ final class ExternalInputTests: XCTestCase {
         XCTAssertEqual(shortcuts.events, [.tap("right_option"), .tap("right_option"), .tap("return")])
     }
 
+    func testAutoEnterDelayTierParsingAndResolution() {
+        var config = ExternalInputConfig.default
+        config.autoEnterDelayMs = 1500
+        config.autoEnterDelayTiers = ""
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 2.0), 1500)
+
+        // Out-of-order rules and decimal bounds sort cleanly by ascending upper bound.
+        config.autoEnterDelayTiers = "15:1800, 3.5:900, *:3000, 8:1400"
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 0.5), 900)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 3.49), 900)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 3.5), 1400)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 7.9), 1400)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 8.0), 1800)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 14.9), 1800)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 15.0), 3000)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 45.0), 3000)
+
+        // Without catch-all "*", durations beyond the largest bound fall back to autoEnterDelayMs.
+        config.autoEnterDelayMs = 2500
+        config.autoEnterDelayTiers = "5:1000,10:1800"
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 4.0), 1000)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 9.0), 1800)
+        XCTAssertEqual(config.resolvedAutoEnterDelayMs(forUtteranceDuration: 12.0), 2500)
+    }
+
+    func testCoordinatorUsesSteppedAutoEnterDelayByUtteranceDuration() {
+        let shortcuts = MockShortcutDispatcher()
+        let audio = MockVirtualAudioOutput()
+        var now: TimeInterval = 100.0
+        var external = ExternalInputConfig.default
+        external.enabled = true
+        external.primaryShortcut = "right_option"
+        external.interactionMode = .clickToTalk
+        external.triggerMode = .tap
+        external.secondarySingleClickShortcut = "return"
+        external.stopDelayMs = 0
+        external.autoEnter = true
+        external.autoEnterDelayMs = 500
+        external.autoEnterDelayTiers = "5:130,*:320"
+
+        let coordinator = makeCoordinator(
+            external: external,
+            shortcuts: shortcuts,
+            audio: audio,
+            asr: SpyASR(),
+            uptimeProvider: { now }
+        )
+
+        // Short utterance (2s < 5s) uses fast 130 ms tier.
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 1_000), peripheralID: peripheralID)
+        now += 2.0
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 3_000), peripheralID: peripheralID)
+        let shortDone = expectation(description: "short utterance fires auto-enter around 130ms")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(210)) {
+            shortDone.fulfill()
+        }
+        wait(for: [shortDone], timeout: 1.0)
+        XCTAssertEqual(shortcuts.events, [.tap("right_option"), .tap("right_option"), .tap("return")])
+
+        // Long utterance (10s >= 5s) uses slower 320 ms tier: NOT fired at 200 ms, fired by 400 ms.
+        let beforeLong = shortcuts.events.count
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 4_000), peripheralID: peripheralID)
+        now += 10.0
+        coordinator.handleButton(.init(id: "primary", action: .down, timestampMs: 14_000), peripheralID: peripheralID)
+
+        let midCheck = expectation(description: "long utterance still waiting at 200ms")
+        let finalCheck = expectation(description: "long utterance fires by 420ms")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
+            XCTAssertEqual(
+                Array(shortcuts.events.dropFirst(beforeLong)),
+                [.tap("right_option"), .tap("right_option")]
+            )
+            midCheck.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(420)) {
+            finalCheck.fulfill()
+        }
+        wait(for: [midCheck, finalCheck], timeout: 1.5)
+        XCTAssertEqual(
+            Array(shortcuts.events.dropFirst(beforeLong)),
+            [.tap("right_option"), .tap("right_option"), .tap("return")]
+        )
+    }
+
     private func makeCoordinator(
         external: ExternalInputConfig,
         shortcuts: MockShortcutDispatcher,
         audio: MockVirtualAudioOutput,
-        asr: SpyASR
+        asr: SpyASR,
+        uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) -> VoiceStickCoordinator {
         var config = AppConfig.defaults
         config.pairedDeviceIDs = ["AAAA"]
@@ -441,7 +527,8 @@ final class ExternalInputTests: XCTestCase {
             statusController: status,
             asrFactory: { _ in asr },
             shortcutDispatcher: shortcuts,
-            virtualAudio: audio
+            virtualAudio: audio,
+            uptimeProvider: uptimeProvider
         )
     }
 

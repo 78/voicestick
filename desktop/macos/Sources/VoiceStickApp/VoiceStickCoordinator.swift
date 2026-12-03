@@ -149,10 +149,12 @@ final class VoiceStickCoordinator {
     private let inputInjector = InputInjector()
     private let shortcutDispatcher: any ShortcutDispatching
     private let virtualAudio: any VirtualAudioRouting
+    private let uptimeProvider: () -> TimeInterval
     private let firmwareManifestClient = FirmwareManifestClient()
     private var debugAudioRecorder: DebugAudioRecorder
     private var externalSessionActive = false
     private var externalActivePeripheralID: UUID?
+    private var externalSessionStartUptime: TimeInterval?
     private var externalAudioDrainPeripheralID: UUID?
     private var externalDebugRecordingActive = false
     private var externalDebugReceivedFrames = 0
@@ -161,6 +163,7 @@ final class VoiceStickCoordinator {
     private var pendingExternalStopPeripheralID: UUID?
     private var pendingExternalStopShortcut: ShortcutSpec?
     private var pendingExternalStopTriggerMode: ExternalInputTriggerMode?
+    private var pendingExternalStopDuration: TimeInterval = 0
     private var pendingExternalAutoEnterWorkItem: DispatchWorkItem?
     private var pendingExternalAutoEnterPeripheralID: UUID?
     private let minimumRecordingDuration: TimeInterval = 0.5
@@ -261,7 +264,8 @@ final class VoiceStickCoordinator {
         statusController: StatusController,
         asrFactory: @escaping (AppConfig) -> any ASRClient = VoiceStickCoordinator.makeASRClient,
         shortcutDispatcher: (any ShortcutDispatching)? = nil,
-        virtualAudio: (any VirtualAudioRouting)? = nil
+        virtualAudio: (any VirtualAudioRouting)? = nil,
+        uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.config = config
         self.statusController = statusController
@@ -272,6 +276,7 @@ final class VoiceStickCoordinator {
         self.textClient = LLMTextClient(config: config)
         self.shortcutDispatcher = shortcutDispatcher ?? self.inputInjector
         self.virtualAudio = virtualAudio ?? VirtualAudioOutput()
+        self.uptimeProvider = uptimeProvider
         self.debugAudioRecorder = DebugAudioRecorder(
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
@@ -931,6 +936,7 @@ final class VoiceStickCoordinator {
 
         externalSessionActive = true
         externalActivePeripheralID = peripheralID
+        externalSessionStartUptime = uptimeProvider()
         externalAudioDrainPeripheralID = nil
 
         if config.externalInput.routesVirtualAudio {
@@ -966,8 +972,10 @@ final class VoiceStickCoordinator {
         pendingExternalStartWorkItem?.cancel()
         pendingExternalStartWorkItem = nil
 
+        let utteranceDuration = externalSessionStartUptime.map { max(0, uptimeProvider() - $0) } ?? 0
         externalSessionActive = false
         externalActivePeripheralID = nil
+        externalSessionStartUptime = nil
 
         if cancelledPendingStart {
             statusController.setStatus(pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
@@ -993,6 +1001,7 @@ final class VoiceStickCoordinator {
             pendingExternalStopPeripheralID = peripheralID
             pendingExternalStopShortcut = triggerStopShortcut ? shortcut : nil
             pendingExternalStopTriggerMode = triggerStopShortcut ? triggerMode : nil
+            pendingExternalStopDuration = utteranceDuration
             pendingExternalStopWorkItem?.cancel()
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -1009,6 +1018,7 @@ final class VoiceStickCoordinator {
                     peripheralID: peripheralID,
                     shortcut: shortcut,
                     triggerMode: triggerMode,
+                    utteranceDuration: utteranceDuration,
                     allowAutoEnter: allowAutoEnter
                 )
             }
@@ -1025,10 +1035,12 @@ final class VoiceStickCoordinator {
         let peripheralID = pendingExternalStopPeripheralID
         let shortcut = pendingExternalStopShortcut
         let triggerMode = pendingExternalStopTriggerMode
+        let utteranceDuration = pendingExternalStopDuration
         pendingExternalStopWorkItem = nil
         pendingExternalStopPeripheralID = nil
         pendingExternalStopShortcut = nil
         pendingExternalStopTriggerMode = nil
+        pendingExternalStopDuration = 0
         externalAudioDrainPeripheralID = nil
         virtualAudio.endUtterance()
         finishExternalDebugRecording()
@@ -1037,6 +1049,7 @@ final class VoiceStickCoordinator {
                 peripheralID: peripheralID,
                 shortcut: shortcut,
                 triggerMode: triggerMode,
+                utteranceDuration: utteranceDuration,
                 allowAutoEnter: allowAutoEnter
             )
         }
@@ -1051,11 +1064,13 @@ final class VoiceStickCoordinator {
         pendingExternalStopPeripheralID = nil
         pendingExternalStopShortcut = nil
         pendingExternalStopTriggerMode = nil
+        pendingExternalStopDuration = 0
 
         let previousPeripheral = externalActivePeripheralID ?? externalAudioDrainPeripheralID
         let wasActive = externalSessionActive
         externalSessionActive = false
         externalActivePeripheralID = nil
+        externalSessionStartUptime = nil
         externalAudioDrainPeripheralID = nil
         discardExternalDebugRecording()
 
@@ -1099,6 +1114,7 @@ final class VoiceStickCoordinator {
         peripheralID: UUID?,
         shortcut: ShortcutSpec,
         triggerMode: ExternalInputTriggerMode,
+        utteranceDuration: TimeInterval,
         allowAutoEnter: Bool
     ) {
         NSLog("External input primary STOP -> %@ (%@)", shortcut.rawValue, triggerMode.rawValue)
@@ -1111,7 +1127,11 @@ final class VoiceStickCoordinator {
             shortcutDispatcher.doubleTapShortcut(shortcut)
         }
         if allowAutoEnter {
-            scheduleExternalAutoEnterIfEnabled(peripheralID: peripheralID, triggerMode: triggerMode)
+            scheduleExternalAutoEnterIfEnabled(
+                peripheralID: peripheralID,
+                triggerMode: triggerMode,
+                utteranceDuration: utteranceDuration
+            )
         }
     }
 
@@ -1128,17 +1148,25 @@ final class VoiceStickCoordinator {
 
     private func scheduleExternalAutoEnterIfEnabled(
         peripheralID: UUID?,
-        triggerMode: ExternalInputTriggerMode
+        triggerMode: ExternalInputTriggerMode,
+        utteranceDuration: TimeInterval
     ) {
         guard config.externalInput.autoEnter else { return }
         cancelExternalAutoEnter(resetDisplay: false)
-        let delayMs = max(config.externalInput.autoEnterDelayMs, Self.minimumPostStopKeyGapMs(for: triggerMode))
+        let configuredDelayMs = config.externalInput.resolvedAutoEnterDelayMs(forUtteranceDuration: utteranceDuration)
+        let delayMs = max(configuredDelayMs, Self.minimumPostStopKeyGapMs(for: triggerMode))
         let sendShortcut = config.externalInput.resolvedAutoEnterShortcut
         pendingExternalAutoEnterPeripheralID = peripheralID
         statusController.setStatus("Processing")
         if let peripheralID {
             sendDisplayState("thinking", to: peripheralID)
         }
+        NSLog(
+            "External input auto-enter scheduled -> %@ (utterance=%.2fs, delay=%dms)",
+            sendShortcut.rawValue,
+            utteranceDuration,
+            delayMs
+        )
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let targetPeripheral = self.pendingExternalAutoEnterPeripheralID

@@ -165,6 +165,41 @@ struct OutputProfile: Equatable {
     }
 }
 
+struct AutoEnterDelayTier: Equatable {
+    /// Upper exclusive bound in seconds; `nil` represents the catch-all (`*`) tier.
+    let maxDurationSeconds: Double?
+    let delayMs: Int
+
+    static func parseList(_ raw: String) -> [AutoEnterDelayTier] {
+        var bounded: [AutoEnterDelayTier] = []
+        var fallback: AutoEnterDelayTier?
+
+        for entry in raw.split(separator: ",") {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: ":", maxSplits: 1).map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard parts.count == 2,
+                  let rawDelay = Int(parts[1])
+            else { continue }
+            let clampedDelay = max(0, min(30_000, rawDelay))
+            let boundToken = parts[0].lowercased()
+            if boundToken == "*" || boundToken == "+" || boundToken == "default" {
+                fallback = AutoEnterDelayTier(maxDurationSeconds: nil, delayMs: clampedDelay)
+            } else if let maxSeconds = Double(boundToken), maxSeconds > 0, maxSeconds.isFinite {
+                bounded.append(AutoEnterDelayTier(maxDurationSeconds: maxSeconds, delayMs: clampedDelay))
+            }
+        }
+
+        bounded.sort { ($0.maxDurationSeconds ?? .infinity) < ($1.maxDurationSeconds ?? .infinity) }
+        if let fallback {
+            bounded.append(fallback)
+        }
+        return bounded
+    }
+}
+
 struct ExternalInputConfig: Equatable {
     var enabled: Bool
     var primaryShortcut: String
@@ -178,6 +213,7 @@ struct ExternalInputConfig: Equatable {
     var stopDelayMs: Int
     var autoEnter: Bool
     var autoEnterDelayMs: Int
+    var autoEnterDelayTiers: String
 
     static let `default` = ExternalInputConfig(
         enabled: false,
@@ -191,7 +227,8 @@ struct ExternalInputConfig: Equatable {
         audioGain: 1.0,
         stopDelayMs: 180,
         autoEnter: false,
-        autoEnterDelayMs: 1500
+        autoEnterDelayMs: 1500,
+        autoEnterDelayTiers: ""
     )
 
     var parsedPrimaryShortcut: ShortcutSpec? {
@@ -208,6 +245,26 @@ struct ExternalInputConfig: Equatable {
 
     var resolvedAutoEnterShortcut: ShortcutSpec {
         parsedSecondarySingleClickShortcut ?? ShortcutSpec(rawValue: "return", kind: .key(keyCode: 0x24, modifiers: []))
+    }
+
+    var parsedAutoEnterDelayTiers: [AutoEnterDelayTier] {
+        AutoEnterDelayTier.parseList(autoEnterDelayTiers)
+    }
+
+    func resolvedAutoEnterDelayMs(forUtteranceDuration durationSeconds: TimeInterval) -> Int {
+        let tiers = parsedAutoEnterDelayTiers
+        guard !tiers.isEmpty else { return autoEnterDelayMs }
+        let duration = max(0, durationSeconds)
+        for tier in tiers {
+            if let maxSeconds = tier.maxDurationSeconds {
+                if duration < maxSeconds {
+                    return tier.delayMs
+                }
+            } else {
+                return tier.delayMs
+            }
+        }
+        return autoEnterDelayMs
     }
 
     var routesVirtualAudio: Bool {
@@ -411,6 +468,7 @@ struct AppConfig {
         stop_delay_ms = \(externalInput.stopDelayMs)
         auto_enter = \(externalInput.autoEnter.tomlValue)
         auto_enter_delay_ms = \(externalInput.autoEnterDelayMs)
+        auto_enter_delay_tiers = "\(externalInput.autoEnterDelayTiers.tomlEscaped)"
         """
         let deviceText = deviceOutputProfileText
         let separator = deviceText.isEmpty ? "" : "\n"
@@ -524,7 +582,8 @@ struct AppConfig {
             audioGain: gain,
             stopDelayMs: stopDelayMs,
             autoEnter: file.auto_enter ?? defaultValue.autoEnter,
-            autoEnterDelayMs: autoEnterDelayMs
+            autoEnterDelayMs: autoEnterDelayMs,
+            autoEnterDelayTiers: file.auto_enter_delay_tiers ?? defaultValue.autoEnterDelayTiers
         )
     }
 
@@ -737,6 +796,7 @@ private struct ExternalInputConfigFile: Decodable {
     var stop_delay_ms: Int?
     var auto_enter: Bool?
     var auto_enter_delay_ms: Int?
+    var auto_enter_delay_tiers: String?
 }
 
 private struct OutputConfigFile: Decodable {

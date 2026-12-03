@@ -113,6 +113,7 @@ final class StatusController {
     private var deviceOutputProfiles: [String: OutputProfile]
     private var externalInputSummary: String?
     private var externalConfirmationDelayMs: Int?
+    private var externalConfirmationCustomLabel: String?
 
     init(pairedDeviceIDs: [String] = [],
          deviceThemeColors: [String: OverlayThemeColor] = [:],
@@ -122,7 +123,8 @@ final class StatusController {
          defaultOutputProfile: OutputProfile = .default,
          deviceOutputProfiles: [String: OutputProfile] = [:],
          externalInputSummary: String? = nil,
-         externalConfirmationDelayMs: Int? = nil) {
+         externalConfirmationDelayMs: Int? = nil,
+         externalConfirmationCustomLabel: String? = nil) {
         self.pairedDeviceIDs = pairedDeviceIDs
         self.deviceThemeColors = deviceThemeColors
         self.deviceOverlayPositions = deviceOverlayPositions
@@ -132,6 +134,7 @@ final class StatusController {
         self.deviceOutputProfiles = deviceOutputProfiles
         self.externalInputSummary = externalInputSummary
         self.externalConfirmationDelayMs = externalConfirmationDelayMs
+        self.externalConfirmationCustomLabel = externalConfirmationCustomLabel
         self.needsPairing = pairedDeviceIDs.isEmpty
         updateStatusButton()
         rebuildMenu()
@@ -204,10 +207,17 @@ final class StatusController {
         rebuildMenu()
     }
 
-    func setExternalInputSummary(_ summary: String?, confirmationDelayMs: Int? = nil) {
-        guard externalInputSummary != summary || externalConfirmationDelayMs != confirmationDelayMs else { return }
+    func setExternalInputSummary(
+        _ summary: String?,
+        confirmationDelayMs: Int? = nil,
+        confirmationCustomLabel: String? = nil
+    ) {
+        guard externalInputSummary != summary ||
+                externalConfirmationDelayMs != confirmationDelayMs ||
+                externalConfirmationCustomLabel != confirmationCustomLabel else { return }
         externalInputSummary = summary
         externalConfirmationDelayMs = confirmationDelayMs
+        externalConfirmationCustomLabel = confirmationCustomLabel
         rebuildMenu()
     }
 
@@ -302,7 +312,14 @@ final class StatusController {
         )
         let confirmationSubmenu = NSMenu()
         let activeConfirmationMode: ConfirmationMode?
-        if let externalConfirmationDelayMs {
+        if let externalConfirmationCustomLabel {
+            activeConfirmationMode = nil
+            let customItem = NSMenuItem(title: externalConfirmationCustomLabel, action: nil, keyEquivalent: "")
+            customItem.isEnabled = false
+            customItem.state = .on
+            confirmationSubmenu.addItem(customItem)
+            confirmationSubmenu.addItem(NSMenuItem.separator())
+        } else if let externalConfirmationDelayMs {
             activeConfirmationMode = ConfirmationMode(rawValue: externalConfirmationDelayMs)
             if activeConfirmationMode == nil && externalConfirmationDelayMs > 0 {
                 let secondsText = String(format: "%.1fs", Double(externalConfirmationDelayMs) / 1_000.0)
@@ -910,8 +927,9 @@ final class StatusController {
 
     @objc private func selectConfirmationMode(_ sender: NSMenuItem) {
         guard let mode = ConfirmationMode(rawValue: sender.tag) else { return }
-        if externalConfirmationDelayMs != nil {
+        if externalConfirmationDelayMs != nil || externalConfirmationCustomLabel != nil {
             externalConfirmationDelayMs = mode.rawValue
+            externalConfirmationCustomLabel = nil
             rebuildMenu()
             onSetConfirmationMode?(mode)
             return
