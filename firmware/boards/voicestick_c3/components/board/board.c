@@ -6,12 +6,15 @@
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_attr.h"
+#include "esp_check.h"
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "freertos/timers.h"
+#include "hal/usb_serial_jtag_ll.h"
 
 #include "voicestick_c3.h"
 
@@ -44,6 +47,7 @@ static portMUX_TYPE s_charge_lock = portMUX_INITIALIZER_UNLOCKED;
 static TickType_t s_charge_edge_tick;
 static bool s_charging;
 static adc_battery_estimation_handle_t s_battery_estimator;
+static SemaphoreHandle_t s_battery_lock;
 static int s_low_battery_readings;
 
 static portMUX_TYPE s_periph_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -113,12 +117,17 @@ static esp_err_t init_battery_estimator(void)
             .adc_atten = ADC_ATTEN_DB_12,
         },
         .adc_channel = channel,
+        .on_demand = true,
         .upper_resistor = 1000000.0f,
         .lower_resistor = 1000000.0f,
         .battery_points = s_battery_curve,
         .battery_points_count = sizeof(s_battery_curve) / sizeof(s_battery_curve[0]),
         .charging_detect_cb = battery_is_charging,
     };
+    s_battery_lock = xSemaphoreCreateMutex();
+    if (!s_battery_lock) {
+        return ESP_ERR_NO_MEM;
+    }
     s_battery_estimator = adc_battery_estimation_create(&config);
     return s_battery_estimator ? ESP_OK : ESP_FAIL;
 }
@@ -232,6 +241,19 @@ static esp_err_t arm_vbus_event(void)
         }
     }
 
+    // D+ can feed battery current into VBUS through U6 even with the PHY pads off.
+    // Keep the console clock available while awake: IDF then preserves the pull
+    // override across light sleep instead of resetting the USB registers on entry.
+    if (usb_powered) {
+        const usb_serial_jtag_pull_override_vals_t attach = { .dp_pu = 1 };
+        usb_serial_jtag_ll_phy_enable_pull_override(&attach);
+        usb_serial_jtag_ll_phy_disable_pull_override();
+        usb_serial_jtag_ll_phy_enable_pad(true);
+    } else {
+        ESP_RETURN_ON_ERROR(gpio_pullup_dis(GPIO_NUM_19), TAG, "disable D+ pull-up");
+        usb_serial_jtag_ll_phy_enable_pad(false);
+    }
+
     // Set the level for both the interrupt and the light-sleep wake source.
     esp_err_t err = gpio_wakeup_enable(VS_PIN_VBUS_SENSE, usb_powered ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
     if (err != ESP_OK) {
@@ -285,12 +307,8 @@ void board_power_events_rearm(void)
     ESP_ERROR_CHECK_WITHOUT_ABORT(arm_vbus_event());
 }
 
-esp_err_t board_battery_level(int *level_percent)
+static esp_err_t sample_battery_level(int *level_percent)
 {
-    if (!level_percent) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
     /* Check shutdown against the latest voltage sample, before capacity smoothing. */
     float voltage;
     esp_err_t err = adc_battery_estimation_get_voltage(s_battery_estimator, &voltage);
@@ -318,6 +336,24 @@ esp_err_t board_battery_level(int *level_percent)
         last_percent = *level_percent;
     }
     return ESP_OK;
+}
+
+esp_err_t board_battery_level(int *level_percent)
+{
+    if (!level_percent) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_battery_lock, portMAX_DELAY);
+    esp_err_t err = battery_adc_begin_sample(s_battery_estimator);
+    if (err == ESP_OK) {
+        err = sample_battery_level(level_percent);
+        esp_err_t end_err = battery_adc_end_sample(s_battery_estimator);
+        if (err == ESP_OK) {
+            err = end_err;
+        }
+    }
+    xSemaphoreGive(s_battery_lock);
+    return err;
 }
 
 esp_err_t board_usb_powered(bool *usb_powered)

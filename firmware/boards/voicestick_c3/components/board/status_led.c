@@ -109,6 +109,8 @@ static esp_err_t write_led(uint8_t r, uint8_t g, uint8_t b)
 
     /* Idle low between frames, light sleep included; WS2812 latches the last
      * color. */
+    // GPIO20 powers up with an internal pull-up. Remove it before driving DIN low.
+    gpio_pullup_dis(VS_PIN_LED_DIN);
     gpio_set_direction(VS_PIN_LED_DIN, GPIO_MODE_OUTPUT);
     gpio_set_level(VS_PIN_LED_DIN, 0);
     gpio_sleep_sel_dis(VS_PIN_LED_DIN);
