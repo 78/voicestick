@@ -24,7 +24,8 @@ static const uint8_t pairing_uuid[16] = {
 };
 
 /* Legacy advertising intervals use 0.625 ms units. */
-enum { ADV_PAIR_MIN = 96, ADV_PAIR_MAX = 192, ADV_RECONNECT_INTERVAL = 4800 };
+enum { ADV_FAST_INTERVAL = 160, ADV_RECONNECT_INTERVAL = 2880 };
+enum { ADV_BOOT_DURATION_10MS = 6000 };
 
 SIBLES_ADVERTISING_CONTEXT_DECLAR(advertising);
 static volatile bool power_on;
@@ -100,14 +101,15 @@ bool voice_ble_set_window(unsigned interval_ms, unsigned lease_ms)
     wake_interval = rt_tick_from_millisecond(interval_ms);
     return true;
 }
-static bool security_requested, idle_params_requested, pair_after_disconnect;
-enum link_profile { LINK_DEFAULT, LINK_NORMAL, LINK_OTA };
+static bool idle_params_requested, pair_after_disconnect;
+enum link_profile { LINK_DEFAULT, LINK_NORMAL, LINK_OTA, LINK_GAME };
 static enum link_profile requested_profile;
 static unsigned parameter_attempts;
 static rt_tick_t parameter_check;
 static uint8_t parameter_result;
 static char device_uuid[37];
 static bool adv_pairing;
+static bool first_advertisement = true;
 static volatile enum { ADV_ABSENT, ADV_BUSY, ADV_RUNNING, ADV_STOPPED } adv_state;
 
 static bool store_tag(uint8_t id, const void *data, uint8_t length, uint8_t update)
@@ -378,10 +380,12 @@ bool voice_ble_notify_ota(const uint8_t *frame, uint16_t length)
 static void poll_link_parameters(uint8_t link, rt_tick_t now)
 {
     bool ota = voice_ota_active();
-    if (!ota && (!control_ccc || !stream_ccc ||
-                 now - connected_at < 3 * RT_TICK_PER_SECOND))
+    bool game = voice_rpc_game_imu_active();
+    bool normal = !ota && !game;
+    if (normal && (!control_ccc || !stream_ccc ||
+                   (requested_profile == LINK_DEFAULT && now - connected_at < 3 * RT_TICK_PER_SECOND)))
         return;
-    enum link_profile profile = ota ? LINK_OTA : LINK_NORMAL;
+    enum link_profile profile = ota ? LINK_OTA : (game ? LINK_GAME : LINK_NORMAL);
     if (requested_profile != profile)
     {
         requested_profile = profile;
@@ -398,10 +402,10 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
      * short press for 1.86 s. Limit that fallback to one skipped event. */
     uint16_t latency = voice_controller_fast_tx_installed() ? 30 : 1;
     cm_customize_parameter params = {
-        .connection_interval_min = ota ? 12 : 48,
-        .connection_interval_max = ota ? 24 : 48,
-        .connection_latency = ota ? 0 : latency,
-        .supervision_timeout = ota ? 400 : 600,
+        .connection_interval_min = normal ? 48 : 12,
+        .connection_interval_max = ota ? 24 : (game ? 12 : 48),
+        .connection_latency = normal ? latency : 0,
+        .supervision_timeout = normal ? 600 : 400,
     };
     /* Use the same L2CAP procedure as C3. A central may choose a
      * different latency. Do not restart negotiation on a healthy link. */
@@ -413,11 +417,9 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
         return;
     }
     ++parameter_attempts;
-    idle_params_requested = !ota && (parameter_result == CM_STATUS_OK || parameter_result == CM_PARAMETER_SAME);
+    idle_params_requested = normal && (parameter_result == CM_STATUS_OK || parameter_result == CM_PARAMETER_SAME);
 }
 
-/* The main thread can sleep through an established link. Only initial
- * security setup and scheduled parameter negotiation have local deadlines. */
 rt_int32_t voice_ble_setup_wait(void)
 {
     uint8_t link = connected;
@@ -434,9 +436,7 @@ rt_int32_t voice_ble_setup_wait(void)
         return left > 0 ? left : 1;
     }
     rt_tick_t deadline;
-    if (!security_requested && connection_manager_get_enc_state(link) != ENC_STATE_ON)
-        deadline = connected_at + rt_tick_from_millisecond(1500);
-    else if (control_ccc && stream_ccc && authorized(link) && requested_profile == LINK_DEFAULT)
+    if (control_ccc && stream_ccc && authorized(link) && requested_profile == LINK_DEFAULT)
         deadline = connected_at + 3 * RT_TICK_PER_SECOND;
     else if (requested_profile == LINK_NORMAL && !parameter_attempts && control_ccc && stream_ccc && authorized(link))
         deadline = parameter_check;
@@ -459,7 +459,7 @@ static int ble_event(uint16_t event, uint8_t *data, uint16_t len, uint32_t conte
         stream_ccc = control_ccc = ota_ccc = 0;
         link_mtu = 23;
         connected_at = rt_tick_get();
-        security_requested = idle_params_requested = false;
+        idle_params_requested = false;
         requested_profile = LINK_DEFAULT;
         connected = ((ble_gap_connect_ind_t *)data)->conn_idx;
         board_signal_work();
@@ -560,7 +560,14 @@ static void advertise(void)
     sibles_advertising_para_t params = {0};
     params.own_addr_type = GAPM_STATIC_ADDR;
     params.config.adv_mode = SIBLES_ADV_CONNECT_MODE;
-    params.config.mode_config.conn_config.interval = adv_pairing ? ADV_PAIR_MIN : ADV_RECONNECT_INTERVAL;
+    params.config.mode_config.conn_config.interval = adv_pairing ? ADV_FAST_INTERVAL : ADV_RECONNECT_INTERVAL;
+    if (first_advertisement && !adv_pairing)
+    {
+        /* On expiry the controller reports ADV_STOPPED. The normal restart
+         * path then creates the low-power reconnect advertisement. */
+        params.config.mode_config.conn_config.interval = ADV_FAST_INTERVAL;
+        params.config.mode_config.conn_config.duration = ADV_BOOT_DURATION_10MS;
+    }
     params.config.max_tx_pwr = 0x7f;
     params.evt_handler = advertising_event;
     if (adv_pairing && has_owner)
@@ -575,11 +582,11 @@ static void advertise(void)
     params.rsp_data.completed_name = scan_name;
     if (sibles_advertising_init(advertising, &params) == SIBLES_ADV_NO_ERR)
     {
-        if (adv_pairing)
-            advertising->adv_para.prim_cfg.adv_intv_max = ADV_PAIR_MAX;
         adv_state = ADV_BUSY;
         if (sibles_advertising_start(advertising) != SIBLES_ADV_NO_ERR)
             adv_state = ADV_ABSENT;
+        else
+            first_advertisement = false;
     }
 }
 
@@ -664,12 +671,6 @@ void voice_ble_poll(void)
         }
         poll_wake_window(rt_tick_get());
         poll_link_parameters(link, now);
-        if (!security_requested && connection_manager_get_enc_state(link) != ENC_STATE_ON &&
-            (rt_tick_t)(now - connected_at) >= rt_tick_from_millisecond(1500))
-        {
-            security_requested = true;
-            connection_manager_set_link_security(link, LE_SECURITY_LEVEL_SEC_CON_BOND);
-        }
         return;
     }
     if (pair_after_disconnect)

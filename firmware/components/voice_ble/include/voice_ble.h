@@ -48,7 +48,7 @@ typedef void (*voice_ble_ota_cb_t)(voice_ble_ota_event_t event,
                                    uint32_t written,
                                    uint32_t size);
 
-esp_err_t voice_ble_init(void);
+esp_err_t voice_ble_init(bool primary_wake);
 void voice_ble_set_connection_callback(voice_ble_connection_cb_t callback);
 void voice_ble_set_pairing_callback(voice_ble_pairing_cb_t callback);
 void voice_ble_open_pairing(void);
@@ -83,5 +83,6 @@ uint32_t voice_ble_last_tx_ms(void);
 
 /* BLE link parameter management */
 esp_err_t voice_ble_request_fast_interval(void);
+esp_err_t voice_ble_request_game_interval(void);
 esp_err_t voice_ble_request_slow_interval(void);
 void voice_ble_check_fast_interval(void);

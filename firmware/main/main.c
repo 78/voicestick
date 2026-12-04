@@ -319,6 +319,8 @@ static void update_ble_link_speed(void)
     }
     if (s_ota_updating || voice_ble_ota_is_active()) {
         (void)voice_ble_request_fast_interval();
+    } else if (s_imu_stream.active && s_imu_stream.rate_hz == 100) {
+        (void)voice_ble_request_game_interval();
     } else if (!s_handshake_window_open) {
         (void)voice_ble_request_slow_interval();
     }
@@ -1657,6 +1659,28 @@ static void update_battery_status(void)
     }
 }
 
+static bool primary_woke_device(void)
+{
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
+        return false;
+    }
+#if SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP
+    uint64_t pins = esp_sleep_get_gpio_wakeup_status();
+    while (pins) {
+        unsigned bit = __builtin_ctzll(pins);
+        if (esp_sleep_wakeup_io_bit2num(bit) == s_buttons[0].gpio) {
+            return true;
+        }
+        pins &= pins - 1;
+    }
+#endif
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+    return (esp_sleep_get_ext1_wakeup_status() & BIT64(s_buttons[0].gpio)) != 0;
+#else
+    return false;
+#endif
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "boot reset_reason=%d wakeup_causes=0x%" PRIx32,
@@ -1676,7 +1700,7 @@ void app_main(void)
     voice_ble_set_ota_callback(ble_ota_cb);
     ESP_ERROR_CHECK(init_buttons());
 
-    esp_err_t err = voice_ble_init();
+    esp_err_t err = voice_ble_init(primary_woke_device());
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "BLE init failed: %s", esp_err_to_name(err));
         ui_status_set_error("BLE init failed");

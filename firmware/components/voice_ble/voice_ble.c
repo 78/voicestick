@@ -41,7 +41,6 @@ static const char *TAG = "voice_ble";
 
 #define OTA_PROGRESS_NOTIFY_BYTES (32 * 1024)
 #define PAIRING_WINDOW_MS (60 * 1000)
-#define LINK_SECURITY_GRACE_MS 1500
 #define ADV_RETRY_DELAY_MS 1000
 #define CONTROL_REASM_TIMEOUT_US (2 * 1000000LL)
 #define IMU_MIN_FREE_MBUFS 16
@@ -91,23 +90,29 @@ static struct {
 /* The NimBLE host task owns pairing changes and bond storage. */
 static atomic_bool s_pairing_open;
 static bool s_has_owner;
+static bool s_first_advertisement = true;
+static atomic_bool s_pair_on_sync;
 static ble_addr_t s_owner;
 static nvs_handle_t s_owner_store;
 static const char *OWNER_KEY = "owner";
 static struct ble_npl_event s_open_pairing_event;
 static struct ble_npl_callout s_pairing_timeout;
-static struct ble_npl_callout s_link_security;
 static struct ble_npl_callout s_adv_retry_callout;
+static struct ble_npl_callout s_mtu_fallback;
 
 typedef enum {
     CONN_ITVL_NONE,
     CONN_ITVL_FAST,
+    CONN_ITVL_GAME,
     CONN_ITVL_SLOW,
 } conn_itvl_target_t;
 
 static conn_itvl_target_t s_itvl_target;
 static bool s_itvl_update_pending;
 static bool s_itvl_update_in_flight;
+#if CONFIG_IDF_TARGET_ESP32C3
+static bool s_normal_interval_rejected;
+#endif
 
 typedef struct {
     bool active;
@@ -282,7 +287,7 @@ static void restart_advertising(void)
 static void open_pairing_event_cb(struct ble_npl_event *event)
 {
     (void)event;
-    if (s_ota.active || s_pairing_open || !ble_hs_synced()) {
+    if (s_ota.active || !ble_hs_synced()) {
         return;
     }
 
@@ -291,6 +296,10 @@ static void open_pairing_event_cb(struct ble_npl_event *event)
         return;
     }
 
+    if (s_pairing_open) {
+        ble_npl_callout_reset(&s_pairing_timeout, pdMS_TO_TICKS(PAIRING_WINDOW_MS));
+        return;
+    }
     set_pairing_open(true);
     restart_advertising();
 }
@@ -846,6 +855,20 @@ static const struct ble_gatt_svc_def s_gatt_services[] = {
     {0},
 };
 
+static void mtu_fallback_cb(struct ble_npl_event *event)
+{
+    (void)event;
+    const uint16_t conn_handle = s_conn_handle;
+    if (!s_connected || conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+        ble_att_mtu(conn_handle) != BLE_ATT_MTU_DFLT) {
+        return;
+    }
+    int rc = ble_gattc_exchange_mtu(conn_handle, NULL, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "mtu exchange request failed rc=%d", rc);
+    }
+}
+
 static void on_link_encrypted(uint16_t conn_handle, int status)
 {
     if (conn_handle != s_link_handle) {
@@ -875,19 +898,18 @@ static void on_link_encrypted(uint16_t conn_handle, int status)
 
     s_conn_handle = conn_handle;
     s_connected = true;
-    ble_npl_callout_stop(&s_link_security);
     set_pairing_open(false);
-    ESP_LOGI(TAG, "authorized connection handle=%u", conn_handle);
+    ESP_LOGI(TAG, "authorized connection handle=%u interval=%u latency=%u",
+             conn_handle, desc.conn_itvl, desc.conn_latency);
     int dle_rc = ble_gap_set_data_len(conn_handle, BLE_HCI_SUGG_DEF_DATALEN_TX_OCTETS_MAX,
                                      BLE_HCI_SUGG_DEF_DATALEN_TX_TIME_MAX);
     if (dle_rc != 0) {
         ESP_LOGD(TAG, "data length update request failed rc=%d", dle_rc);
     }
+    // Give desktop GATT clients the first opportunity to exchange MTU.
+    // A simultaneous local request can time out even after the peer negotiated.
     if (ble_att_mtu(conn_handle) == BLE_ATT_MTU_DFLT) {
-        int rc = ble_gattc_exchange_mtu(conn_handle, NULL, NULL);
-        if (rc != 0 && rc != BLE_HS_EALREADY) {
-            ESP_LOGW(TAG, "mtu exchange request failed rc=%d", rc);
-        }
+        ble_npl_callout_reset(&s_mtu_fallback, pdMS_TO_TICKS(1500));
     }
     if (s_connection_cb) {
         s_connection_cb(true);
@@ -906,36 +928,17 @@ int __wrap_ble_hs_hci_util_set_data_len(uint16_t conn_handle, uint16_t tx_octets
     return __real_ble_hs_hci_util_set_data_len(conn_handle, tx_octets, tx_time);
 }
 
-static bool request_link_security(uint16_t conn_handle)
-{
-    int rc = ble_gap_security_initiate(conn_handle);
-    if (rc == 0 || rc == BLE_HS_EALREADY) {
-        return true;
-    }
-    ESP_LOGW(TAG, "security request failed: rc=%d", rc);
-    terminate_link();
-    return false;
-}
-
-static void link_security_cb(struct ble_npl_event *event)
-{
-    (void)event;
-    struct ble_gap_conn_desc desc;
-    if (s_connected || ble_gap_conn_find(s_link_handle, &desc) != 0) {
-        return;
-    }
-    if (desc.sec_state.encrypted && desc.sec_state.bonded) {
-        on_link_encrypted(s_link_handle, 0);
-    } else {
-        request_link_security(s_link_handle);
-    }
-}
-
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
 
     switch (event->type) {
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        if (event->adv_complete.reason == BLE_HS_ETIMEOUT) {
+            ble_npl_callout_reset(&s_adv_retry_callout, 1);
+        }
+        return 0;
+
     case BLE_GAP_EVENT_CONNECT: {
         if (event->connect.status != 0) {
             ESP_LOGW(TAG, "connect failed status=%d", event->connect.status);
@@ -954,8 +957,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 
         if (desc.sec_state.encrypted && desc.sec_state.bonded) {
             on_link_encrypted(s_link_handle, 0);
-        } else {
-            ble_npl_callout_reset(&s_link_security, pdMS_TO_TICKS(LINK_SECURITY_GRACE_MS));
         }
         return 0;
     }
@@ -978,7 +979,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         if (event->disconnect.conn.conn_handle != s_link_handle) {
             return 0;
         }
-        ble_npl_callout_stop(&s_link_security);
         const bool was_connected = s_connected;
         ESP_LOGI(TAG, "disconnected reason=%d", event->disconnect.reason);
         if (s_ota.active) {
@@ -994,6 +994,10 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_control_tx_subscribed = false;
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_link_handle = BLE_HS_CONN_HANDLE_NONE;
+        ble_npl_callout_stop(&s_mtu_fallback);
+#if CONFIG_IDF_TARGET_ESP32C3
+        s_normal_interval_rejected = false;
+#endif
         s_itvl_target = CONN_ITVL_NONE;
         s_itvl_update_pending = false;
         s_itvl_update_in_flight = false;
@@ -1038,6 +1042,9 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     }
 
     case BLE_GAP_EVENT_MTU:
+        if (event->mtu.channel_id == BLE_L2CAP_CID_ATT && event->mtu.conn_handle == s_conn_handle) {
+            ble_npl_callout_stop(&s_mtu_fallback);
+        }
         ESP_LOGD(TAG, "mtu=%u", event->mtu.value);
         return 0;
 
@@ -1086,10 +1093,14 @@ static void start_advertising(void)
     memset(&params, 0, sizeof(params));
     params.conn_mode = BLE_GAP_CONN_MODE_UND;
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    params.itvl_min = BLE_GAP_ADV_ITVL_MS(s_pairing_open ? 60 : 200);
-    params.itvl_max = BLE_GAP_ADV_ITVL_MS(s_pairing_open ? 120 : 320);
+    const unsigned interval_ms = s_pairing_open || s_first_advertisement ? 100 : 1800;
+    params.itvl_min = BLE_GAP_ADV_ITVL_MS(interval_ms);
+    params.itvl_max = params.itvl_min;
+    /* The separate pairing timer also governs authorization during setup. */
+    const int32_t duration_ms = s_first_advertisement && !s_pairing_open
+                                    ? PAIRING_WINDOW_MS : BLE_HS_FOREVER;
 
-    rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &params, gap_event_cb, NULL);
+    rc = ble_gap_adv_start(s_own_addr_type, NULL, duration_ms, &params, gap_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGW(TAG, "start advertising failed rc=%d, will retry in %d ms",
                  rc, ADV_RETRY_DELAY_MS);
@@ -1098,8 +1109,9 @@ static void start_advertising(void)
         return;
     }
 
-    ESP_LOGI(TAG, "advertising as %s for %s", s_device_name,
-             s_pairing_open ? "pairing" : "reconnection");
+    s_first_advertisement = false;
+    ESP_LOGI(TAG, "advertising as %s for %s every %u ms", s_device_name,
+             s_pairing_open ? "pairing" : "reconnection", interval_ms);
 }
 
 static void stop_advertising(void)
@@ -1125,7 +1137,8 @@ static void on_sync(void)
         return;
     }
 
-    if (!s_has_owner && !s_pairing_open) {
+    const bool button = atomic_exchange(&s_pair_on_sync, false);
+    if (!s_has_owner || button) {
         set_pairing_open(true);
     }
     start_advertising();
@@ -1188,8 +1201,11 @@ static esp_err_t init_device_uuid(void)
     return ESP_OK;
 }
 
-esp_err_t voice_ble_init(void)
+esp_err_t voice_ble_init(bool primary_wake)
 {
+    if (primary_wake) {
+        s_pair_on_sync = true;
+    }
     ESP_RETURN_ON_ERROR(init_device_identity(), TAG, "device identity init failed");
 
     s_control_tx_lock = xSemaphoreCreateMutex();
@@ -1239,14 +1255,14 @@ esp_err_t voice_ble_init(void)
     rc = ble_gatts_add_svcs(s_gatt_services);
     ESP_RETURN_ON_FALSE(rc == 0, ESP_FAIL, TAG, "add gatt failed rc=%d", rc);
 
+    ble_npl_callout_init(&s_mtu_fallback, nimble_port_get_dflt_eventq(), mtu_fallback_cb, NULL);
     ble_npl_callout_init(&s_adv_retry_callout, nimble_port_get_dflt_eventq(),
                          adv_retry_callout_cb, NULL);
     ble_npl_event_init(&s_open_pairing_event, open_pairing_event_cb, NULL);
     ble_npl_callout_init(&s_pairing_timeout, nimble_port_get_dflt_eventq(), pairing_timeout_cb, NULL);
-    ble_npl_callout_init(&s_link_security, nimble_port_get_dflt_eventq(), link_security_cb, NULL);
 
-    nimble_port_freertos_init(nimble_host_task);
     s_ble_initialized = true;
+    nimble_port_freertos_init(nimble_host_task);
     ESP_LOGI(TAG, "BLE v2 initialized as %s", s_device_name);
     return ESP_OK;
 }
@@ -1278,7 +1294,10 @@ void voice_ble_set_pairing_callback(voice_ble_pairing_cb_t callback)
 
 void voice_ble_open_pairing(void)
 {
-    if (s_ble_initialized && !voice_ble_has_active_link()) {
+    if (!s_ble_initialized || !ble_hs_synced()) {
+        s_pair_on_sync = true;
+    }
+    if (s_ble_initialized && ble_hs_synced() && !voice_ble_has_active_link()) {
         ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_open_pairing_event);
     }
 }
@@ -1621,8 +1640,16 @@ static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
     s_itvl_update_in_flight = false;
     if (status != 0) {
         ESP_LOGW(TAG, "conn params request not accepted status=%d", status);
+#if CONFIG_IDF_TARGET_ESP32C3
+        if (status == BLE_HS_EREJECT && s_itvl_target == CONN_ITVL_SLOW &&
+            !s_itvl_update_pending && !s_normal_interval_rejected) {
+            s_normal_interval_rejected = true;
+            s_itvl_target = CONN_ITVL_NONE;
+            (void)voice_ble_request_slow_interval();
+        }
+#endif
     } else {
-        ESP_LOGI(TAG, "conn params request accepted");
+        ESP_LOGI(TAG, "L2CAP request accepted");
     }
     if (s_itvl_update_pending) {
         s_itvl_update_pending = false;
@@ -1630,6 +1657,8 @@ static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
         s_itvl_target = CONN_ITVL_NONE;
         if (pending == CONN_ITVL_FAST) {
             (void)voice_ble_request_fast_interval();
+        } else if (pending == CONN_ITVL_GAME) {
+            (void)voice_ble_request_game_interval();
         } else if (pending == CONN_ITVL_SLOW) {
             (void)voice_ble_request_slow_interval();
         }
@@ -1676,6 +1705,15 @@ esp_err_t voice_ble_request_fast_interval(void)
     return request_conn_params(CONN_ITVL_FAST, &params, "fast");
 }
 
+esp_err_t voice_ble_request_game_interval(void)
+{
+    struct ble_l2cap_sig_update_params params = {
+        .itvl_min = 12, .itvl_max = 12, /* 15 ms */
+        .slave_latency = 0, .timeout_multiplier = 400,
+    };
+    return request_conn_params(CONN_ITVL_GAME, &params, "game");
+}
+
 void voice_ble_check_fast_interval(void)
 {
     struct ble_gap_conn_desc desc;
@@ -1693,7 +1731,7 @@ void voice_ble_check_fast_interval(void)
 
 esp_err_t voice_ble_request_slow_interval(void)
 {
-    /* Mouse-style BLE parameters, Apple-compliant:
+    /* Normal operating range:
      * interval_min >= 15ms, latency <= 30,
      * interval_max * (latency + 1) <= 2s, timeout <= 6s.
      * Peripheral uplink (buttons, Opus audio, IMU) skips slave_latency
@@ -1704,5 +1742,13 @@ esp_err_t voice_ble_request_slow_interval(void)
         .slave_latency = CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY,
         .timeout_multiplier = 600,  /* 6 s */
     };
+#if CONFIG_IDF_TARGET_ESP32C3
+    /* BlueZ also uses these values for the next connection. Starting at 60 ms
+     * lets the tested multi-link adapter apply latency 30 alongside an SF32.
+     * Offer the configured range to hosts that explicitly reject a fixed interval. */
+    if (!s_normal_interval_rejected) {
+        params.itvl_min = params.itvl_max;
+    }
+#endif
     return request_conn_params(CONN_ITVL_SLOW, &params, "normal");
 }

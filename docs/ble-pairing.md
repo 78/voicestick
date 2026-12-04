@@ -5,7 +5,8 @@ How pairing between VoiceStick and the desktop apps works, what went wrong on Wi
 ## How pairing works now
 
 - The device advertises the pairing UUID only in its pairing window. That advertisement is the only discoverable one, so system "add device" lists and the app's Pair dialog only show a device in its pairing window.
-- When a link comes up without encryption, the firmware waits 1.5 seconds before it sends an SMP Security Request. This gives the host time to pair or restore encryption on its own.
+- On boot, paired boards advertise for their saved host every 100 ms for up to 60 seconds. A primary-button press while disconnected opens a 60-second pairing window at the same interval. When the window expires or a normal connection drops, paired boards advertise every 1.8 seconds while awake. Unpaired boards stop advertising when their pairing window expires.
+- The host initiates pairing in the pairing window and restores encryption with its saved bond on reconnection.
 - The Windows app first removes any Windows bond for the device. It then opens the device and waits for the link to come up. About 300 ms later it pairs with `DeviceInformationCustomPairing` (Just Works, no Windows UI). If that fails, it falls back to the system pairing prompt. Only after pairing does it read the encrypted `authorized` characteristic.
 
 ## The Windows re-pairing failure
@@ -22,7 +23,7 @@ The old Windows app called `PairAsync` before the link existed, so Windows sent 
 
 ### Fix
 
-The Windows app now pairs 300 ms after the link is up, and the firmware no longer sends its Security Request right away. Devices on firmware 0.4.5 still send it immediately to a new host. The new app then falls back to the system pairing prompt for the first pairing; re-pairing works without a prompt.
+The Windows app now pairs 300 ms after the link is up, and current firmware leaves security initiation to the host. Devices on firmware 0.4.5 still send it immediately to a new host. The new app then falls back to the system pairing prompt for the first pairing; re-pairing works without a prompt.
 
 ## Debugging tips
 

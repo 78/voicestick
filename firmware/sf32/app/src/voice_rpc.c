@@ -29,6 +29,7 @@ static uint8_t message_id, tx_index;
 static uint16_t tx_mtu, input_id, next_id, input_seq;
 static uint32_t current_session, buttons_mask, event_seq;
 static uint16_t imu_id, imu_seq;
+static unsigned imu_rate_hz;
 static bool imu_gyro;
 static rt_tick_t imu_sample_at;
 static uint32_t audio_lease_ms, audio_renewed;
@@ -63,6 +64,11 @@ static void close_imu(void)
     if (imu_id)
         board_imu_stop();
     imu_id = 0;
+}
+
+bool voice_rpc_game_imu_active(void)
+{
+    return imu_id && imu_rate_hz == 100;
 }
 
 bool voice_rpc_imu_active(void)
@@ -121,7 +127,8 @@ static const char *open_imu(uint16_t id, const cJSON *params)
     imu_id = id;
     imu_seq = 0;
     imu_sample_at = imu_last = imu_renewed = rt_tick_get();
-    imu_interval = rt_tick_from_millisecond(1000 / (unsigned)hz);
+    imu_rate_hz = (unsigned)hz;
+    imu_interval = rt_tick_from_millisecond(1000 / imu_rate_hz);
     imu_lease = rt_tick_from_millisecond(lease);
     return NULL;
 }
