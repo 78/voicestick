@@ -24,23 +24,32 @@ struct status_led {
     uint32_t host_period_ms;
 };
 
+/* Map a full-range RGB color to the status LED's per-channel peak. */
+static inline uint32_t status_led_scale_rgb(uint32_t rgb)
+{
+    uint32_t r = (((rgb >> 16) & 255) * RGB_LED_PEAK + 127) / 255;
+    uint32_t g = (((rgb >> 8) & 255) * RGB_LED_PEAK + 127) / 255;
+    uint32_t b = ((rgb & 255) * RGB_LED_PEAK + 127) / 255;
+    return (r << 16) | (g << 8) | b;
+}
+
 static inline uint32_t status_led_color(enum led_scene scene, uint32_t ms)
 {
     switch (scene) {
-    case LED_BOOT:         return ms < LED_BOOT_MS ? 0x060606 : 0;
-    case LED_CONNECTED:    return ms < LED_CONNECTED_MS ? 0x000600 : 0;
-    case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? 0x000006 : 0;
+    case LED_BOOT:         return ms < LED_BOOT_MS ? status_led_scale_rgb(0xFFFFFF) : 0;
+    case LED_CONNECTED:    return ms < LED_CONNECTED_MS ? status_led_scale_rgb(0x00FF00) : 0;
+    case LED_PAIRING:      return ms % LED_PAIR_PERIOD_MS < LED_PAIR_ON_MS ? status_led_scale_rgb(0x0000FF) : 0;
     case LED_READY:        return 0;
-    case LED_RECORDING:    return 0x060000;
-    case LED_THINKING:     return ms % 1000 < 500 ? 0x030006 : 0;
+    case LED_RECORDING:    return status_led_scale_rgb(0xFF0000);
+    case LED_THINKING:     return ms % 1000 < 500 ? status_led_scale_rgb(0x8000FF) : 0;
     case LED_DFU_WAIT: {
         uint32_t phase = ms % 2000;
-        return phase < 80 || (phase >= 200 && phase < 280) ? 0x000600 : 0;
+        return phase < 80 || (phase >= 200 && phase < 280) ? status_led_scale_rgb(0x00FF00) : 0;
     }
-    case LED_UPDATE:       return ms % 500 < 250 ? 0x000600 : 0;
-    case LED_REBOOT:       return 0x060606;
-    case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? 0x060000 : 0;
-    case LED_LOW_BATTERY:  return 0x060200;
+    case LED_UPDATE:       return ms % 500 < 250 ? status_led_scale_rgb(0x00FF00) : 0;
+    case LED_REBOOT:       return status_led_scale_rgb(0xFFFFFF);
+    case LED_ERROR:        return ms >= 3000 || ms % 300 < 150 ? status_led_scale_rgb(0xFF0000) : 0;
+    case LED_LOW_BATTERY:  return status_led_scale_rgb(0xFF5000);
     case LED_FACTORY_PASS: return 0x000300;
     default:               return 0;
     }

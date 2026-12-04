@@ -14,8 +14,6 @@
 
 static const char *TAG = "status_led";
 
-/* Channel value at the app's active brightness; the light pipe is small. */
-#define LED_MAX_LEVEL 6
 #define ACTIVE_BRIGHTNESS 128
 #define LOW_BATTERY_PERCENT 10
 #define ERROR_BLINK_US (3 * 1000 * 1000)
@@ -138,9 +136,9 @@ static const pattern_t *current_pattern(void)
     return s_scene == SCENE_HOST ? &s_host_color : &s_patterns[s_scene];
 }
 
-static uint8_t scale(uint8_t level, unsigned peak)
+static uint8_t scale(uint8_t level)
 {
-    return (uint8_t)(((uint32_t)level * s_brightness * peak + 255u * ACTIVE_BRIGHTNESS / 2) / (255u * ACTIVE_BRIGHTNESS));
+    return (uint8_t)(((uint32_t)level * s_brightness * RGB_LED_PEAK + 255u * ACTIVE_BRIGHTNESS / 2) / (255u * ACTIVE_BRIGHTNESS));
 }
 
 /* Caller holds s_lock. */
@@ -150,7 +148,7 @@ static void render(void)
     if (s_boot_flash_until_us) {
         const int64_t remaining = s_boot_flash_until_us - esp_timer_get_time();
         if (remaining > 0) {
-            uint8_t white = scale(255, LED_MAX_LEVEL);
+            uint8_t white = scale(255);
             write_led(white, white, white);
             (void)esp_timer_start_once(s_blink_timer, remaining);
             return;
@@ -160,7 +158,7 @@ static void render(void)
     if (s_connect_flash_until_us) {
         const int64_t remaining = s_connect_flash_until_us - esp_timer_get_time();
         if (remaining > 0 && s_brightness != 0) {
-            write_led(0, scale(255, LED_MAX_LEVEL), 0);
+            write_led(0, scale(255), 0);
             (void)esp_timer_start_once(s_blink_timer, remaining);
             return;
         }
@@ -176,14 +174,14 @@ static void render(void)
 
     if (lit && p == &s_host_color && s_host_period_ms) {
         uint32_t ms = (esp_timer_get_time() - s_scene_started_us) / 1000;
-        write_led(rgb_breathe_channel(scale(p->r, RGB_BREATHE_PEAK), ms, s_host_period_ms),
-                  rgb_breathe_channel(scale(p->g, RGB_BREATHE_PEAK), ms, s_host_period_ms),
-                  rgb_breathe_channel(scale(p->b, RGB_BREATHE_PEAK), ms, s_host_period_ms));
+        write_led(rgb_breathe_channel(scale(p->r), ms, s_host_period_ms),
+                  rgb_breathe_channel(scale(p->g), ms, s_host_period_ms),
+                  rgb_breathe_channel(scale(p->b), ms, s_host_period_ms));
         (void)esp_timer_start_once(s_blink_timer, 40000);
         return;
     }
     if (lit) {
-        write_led(scale(p->r, LED_MAX_LEVEL), scale(p->g, LED_MAX_LEVEL), scale(p->b, LED_MAX_LEVEL));
+        write_led(scale(p->r), scale(p->g), scale(p->b));
     } else {
         write_led(0, 0, 0);
     }
@@ -246,7 +244,7 @@ esp_err_t ui_status_init(void)
 esp_err_t ui_status_set_brightness(uint8_t brightness)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_brightness = brightness;
+    s_brightness = brightness > ACTIVE_BRIGHTNESS ? ACTIVE_BRIGHTNESS : brightness;
     render();
     xSemaphoreGive(s_lock);
     return ESP_OK;

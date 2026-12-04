@@ -106,10 +106,7 @@ void board_note_activity(void)
 
 void board_display_rgb(uint32_t rgb, bool low_battery_hint, uint32_t period_ms)
 {
-    unsigned peak = period_ms ? RGB_BREATHE_PEAK : 6;
-    uint32_t color = (((rgb >> 16) * peak + 127) / 255 << 16) |
-                     ((((rgb >> 8) & 255) * peak + 127) / 255 << 8) |
-                     (((rgb & 255) * peak + 127) / 255);
+    uint32_t color = status_led_scale_rgb(rgb);
     if (led.scene == LED_HOST && (led.host_period_ms != period_ms || led.host_rgb != color))
         led.started = rt_tick_get();
     led.host_period_ms = period_ms;
