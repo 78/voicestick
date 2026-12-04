@@ -15,7 +15,7 @@
 static const char *TAG = "status_led";
 
 /* Channel value at the app's active brightness; the light pipe is small. */
-#define LED_MAX_LEVEL 8
+#define LED_MAX_LEVEL 6
 #define ACTIVE_BRIGHTNESS 128
 #define LOW_BATTERY_PERCENT 10
 #define ERROR_BLINK_US (3 * 1000 * 1000)
@@ -39,18 +39,18 @@ typedef enum {
 typedef struct {
     uint8_t r, g, b;
     uint16_t on_ms;
-    uint16_t period_ms; /* 0 and on_ms 0 = steady; 0 and on_ms > 0 = one pulse */
+    uint16_t period_ms; /* 0 = steady after the boot flash */
 } pattern_t;
 
 static const pattern_t s_patterns[] = {
-    [SCENE_BOOT] = {255, 255, 255, 0, 0},
+    [SCENE_BOOT] = {255, 255, 255, 100, 0},
     [SCENE_ADVERTISING] = {0, 0, 0, 0, 0},
-    [SCENE_PAIRING] = {0, 64, 255, 100, 300},
+    [SCENE_PAIRING] = {0, 0, 255, 80, 1600},
     [SCENE_READY] = {0, 0, 0, 0, 0},
     [SCENE_RECORDING] = {255, 0, 0, 0, 0},
-    [SCENE_THINKING] = {160, 0, 255, 500, 1000},
-    [SCENE_PENDING] = {255, 160, 0, 0, 0},
-    [SCENE_OTA] = {0, 200, 255, 250, 500},
+    [SCENE_THINKING] = {128, 0, 255, 500, 1000},
+    [SCENE_PENDING] = {0, 0, 0, 0, 0},
+    [SCENE_OTA] = {0, 255, 0, 250, 500},
     [SCENE_REBOOTING] = {255, 255, 255, 0, 0},
     [SCENE_ERROR] = {255, 0, 0, 150, 300},
 };
@@ -64,6 +64,7 @@ static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_blink_timer;
 static scene_t s_scene = SCENE_BOOT;
 static int64_t s_scene_started_us;
+static int64_t s_boot_flash_until_us;
 static int64_t s_connect_flash_until_us;
 static uint8_t s_brightness = ACTIVE_BRIGHTNESS;
 static bool s_idle_dimmed;
@@ -139,18 +140,23 @@ static const pattern_t *current_pattern(void)
 
 static uint8_t scale(uint8_t level, unsigned peak)
 {
-    return (uint8_t)((uint32_t)level * s_brightness * peak / (255u * ACTIVE_BRIGHTNESS));
-}
-
-static bool pattern_oneshot(const pattern_t *pattern)
-{
-    return pattern->period_ms == 0 && pattern->on_ms != 0;
+    return (uint8_t)(((uint32_t)level * s_brightness * peak + 255u * ACTIVE_BRIGHTNESS / 2) / (255u * ACTIVE_BRIGHTNESS));
 }
 
 /* Caller holds s_lock. */
 static void render(void)
 {
     (void)esp_timer_stop(s_blink_timer);
+    if (s_boot_flash_until_us) {
+        const int64_t remaining = s_boot_flash_until_us - esp_timer_get_time();
+        if (remaining > 0) {
+            uint8_t white = scale(255, LED_MAX_LEVEL);
+            write_led(white, white, white);
+            (void)esp_timer_start_once(s_blink_timer, remaining);
+            return;
+        }
+        s_boot_flash_until_us = 0;
+    }
     if (s_connect_flash_until_us) {
         const int64_t remaining = s_connect_flash_until_us - esp_timer_get_time();
         if (remaining > 0 && s_brightness != 0) {
@@ -161,12 +167,12 @@ static void render(void)
         s_connect_flash_until_us = 0;
     }
     const pattern_t *p = current_pattern();
-    const bool oneshot = pattern_oneshot(p);
-    const bool off = s_brightness == 0 || ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_idle_dimmed);
-    if (off && oneshot) {
-        s_blink_on = false;
+    if (s_scene == SCENE_BOOT) {
+        write_led(0, 0, 0);
+        return;
     }
-    const bool lit = !off && (oneshot ? s_blink_on : (p->period_ms == 0 || s_blink_on));
+    const bool off = s_brightness == 0 || ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_idle_dimmed);
+    const bool lit = !off && (p->period_ms == 0 || s_blink_on);
 
     if (lit && p == &s_host_color && s_host_period_ms) {
         uint32_t ms = (esp_timer_get_time() - s_scene_started_us) / 1000;
@@ -181,7 +187,7 @@ static void render(void)
     } else {
         write_led(0, 0, 0);
     }
-    if (!off && (p->period_ms != 0 || (oneshot && s_blink_on))) {
+    if (!off && p->period_ms != 0) {
         const uint32_t ms = s_blink_on ? p->on_ms : (uint32_t)(p->period_ms - p->on_ms);
         (void)esp_timer_start_once(s_blink_timer, ms * 1000ULL);
     }
@@ -191,7 +197,7 @@ static void blink_timer_cb(void *arg)
 {
     (void)arg;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_connect_flash_until_us) {
+    if (!s_boot_flash_until_us && !s_connect_flash_until_us) {
         s_blink_on = !s_blink_on;
     }
     render();
@@ -203,6 +209,9 @@ static void set_scene(scene_t scene)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     /* Repeated calls (OTA progress) must not restart the blink phase. */
     if (scene != s_scene || scene == SCENE_ERROR || !s_rendered) {
+        if (scene == SCENE_RECORDING || scene == SCENE_OTA || scene == SCENE_REBOOTING || scene == SCENE_ERROR) {
+            s_boot_flash_until_us = 0;
+        }
         if (scene != SCENE_READY) {
             s_connect_flash_until_us = 0;
         }
@@ -229,6 +238,7 @@ esp_err_t ui_status_init(void)
     if (err != ESP_OK) {
         return err;
     }
+    s_boot_flash_until_us = esp_timer_get_time() + s_patterns[SCENE_BOOT].on_ms * 1000;
     set_scene(SCENE_BOOT);
     return ESP_OK;
 }
