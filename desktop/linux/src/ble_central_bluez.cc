@@ -396,8 +396,8 @@ struct BleCentralBluez::Impl {
     }
 
     void EnsureDiscovery() {
-        if (!adapter) return;
-        if (discovering && PropertyBool(adapter, "Discovering")) return;
+        // BlueZ may pause scanning while connecting without releasing our session.
+        if (!adapter || discovering || !PropertyBool(adapter, "Powered")) return;
         GVariantBuilder filter;
         g_variant_builder_init(&filter, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&filter, "{sv}", "Transport", g_variant_new_string("le"));
@@ -564,7 +564,11 @@ struct BleCentralBluez::Impl {
                                  !cancelled.contains(*device_id) &&
                                  !stale_bond_ids.contains(*device_id);
             }
-            if (should_connect) ConnectPath(*device_id, path);
+            // GetManagedObjects also lists offline bonds. Only initiate an automatic
+            // connection on a scan report or adopt a link BlueZ already established.
+            if (should_connect && (advertising_update || PropertyBool(proxy, "Connected"))) {
+                ConnectPath(*device_id, path);
+            }
         }
         g_object_unref(proxy);
     }
@@ -1509,6 +1513,17 @@ void BleCentralBluez::Start() {
         if (on_scan_error) on_scan_error("Turn on Bluetooth");
         return;
     }
+    g_signal_connect(impl_->adapter, "g-properties-changed",
+        G_CALLBACK(+[](GDBusProxy*, GVariant* changed, const gchar* const*, gpointer data) {
+            gboolean powered = FALSE;
+            if (g_variant_lookup(changed, "Powered", "b", &powered) && !powered) {
+                static_cast<Impl*>(data)->discovering = false;
+            }
+        }), impl_.get());
+    g_signal_connect(impl_->adapter, "notify::g-name-owner",
+        G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+            static_cast<Impl*>(data)->discovering = false;
+        }), impl_.get());
     impl_->object_signal = g_dbus_connection_signal_subscribe(
         impl_->connection, kBluez, "org.freedesktop.DBus.ObjectManager",
         "InterfacesAdded", "/", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
