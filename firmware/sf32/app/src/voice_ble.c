@@ -13,7 +13,6 @@
 #include "bf0_sibles_nvds.h"
 #include "bf0_sibles_svc_change.h"
 #include "board_a0.h"
-#include "board_sensor.h"
 
 /* Set by the SDK overlay after installing the matching A3 controller fix. */
 extern int voice_controller_fast_tx_installed(void);
@@ -395,13 +394,12 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
     if (!authorized(link))
         return;
 
-    /* Without the A3 fast-TX fix, an idle A0 can queue both edges of a
+    /* Without the A3 fast-TX fix, an idle link can queue both edges of a
      * short press for 1.86 s. Limit that fallback to one skipped event. */
-    bool voice_idle = !ota && board_revision() == BOARD_A0;
-    uint16_t latency = voice_idle && !voice_controller_fast_tx_installed() ? 1 : 30;
+    uint16_t latency = voice_controller_fast_tx_installed() ? 30 : 1;
     cm_customize_parameter params = {
-        .connection_interval_min = voice_idle ? 48 : 12,
-        .connection_interval_max = voice_idle ? 48 : 24,
+        .connection_interval_min = ota ? 12 : 48,
+        .connection_interval_max = ota ? 24 : 48,
         .connection_latency = ota ? 0 : latency,
         .supervision_timeout = ota ? 400 : 600,
     };
@@ -548,23 +546,32 @@ static void advertise(void)
     sibles_adv_type_name_t *scan_name = (void *)scan_buffer;
     scan_name->name_len = gap_name->len;
     memcpy(scan_name->name, name, scan_name->name_len);
-    uint8_t uuid_buffer[sizeof(sibles_adv_type_srv_uuid_t) + sizeof(sibles_adv_uuid_t)];
-    sibles_adv_type_srv_uuid_t *uuids = (void *)uuid_buffer;
-    uuids->count = 1;
-    uuids->uuid_list[0].uuid_len = sizeof(pairing_uuid);
-    memcpy(uuids->uuid_list[0].uuid.uuid_128, pairing_uuid, sizeof(pairing_uuid));
+    uint8_t pair_buffer[sizeof(sibles_adv_type_srv_uuid_t) + sizeof(sibles_adv_uuid_t)] = {0};
+    sibles_adv_type_srv_uuid_t *pair = (void *)pair_buffer;
+    pair->count = 1;
+    pair->uuid_list[0].uuid_len = sizeof(pairing_uuid);
+    memcpy(pair->uuid_list[0].uuid.uuid_128, pairing_uuid, sizeof(pairing_uuid));
+    uint8_t reconnect_buffer[sizeof(pair_buffer)];
+    memcpy(reconnect_buffer, pair_buffer, sizeof(pair_buffer));
+    sibles_adv_type_srv_uuid_t *reconnect = (void *)reconnect_buffer;
+    reconnect->uuid_list[0].uuid.uuid_128[0] = 7;
 
     adv_pairing = pair_window;
-    if (!adv_pairing)
-        uuids->uuid_list[0].uuid.uuid_128[0] = 7;
-
     sibles_advertising_para_t params = {0};
     params.own_addr_type = GAPM_STATIC_ADDR;
     params.config.adv_mode = SIBLES_ADV_CONNECT_MODE;
     params.config.mode_config.conn_config.interval = adv_pairing ? ADV_PAIR_MIN : ADV_RECONNECT_INTERVAL;
     params.config.max_tx_pwr = 0x7f;
     params.evt_handler = advertising_event;
-    params.adv_data.completed_uuid = uuids;
+    if (adv_pairing && has_owner)
+    {
+        /* Keep both the pairing dialog and the saved host's scanner working.
+         * The two 128-bit IDs must be split across the legacy ADV and SCAN_RSP. */
+        params.adv_data.incompleted_uuid = pair;
+        params.rsp_data.incompleted_uuid = reconnect;
+    }
+    else
+        params.adv_data.completed_uuid = adv_pairing ? pair : reconnect;
     params.rsp_data.completed_name = scan_name;
     if (sibles_advertising_init(advertising, &params) == SIBLES_ADV_NO_ERR)
     {

@@ -2,7 +2,7 @@
 #include <string.h>
 #include "opus.h"
 #include "recorder.h"
-#include "board_sensor.h"
+#include "board_a0.h"
 #include "voice_ble.h"
 #include "voice_rpc.h"
 #include "voice_audio.h"
@@ -99,7 +99,7 @@ const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
         unsigned i = 0;
         while (i < 4 && !field_is(tr, "button", keys[i]))
             ++i;
-        if (i == 4 || (i >= 2 && board_revision() != BOARD_A0))
+        if (i >= board_button_count())
             return "invalid_params";
         requested_key = 1u << i;
     }

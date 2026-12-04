@@ -59,21 +59,26 @@ bool board_usb_powered(void)
     return rev == BOARD_PENDING || (rt_pin_read(44) == PIN_HIGH) == (rev == BOARD_A0);
 }
 
-/* board_a0_init powers VOUT2 for board identification. After probing, A0
- * needs it only for the PDM microphone and the USB charger status pull-ups. */
+/* VOUT2 supplies the probe, microphone, optional IMU and charger status pull-ups. */
 static bool peripheral_powered = true;
-static bool mic_needs_power;
+static bool mic_needs_power, imu_needs_power;
 
 void board_refresh_peripheral_power(void)
 {
-    if (board_revision() != BOARD_A0)
-        return;
-    bool needed = mic_needs_power || board_usb_powered();
+    bool needed = mic_needs_power || imu_needs_power || board_usb_powered();
     if (needed != peripheral_powered)
     {
+        if (!needed)
+            board_imu_power_down();
         HAL_PMU_ConfigPeriLdo(PMU_PERI_LDO3_3V3, needed, true);
         peripheral_powered = needed;
     }
+}
+
+void board_set_imu_power(bool active)
+{
+    imu_needs_power = active;
+    board_refresh_peripheral_power();
 }
 
 void board_set_mic_power(bool active)
@@ -148,7 +153,7 @@ static void monitor(void *ctx)
             next = rt_tick_get() + (low_readings || !valid ? 2 : 60) * RT_TICK_PER_SECOND;
         }
         rt_int32_t delay = rt_tick_from_millisecond(stable == 3 && !(status & 4) ? 1000 : 100);
-        if (board_revision() == BOARD_A0 && stable == 3 && !(status & 4))
+        if (stable == 3 && !(status & 4))
         {
             delay = (rt_int32_t)(next - rt_tick_get());
             if (delay < 1)

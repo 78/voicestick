@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VoiceStick · IMU 方向测试</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7f4;color:#192c27;font:17px/1.6 system-ui,sans-serif}main{max-width:710px;margin:6vh auto;padding:24px}
+h1{font-size:32px;line-height:1.2;margin:0 0 10px}h2{font-size:23px;margin:0 0 8px}section{background:white;border:1px solid #d8e1db;border-radius:12px;margin:18px 0;padding:22px}
+p{margin:8px 0}button{background:#185c48;color:white;border:0;border-radius:6px;font:inherit;padding:8px 18px;margin:8px 8px 0 0;cursor:pointer}button:disabled{opacity:.45;cursor:default}
+#live,pre{font:14px/1.65 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}#message{color:#88500d}small{color:#52665e}
+</style>
+<main><h1>IMU 方向测试</h1><p>测量设备相对机身的六轴方向。全程从主键朝上、USB 口朝自己开始。</p>
+<section><small id="status">待连接</small><div id="live"></div><label>设备名 <input id="deviceName" placeholder="VS-XXXX" maxlength="7" size="8"></label> <button id="connect">连接设备</button></section>
+<section><small id="step"></small><h2 id="title"></h2><p id="hint"></p><button id="capture" disabled>记录平放姿势</button><button id="restart" hidden>从头测量</button><p role="status" id="message"></p></section>
+<section id="result" hidden><h2>实测结果</h2><pre id="report"></pre><button id="download">下载结果</button></section></main>
+<script type="module">
+const $ = id => document.getElementById(id);
+const poses = [
+ ['平放静止','把板平放在桌上，主键朝上、USB 口朝自己，静置一秒，再点记录。'],
+ ['抬起右边','先平放。点“开始动作”，缓慢抬高右边，使左边贴桌、右边朝天。保持一秒，点“完成动作”。'],
+ ['抬起麦克风端','恢复平放，USB 口朝自己。点“开始动作”，缓慢抬高远离自己的麦克风端，直到 USB 端朝下。保持一秒，点“完成动作”。'],
+ ['桌面上逆时针转','恢复平放，USB 口朝自己。点“开始动作”，从上往下看，沿桌面逆时针转 90°，USB 口会朝右。保持一秒，点“完成动作”。']
+];
+const axes = ['X','Y','Z'];
+const mean = vectors => axes.map((_,i)=>vectors.reduce((sum,v)=>sum+v[i],0)/vectors.length);
+const norm = v => Math.hypot(...v);
+const minus = (a,b)=>a.map((n,i)=>n-b[i]);
+const dot = (a,b)=>a.reduce((s,n,i)=>s+n*b[i],0);
+const round = v=>v.map(x=>Number(x.toFixed(3)));
+const check = (ok,message)=>{if(!ok)throw Error(message)};
+function axis(v){
+ const i=v.map(Math.abs).indexOf(Math.max(...v.map(Math.abs)));
+ check(Math.abs(v[i])/norm(v)>.94,'动作偏斜，请对准板边重试。');
+ return {i,sign:Math.sign(v[i])};
+}
+function still(frames){
+ const w=frames.slice(-65);
+ check(w.length>=45 && ((w.at(-1).ms-w[0].ms)>>>0)>=420,'请保持静止至少一秒。');
+ const a=mean(w.map(s=>s.a)), g=mean(w.map(s=>s.g));
+ check(norm(a)>.85&&norm(a)<1.15&&w.every(s=>norm(minus(s.a,a))<.11&&norm(s.g)<8),'板子还在动，请保持姿势一秒后再试。');
+ return {a,g};
+}
+function rotation(frames,bias){
+ const sum=[0,0,0];
+ for(let i=1;i<frames.length;i++){
+  const dt=((frames[i].ms-frames[i-1].ms)>>>0)/1000;
+  check(dt>0&&dt<=.15,'动作中数据不连续，请重新测这一步。');
+  for(let j=0;j<3;j++)sum[j]+=((frames[i].g[j]+frames[i-1].g[j])/2-bias[j])*dt;
+ }
+ check(norm(sum)>60&&norm(sum)<125,'请只转约 90°，回到平放姿势重试。');
+ axis(sum);return sum;
+}
+function mapping(vectors){
+ const a=vectors.map(axis);
+ check(new Set(a.map(v=>v.i)).size===3,'两次动作落在同一轴，请重新测试。');
+ const order=a.map(v=>v.i);
+ const parity=((order[0]-order[1])*(order[1]-order[2])*(order[2]-order[0]))/2;
+ check(parity*a.reduce((p,v)=>p*v.sign,1)===1,'测出的三轴不是右手坐标系，请核对左右和旋转方向，重新测试。');
+ return a.map(v=>(v.sign<0?'−':'+')+axes[v.i]);
+}
+let ws,device,targetName,requested,index=0,recent=[],recording=null,lastFrame=0,observations=[],output;
+function render(){
+ $('restart').hidden=index===0||index===4;
+ $('step').textContent=index<4?'动作 '+(index+1)+' / 4':'';
+ $('title').textContent=poses[index]?.[0]??'测量完成';
+ $('hint').textContent=poses[index]?.[1]??'机身 X 向右、Y 向麦克风、Z 向主键正面。结果表示每个机身轴对应的数据流轴。';
+ $('capture').textContent=index===4?'重新测试':index===0?'记录平放姿势':recording?'完成动作':'开始动作';
+ $('capture').disabled=index!==4 && (!device || !lastFrame || performance.now()-lastFrame>1000);
+}
+function clear(){index=0;recent=[];recording=null;observations=[];output=null;$('result').hidden=true;$('message').textContent='';render()}
+$('restart').onclick=clear;
+function message(s){$('message').textContent=s;}
+function close(){if(ws?.readyState===1)ws.send(JSON.stringify({action:'release'}));ws?.close()}
+$('connect').onclick=()=>{
+ const name=$('deviceName').value.trim().toUpperCase();
+ if(!/^VS-[0-9A-F]{4}$/.test(name)){message('请输入 VoiceStick 中显示的设备名，例如 VS-1234。');return}
+ close();clear();targetName=name;device=requested=null;lastFrame=0;
+ const socket=new WebSocket('ws://127.0.0.1:47892');ws=socket;socket.binaryType='arraybuffer';$('connect').disabled=true;
+ $('status').textContent='正在连接 VoiceStick…';
+ socket.onclose=()=>{if(ws!==socket)return;lastFrame=0;recent=[];recording=null;device=null;requested=null;$('status').textContent='连接已关闭';$('connect').disabled=false;render()};
+ socket.onerror=()=>message('请确认 Mac 上的 VoiceStick 已启动，再点连接。');
+ socket.onmessage=({data})=>{
+  if(socket!==ws)return;
+  if(typeof data==='string'){
+   const m=JSON.parse(data);
+   if(m.type==='auth_required')message('请在 VoiceStick 中允许本次体感连接。');
+   if(m.type==='welcome')socket.send(JSON.stringify({roles:['racket'],assignments:{}}));
+   if(m.type!=='roster')return;
+   const found=m.roster.devices.find(d=>d.name.toUpperCase()===targetName);
+   if(!found){$('status').textContent='等待 '+targetName+' 通过蓝牙连接';device=requested=null;recording=null;recent=[];lastFrame=0;render();return}
+   device=found.id.toLowerCase();
+   if(requested!==device){requested=device;socket.send(JSON.stringify({roles:['racket'],assignments:{racket:found.id}}))}
+   $('status').textContent=m.roster.busy?'VoiceStick 正在录音，请等录音结束':'已找到 '+targetName+'，等待读数';
+   return;
+  }
+  const v=new DataView(data);
+  if(v.byteLength!==36 || v.getUint8(0)!==1 || v.getUint8(1)!==17 || !device)return;
+  const id=[...new Uint8Array(data,20)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  if(id!==device.replaceAll('-',''))return;
+  const values=axes.map((_,i)=>v.getInt16(8+2*i,true)/8192);
+  const gyro=axes.map((_,i)=>v.getInt16(14+2*i,true)/16.384);
+  const f={ms:v.getUint32(4,true),a:values,g:gyro};
+  if(lastFrame && performance.now()-lastFrame>700){recent=[];if(recording){recording=null;message('采样中断，请重新开始这个动作。')}}
+  lastFrame=performance.now();recent.push(f);if(recent.length>90)recent.shift();
+  if(recording){recording.push(f);if(recording.length>2200){recording=null;message('单个动作超时，请从平放重新开始。')}}
+ };
+};
+setInterval(()=>{if(lastFrame && performance.now()-lastFrame<1000 && recent.length){
+ const f=recent.at(-1);$('status').textContent=targetName+' · 六轴数据已接收';
+ $('live').textContent='加速度 (g)     '+round(f.a).join('     ')+'\n角速度 (°/s)   '+round(f.g).join('     ');
+ }else if(lastFrame){$('status').textContent='采样已暂停';$('live').textContent=''}render()},160);
+$('capture').onclick=async()=>{
+ if(index===4){clear();if(!device)$('connect').click();return}
+ try{
+  const rest=still(recent);
+  if(index>0 && !recording){
+   check(dot(rest.a,observations[0].gravity)/(norm(rest.a)*norm(observations[0].gravity))>.97,'请先回到主键朝上的平放姿势。');
+   recording=[recent.at(-1)];message('正在记录。到达目标姿势后保持一秒，再点完成。');render();return;
+  }
+  const angle=index?rotation(recording,observations[0].bias):null;
+  axis(rest.a);
+  if(index===1 || index===2)check(Math.abs(dot(rest.a,observations[0].gravity))<.25,'请将指定的板边完全朝上。');
+  if(index===3)check(dot(rest.a,observations[0].gravity)>.85,'最后一步请贴着桌面转动。');
+  const entry={pose:poses[index][0],gravity:round(rest.a),...(angle?{rotationDegrees:round(angle)}:{bias:round(rest.g)})};
+  if(index===3){
+   const rows=[...observations,entry];
+   const accel=mapping([rows[1].gravity,rows[2].gravity,rows[0].gravity]);
+   const gyro=mapping([rows[2].rotationDegrees,rows[1].rotationDegrees.map(n=>-n),entry.rotationDegrees]);
+   output={device:targetName,deviceUUID:device,time:new Date().toISOString(),bodyAxes:['right','microphone','front'],accel,gyro,agree:accel.join()===gyro.join(),poses:rows};
+   $('result').hidden=false;$('report').textContent='机身 X / Y / Z 分别取数据流轴\n加速度  '+accel.join('  ')+'\n陀螺仪  '+gyro.join('  ')+'\n'+(output.agree?'两种测量吻合。':'两种测量不一致，请复测后再校正。');
+  }
+  observations.push(entry);index++;recording=null;message('已记录。');render();
+  if(output){
+   const saved=output;close();
+   const response=await fetch('http://127.0.0.1:47891/api/datasets?name='+encodeURIComponent('imu-axis-'+saved.device+'-'+saved.time.replace(/[:.]/g,'-')+'.json'),{method:'POST',body:JSON.stringify(saved,null,2)});
+   const data=await response.json();check(data.ok,'自动保存失败，可点下载结果。');message('报告已保存到 '+data.path);
+  }
+ }catch(e){recording=null;message(e.message+' '+(index>0 && index<4?'请从平放重新开始这一步。':''));render()}
+};
+$('download').onclick=()=>{const blob=new Blob([JSON.stringify(output,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='imu-axis-'+output.device+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+addEventListener('pagehide',close);render();
+</script></html>

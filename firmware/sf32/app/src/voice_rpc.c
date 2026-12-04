@@ -255,7 +255,7 @@ static void dispatch(const char *text)
                "\"streams\":{\"input\":{},\"audio_in\":{\"codecs\":[\"opus\"],\"sample_rates\":[16000],"
                "\"channels\":[1],\"frame_ms\":[60],\"triggers\":[\"button_hold\",\"button_toggle\",\"immediate\"]}%s},"
                "\"display\":%s,\"battery\":%s}", voice_ble_uuid(),
-               board_revision() == BOARD_A0 ? ",\"prev\",\"next\"" : "",
+               board_button_count() == 4 ? ",\"prev\",\"next\"" : "",
                board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
                    "\"max_lease_ms\":5000}" : "",

@@ -161,29 +161,31 @@ void board_a0_init(void)
     board_note_activity();
     status_led_init(&led);
     if (!led.device)
-        rt_kprintf("A0 rgbled unavailable\n");
+        rt_kprintf("SF32 rgbled unavailable\n");
     else
         status_led_render(&led, LED_BOOT, rt_tick_get());
 }
 
+unsigned board_button_count(void)
+{
+    return board_revision() == BOARD_A0 ? sizeof(buttons) / sizeof(buttons[0]) : 2;
+}
+
 void board_a0_poll(void)
 {
-    board_probe();
     board_refresh_peripheral_power();
-    if (!wake_pins_configured && board_revision() == BOARD_A0)
+    if (!wake_pins_configured && board_revision() != BOARD_PENDING)
     {
-        /* A1 shares the side-button pads with its I2C bus. */
+        /* Both USB edges and the two common buttons wake either assembly. */
         wake_pins_configured = true;
         wake_pins_ready = enable_pin_wake(44, 4);
-        for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
+        for (unsigned i = 0; i < board_button_count(); ++i)
             if (!enable_pin_wake(buttons[i].pin, i))
                 wake_pins_ready = false;
     }
     rt_tick_t now = rt_tick_get();
-    for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
+    for (unsigned i = 0; i < board_button_count(); ++i)
     {
-        if (i >= 2 && board_revision() != BOARD_A0)
-            break;
         struct button *button = &buttons[i];
         bool pressed = (rt_pin_read(button->pin) == PIN_HIGH) == button->active_high;
         if (button->sample != pressed)
@@ -204,7 +206,7 @@ void board_a0_poll(void)
             voice_rpc_buttons(buttons_mask);
             if (button->pin == 43 && pressed)
                 voice_ble_pair();
-            rt_kprintf("A0 button %s %s\n", button->name, pressed ? "down" : "up");
+            rt_kprintf("SF32 button %s %s\n", button->name, pressed ? "down" : "up");
         }
     }
     struct button *secondary = &buttons[1];

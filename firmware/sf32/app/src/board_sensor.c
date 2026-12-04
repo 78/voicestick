@@ -3,13 +3,14 @@
 #include <board.h>
 #include "bmi270.h"
 #include "board_sensor.h"
+#include "board_power.h"
 
 enum { SCL = 41, SDA = 42, ADDRESS = 0x68 };
 static enum board_revision revision;
 static struct rt_i2c_bus_device *bus;
 static struct bmi2_dev sensor;
 static const uint8_t sensors[] = { BMI2_ACCEL, BMI2_GYRO };
-static bool ready, with_gyro;
+static bool ready, with_gyro, init_pending, needs_init;
 static rt_tick_t last_probe;
 static bool probed;
 
@@ -22,9 +23,10 @@ enum board_revision board_revision(void)
  * On A0 both wires can be connected directly to ground by the side buttons. */
 static void line(int pin, bool release)
 {
+    rt_pin_mode(pin, release ? PIN_MODE_INPUT_PULLUP : PIN_MODE_OUTPUT_OD);
+    /* SiFli enables the low-side driver only on a write in open-drain mode. */
     if (!release)
         rt_pin_write(pin, PIN_LOW);
-    rt_pin_mode(pin, release ? PIN_MODE_INPUT_PULLUP : PIN_MODE_OUTPUT_OD);
     HAL_Delay_us(5);
 }
 
@@ -106,7 +108,17 @@ void board_probe(void)
         rt_thread_mdelay(1);
     }
     if (!ack)
-        revision = BOARD_A0;
+    {
+        /* A grounded open-drain USB detector stays low against the internal
+         * pull-up. The side-key board's 100k/120k divider does not. If USB
+         * is attached but the IMU missed its address, keep CDC available
+         * and retry rather than permanently selecting the wrong polarity. */
+        HAL_PIN_Set(PAD_PA44, GPIO_A44, PIN_PULLUP, 1);
+        rt_pin_mode(44, PIN_MODE_INPUT_PULLUP);
+        HAL_Delay_us(50);
+        if (rt_pin_read(44) == PIN_HIGH)
+            revision = BOARD_A0;
+    }
     if (ack == 1)
     {
         bus = rt_i2c_bus_device_find("i2c2");
@@ -130,9 +142,7 @@ void board_probe(void)
             sensor.write = write_reg;
             sensor.delay_us = delay_us;
             sensor.read_write_len = 32;
-            ready = bmi270_init(&sensor) == BMI2_OK;
-            if (ready)
-                board_imu_stop();
+            init_pending = true;
         }
         else
         {
@@ -147,8 +157,33 @@ void board_probe(void)
     {
         HAL_PIN_Set(PAD_PA44, GPIO_A44, revision == BOARD_A1 ? PIN_PULLUP : PIN_NOPULL, 1);
         rt_pin_mode(44, revision == BOARD_A1 ? PIN_MODE_INPUT_PULLUP : PIN_MODE_INPUT);
-        rt_kprintf("VoiceStick board A%u, imu %u\n", revision == BOARD_A1, ready);
+        rt_kprintf("VoiceStick board A%u, USB active %s\n", revision == BOARD_A1,
+                   revision == BOARD_A1 ? "low" : "high");
     }
+}
+
+static bool configure_imu(void)
+{
+    if (needs_init)
+    {
+        rt_thread_mdelay(3);
+        HAL_PIN_Set(PAD_PA41, I2C2_SCL, PIN_PULLUP, 1);
+        HAL_PIN_Set(PAD_PA42, I2C2_SDA, PIN_PULLUP, 1);
+    }
+    needs_init = bmi270_init(&sensor) != BMI2_OK;
+    return !needs_init;
+}
+
+/* Load the BMI270 configuration from the app loop, after USB startup. */
+void board_imu_init_pending(void)
+{
+    if (!init_pending)
+        return;
+    init_pending = false;
+    board_set_imu_power(true);
+    ready = configure_imu();
+    board_imu_stop();
+    rt_kprintf("VoiceStick IMU ready %u\n", ready);
 }
 
 bool board_imu_ready(void)
@@ -156,10 +191,26 @@ bool board_imu_ready(void)
     return ready;
 }
 
+void board_imu_power_down(void)
+{
+    if (revision != BOARD_A1)
+        return;
+    /* Release the I2C pull-ups before removing the sensor supply. */
+    HAL_PIN_Set_Analog(PAD_PA41, 1);
+    HAL_PIN_Set_Analog(PAD_PA42, 1);
+    needs_init = true;
+}
+
 bool board_imu_start(unsigned hz, bool gyro)
 {
     if (!ready)
         return false;
+    board_set_imu_power(true);
+    if (needs_init && !configure_imu())
+    {
+        board_set_imu_power(false);
+        return false;
+    }
     with_gyro = gyro;
     uint8_t count = gyro ? 2 : 1;
     struct bmi2_sens_config cfg[2] = {{.type = BMI2_ACCEL}, {.type = BMI2_GYRO}};
@@ -178,20 +229,23 @@ fail:
     return false;
 }
 
+/* The game protocol uses StickS3 axes: +X toward USB, +Y right, +Z out
+ * of the front. The SF32 BMI270 is rotated 180 degrees in the PCB plane. */
+static void to_sticks3_axes(int16_t out[3], const struct bmi2_sens_axes_data *raw)
+{
+    out[0] = raw->x == INT16_MIN ? INT16_MAX : -raw->x;
+    out[1] = raw->y == INT16_MIN ? INT16_MAX : -raw->y;
+    out[2] = raw->z;
+}
+
 bool board_imu_sample(int16_t axes[6])
 {
     struct bmi2_sens_data data;
     if (bmi2_get_sensor_data(&data, &sensor) != BMI2_OK || !(data.status & BMI2_DRDY_ACC))
         return false;
-    axes[0] = data.acc.x;
-    axes[1] = data.acc.y;
-    axes[2] = data.acc.z;
+    to_sticks3_axes(axes, &data.acc);
     if (with_gyro)
-    {
-        axes[3] = data.gyr.x;
-        axes[4] = data.gyr.y;
-        axes[5] = data.gyr.z;
-    }
+        to_sticks3_axes(axes + 3, &data.gyr);
     return true;
 }
 
@@ -202,4 +256,5 @@ void board_imu_stop(void)
         bmi270_sensor_disable(sensors, 2, &sensor);
         bmi2_set_adv_power_save(1, &sensor);
     }
+    board_set_imu_power(false);
 }

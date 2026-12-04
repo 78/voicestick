@@ -2,6 +2,7 @@
 
 void board_a0_init(void);
 void board_a0_poll(void);
+unsigned board_button_count(void);
 void board_wait_for_work(void);
 void board_signal_work(void);
 
