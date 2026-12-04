@@ -26,7 +26,7 @@ A0 and A1 share an SF32LB52 image. Use the onboard USB-C port for application up
 | Authorized Bluetooth connection | One green flash, about 300 ms |
 | App ready | Off |
 | Recording | Dim red breathing on a two-second cycle, solid red with older apps. Recording takes priority over pairing. |
-| Processing or awaiting confirmation | Green breathing on a two-second cycle after release. At confirmation the app turns the LED off before closing the NOP window. Older apps flash purple during processing. |
+| Processing or awaiting confirmation | Green breathing on a two-second cycle after release. At confirmation the app turns the LED off and keeps renewing the NOP window until confirmation ends. Older apps flash purple during processing. |
 | Update transfer or write | Dim green, 250 ms on and 250 ms off. Brief white light after a BLE update while waiting to restart. |
 | Error | Solid purple, or red with older apps |
 | Ready on battery at 10% or below | Orange, turns off after 30 seconds idle |

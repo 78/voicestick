@@ -638,13 +638,14 @@ final class VoiceStickCoordinator {
         case "thinking":
             ble.setDisplay(scene: "busy", text: text, to: peripheralID)
         case "pending_confirmation":
+            if let peripheralID { ble.setVoiceWindow(true, to: peripheralID) }
             ble.setDisplay(scene: "confirmation", text: "Confirm or cancel", to: peripheralID)
         case "error":
             ble.setDisplay(scene: "error", text: text, to: peripheralID)
         default:
             break
         }
-        if let peripheralID, ["ready", "error", "pending_confirmation"].contains(state) {
+        if let peripheralID, ["ready", "error"].contains(state) {
             ble.setVoiceWindow(false, to: peripheralID)
         }
     }

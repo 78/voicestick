@@ -2020,13 +2020,14 @@ void VoiceStickCoordinator::SendDisplayState(const std::string& state,
     } else if (state == "thinking") {
         ble_->SetDisplay("busy", text, device_id);
     } else if (state == "pending_confirmation") {
+        if (device_id) ble_->SetVoiceWindow(*device_id, true);
         ble_->SetDisplay("confirmation", "Confirm or cancel", device_id);
     } else if (state == "error") {
         ble_->SetDisplay("error", text, device_id);
     } else {
         ble_->SetDisplay("idle", text, device_id);
     }
-    if (device_id && (state == "ready" || state == "error" || state == "pending_confirmation")) {
+    if (device_id && (state == "ready" || state == "error")) {
         ble_->SetVoiceWindow(*device_id, false);
     }
 }

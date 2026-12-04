@@ -854,6 +854,7 @@ void TestCoordinatorPrimaryPausesPendingConfirmation() {
     asr_ptr->on_final(AsrFinalResult{"hello", false});
 
     assert(!ble_ptr->stopped_audio_in.empty() && ble_ptr->stopped_audio_in.back() == "5A74");
+    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", true}));
     const auto previous_countdown = ui.final_countdown_completion;
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
     assert(ui.paused_finals.empty());
@@ -865,7 +866,7 @@ void TestCoordinatorPrimaryPausesPendingConfirmation() {
 
     assert(ui.final_countdowns.size() == 1);
     assert(ui.final_countdowns.back() == "hello");
-    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", false}));
+    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", true}));
     assert(ui.paused_finals.size() == 1);
     assert(ui.paused_finals.back() == "hello");
     assert(ble_ptr->sent_displays.back().scene == "confirmation");
@@ -873,6 +874,7 @@ void TestCoordinatorPrimaryPausesPendingConfirmation() {
     ble_ptr->on_button_event("5A74", "primary", true, 2400);
     assert(ble_ptr->confirmation_presses.size() == 2 && ble_ptr->confirmation_presses.back() == "5A74");
     assert(input.pasted_text == "hello");
+    assert((ble_ptr->voice_windows.back() == std::pair<std::string, bool>{"5A74", false}));
 }
 
 void TestCoordinatorZeroCountdownHidesOverlayAndPastes() {
