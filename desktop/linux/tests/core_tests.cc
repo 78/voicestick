@@ -1255,7 +1255,7 @@ void TestCoordinatorShakeCancelDuringPausedConfirmation() {
     FakeUi ui;
     FakeInputInjector input;
     AppConfig config = AppConfig::Defaults();
-    config.confirmation_countdown_ms = AppConfig::kManualConfirmationCountdownMs;
+    config.confirmation_countdown_ms = 1000;
     VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
     coordinator.Start();
     ble_ptr->AnnounceV2("5A74", true, true, "magiclick_2p5");
@@ -1264,12 +1264,10 @@ void TestCoordinatorShakeCancelDuringPausedConfirmation() {
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2));
+    assert(ble_ptr->started_imu.empty());
     asr_ptr->on_final(AsrFinalResult{"shake me", false});
-
-    assert(!ble_ptr->started_imu.empty() && ble_ptr->started_imu.back().first == "5A74");
-    assert(ui.last_confirmation_shortcuts.cancel == "Shake");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(170));
+    assert(ui.paused_finals.empty());
+    assert(ble_ptr->started_imu.empty());
     auto send_imu = [&](std::uint32_t ts_ms, std::int16_t ax) {
         ImuStreamFrame f;
         f.stream_id = 3;
@@ -1277,10 +1275,26 @@ void TestCoordinatorShakeCancelDuringPausedConfirmation() {
         f.ax = ax;
         ble_ptr->on_imu_frame("5A74", f);
     };
+    // Three strong, alternating changes during the countdown must not cancel.
     send_imu(1000, 0);
-    send_imu(1100, 6000);
-    send_imu(1200, -6000);
-    send_imu(1300, 6000);
+    send_imu(1020, 3200);
+    send_imu(1080, -3200);
+    send_imu(1140, 3200);
+    assert(ble_ptr->stopped_imu.empty());
+    ble_ptr->on_button_event("5A74", "primary", true, 1200);
+    assert(ui.paused_finals.size() == 1);
+    assert(ui.last_confirmation_shortcuts.cancel == "Shake");
+    assert(ble_ptr->started_imu.size() == 1 && ble_ptr->started_imu.front().first == "5A74");
+    // A single bump and its return to rest must not cancel.
+    send_imu(1220, 0);
+    send_imu(1240, 3200);
+    send_imu(1280, 0);
+    send_imu(2020, 0);
+    assert(ble_ptr->stopped_imu.empty());
+    // Three turns with no wall-clock warmup after pausing.
+    send_imu(2040, 3200);
+    send_imu(2100, -3200);
+    send_imu(2160, 3200);
 
     assert(!ble_ptr->stopped_imu.empty() && ble_ptr->stopped_imu.back() == "5A74");
     assert(ui.hide_overlay_count > 0);

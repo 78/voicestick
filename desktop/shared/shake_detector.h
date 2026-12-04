@@ -5,13 +5,12 @@
 namespace voicestick {
 
 // Host-side shake detector running on Protocol v2 accel IMU stream (50 Hz).
-// Matches the macOS ShakeDetector thresholds: three alternating acceleration
-// delta peaks of at least 1100 mg, separated by >= 80 ms, within 900 ms.
+// Match macOS by requiring three alternating acceleration changes.
 class ShakeDetector {
 public:
-    static constexpr std::int32_t kMinDeltaMg = 1100;
-    static constexpr std::int64_t kMinTurnUs = 80'000;
-    static constexpr std::int64_t kMaxShakeUs = 900'000;
+    static constexpr std::int32_t kMinDeltaMg = 640;
+    static constexpr std::int64_t kMinTurnUs = 55'000;
+    static constexpr std::int64_t kMaxShakeUs = 600'000;
 
     void Reset() {
         has_previous_ = false;

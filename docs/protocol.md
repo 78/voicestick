@@ -608,7 +608,8 @@ The desktop app owns all product workflows on top of Protocol v2 primitives:
   - Discards utterances shorter than 0.5 seconds locally (measured from `AudioStreamFrame` `START`..`END` timestamps/frames) without calling ASR.
   - Recognizes `secondary` short-click (`< 3000 ms`) to cancel or restore, and on macOS recognizes a `secondary` double-click (second press within 180 ms of first release, second hold `<= 180 ms`) to toggle translation mode.
 - **Pending confirmation & shake-to-cancel**:
-  - When entering `pending_confirmation`, the app calls `stream.stop` on `audio_in` (so `primary` confirms/pauses instead of recording), sends the confirmation prompt to LCD outputs or turns the RGB output off, and—if the device advertises `"imu"` with `"accel"`—calls `stream.start({"kind":"imu","format":{"channels":["accel"],"rate_hz":50},"lease_ms":3000})` to run shake detection locally in the app.
+  - When entering `pending_confirmation`, the app calls `stream.stop` on `audio_in` so `primary` can pause or confirm. It sends the confirmation prompt to LCD outputs or turns the RGB output off.
+  - When the draft's Cancel button appears, the app requests a 50 Hz accelerometer stream from the active device if it has an accelerometer. A recognized shake invokes the same action as clicking Cancel. Manual confirmation shows Cancel directly. In countdown mode, Cancel appears when the user pauses the countdown. An uninterrupted countdown completes without starting this stream.
   - On confirm, cancel, or timeout, the app stops the `imu` stream, re-arms `audio_in`, and sets `display.set({"scene":"idle",...})`.
 - **Swing-to-join & motion games**:
   - For swing-to-join, the app opens 50 Hz 6-axis `imu` streams on candidate devices (keeping `input` open) and runs quiet-grip + sustained-turn detection locally in the app.

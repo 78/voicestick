@@ -891,8 +891,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
 void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const ImuStreamFrame& frame) {
     if (session_state_ == SessionState::kPausedConfirmation &&
         shake_device_id_.has_value() && *shake_device_id_ == device_id &&
-        pending_paste_state_.kind == PendingPasteKind::kPaused &&
-        std::chrono::steady_clock::now() >= shake_ready_at_) {
+        pending_paste_state_.kind == PendingPasteKind::kPaused) {
         auto it = device_imu_caps_.find(device_id);
         if (it != device_imu_caps_.end() && it->second.accel_lsb_per_g != 0) {
             const std::int64_t ts_us = static_cast<std::int64_t>(frame.timestamp_ms) * 1000;
@@ -909,6 +908,7 @@ void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const I
 }
 
 void VoiceStickCoordinator::StartShakeCancellationIfSupported(const std::string& device_id) {
+    if (shake_device_id_ == device_id) return;
     auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || !it->second.has_accel || it->second.accel_lsb_per_g == 0) {
         return;
@@ -917,14 +917,17 @@ void VoiceStickCoordinator::StartShakeCancellationIfSupported(const std::string&
     StopShakeCancellation();
     shake_device_id_ = device_id;
     shake_detector_.Reset();
-    shake_ready_at_ = std::chrono::steady_clock::now() + kShakeWarmupDelay;
     const auto generation = shake_generation_.fetch_add(1) + 1;
     ble_->StartImu(device_id, false, kShakeImuRateHz, kShakeImuLeaseMs);
     std::thread([this, alive = alive_, device_id, generation] {
         while (alive->load() && shake_generation_.load() == generation) {
             std::this_thread::sleep_for(kShakeImuRenewInterval);
             if (!alive->load() || shake_generation_.load() != generation) return;
-            ble_->RenewImu(device_id);
+            RunOnUiThread([this, alive, device_id, generation] {
+                if (!alive->load() || shake_generation_.load() != generation) return;
+                // StartImu renews a matching stream and retries a failed start.
+                ble_->StartImu(device_id, false, kShakeImuRateHz, kShakeImuLeaseMs);
+            });
         }
     }).detach();
 }
@@ -1961,12 +1964,12 @@ void VoiceStickCoordinator::EnterPausedConfirmation(const std::string& text, std
     pending_paste_state_ = {PendingPasteKind::kPaused, confirmation_id, text};
     SetSessionState(SessionState::kPausedConfirmation, reason);
     ui_->SetStatus("Awaiting confirmation");
+    ui_->ShowPausedConfirmation(confirmation_id, text, active_device_id_,
+                                ShortcutsForDevice(active_device_id_));
     if (active_device_id_) {
         ble_->StopAudioIn(*active_device_id_);
         StartShakeCancellationIfSupported(*active_device_id_);
     }
-    ui_->ShowPausedConfirmation(confirmation_id, text, active_device_id_,
-                                ShortcutsForDevice(active_device_id_));
     SendUiStateForActiveDevice("pending_confirmation");
 }
 

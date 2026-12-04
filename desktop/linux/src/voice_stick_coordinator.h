@@ -463,7 +463,6 @@ private:
     MotionBridge* motion_bridge_ = nullptr;
     ShakeDetector shake_detector_;
     std::optional<std::string> shake_device_id_;
-    std::chrono::steady_clock::time_point shake_ready_at_{};
     std::atomic_uint64_t shake_generation_{0};
     std::map<std::string, std::uint32_t> active_capture_utterance_;
     std::uint32_t next_utterance_id_ = 1;
@@ -481,7 +480,6 @@ private:
     static constexpr double kMinimumRecordingDurationSeconds = 0.5;
     static constexpr std::chrono::milliseconds kAudioEndTimeout{1000};
     static constexpr std::chrono::hours kFirmwareManifestCacheDuration{24};
-    static constexpr std::chrono::milliseconds kShakeWarmupDelay{150};
     static constexpr int kShakeImuRateHz = 50;
     static constexpr int kShakeImuLeaseMs = 3000;
     static constexpr std::chrono::milliseconds kShakeImuRenewInterval{800};
