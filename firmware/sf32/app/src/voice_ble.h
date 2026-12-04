@@ -1,6 +1,8 @@
 #pragma once
 
 void voice_ble_init(void);
+/* Set by the SDK overlay after installing the matching A3 controller fix. */
+int voice_controller_fast_tx_installed(void);
 void voice_ble_reset_window(void);
 #include <rtthread.h>
 void voice_ble_poll(void);

@@ -6,7 +6,8 @@ then run this command from the extracted kit:
 
 python provision.py --build images --port /dev/ttyUSB0
 
-Wait for verification and the dim green confirmation light before swapping boards.
+Wait for the station to confirm the fast-TX patch for the board UUID and show
+the dim green confirmation light. Set aside boards that report a patch fault.
 Add --once to stop after one board.
 
 简体中文
@@ -16,4 +17,5 @@ Add --once to stop after one board.
 
 python provision.py --build images --port /dev/ttyUSB0
 
-等待校验完成、暗绿色确认灯亮起后再换板。只烧一块板时可添加 --once。
+工位按板子 UUID 确认快速发送补丁生效。看到放行信息和暗绿色确认灯后再换板。
+遇到补丁未确认的提示，请隔离该板。只烧一块板时可添加 --once。

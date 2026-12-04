@@ -75,8 +75,8 @@ def snapshot(build, directory):
             stack, reset = struct.unpack_from("<II", data)
             if stack >> 24 != 0x20 or not reset & 1 or not address <= reset - 1 < address + len(data):
                 raise ValueError("App 的复位向量与本次构建分区不符")
-            if b"VS_CHECK " not in data:
-                raise ValueError("App 缺少产测应答，请重新构建")
+            if b"TXFIX=%u VS_CHECK " not in data:
+                raise ValueError("App 缺少快速发送补丁的逐板产测应答，请重新构建")
         dest = directory / Path(relative).name
         dest.write_bytes(data)
         images.append(Image(dest, address, len(data), zlib.crc32(data)))
@@ -122,8 +122,8 @@ def check(port, images, last_uuid, expected_revision=None):
         os.write(fd, f"\rvs_check {nonce} {sizes}\r".encode())
         pattern = re.compile(
             (rf"(?:VS_(WAIT|LAYOUT) {nonce}|VS_FAULT {nonce} imu|"
-             rf"VS_CHECK {nonce} (A[01]) ([0-9a-f-]{{36}}) "
-             rf"([0-9a-fA-F]{{8}}(?: [0-9a-fA-F]{{8}}){{4}}))\r?\n").encode()
+             rf"(?:TXFIX=(?P<fast_tx>[01]) )?VS_CHECK {nonce} (?P<board>A[01]) (?P<uuid>[0-9a-f-]{{36}}) "
+             rf"(?P<values>[0-9a-fA-F]{{8}}(?: [0-9a-fA-F]{{8}}){{4}}))\r?\n").encode()
         )
         match = read_reply(fd, pattern, 2.0)
         if not match:
@@ -134,18 +134,20 @@ def check(port, images, last_uuid, expected_revision=None):
             return "layout", None
         if match[0].startswith(b"VS_FAULT"):
             return "imu_fault", None
-        revision = match[2].decode()
-        uuid = match[3].decode()
-        values = [int(x, 16) for x in match[4].decode().split()]
+        revision = match["board"].decode()
+        uuid = match["uuid"].decode()
+        values = [int(x, 16) for x in match["values"].decode().split()]
         if expected_revision and revision != expected_revision:
             return "wrong_revision", revision
         if values != expected_values:
             return "different", uuid
+        if match["fast_tx"] != b"1":
+            return "fast_tx_fault", uuid
         if uuid != last_uuid:
             os.write(fd, f"vs_pass {nonce}\r".encode())
             if not read_reply(fd, re.compile(rf"VS_PASS {nonce}\r?\n".encode()), 2.0):
                 return "pass_pending", None
-            log(f"{revision} {uuid} 四个镜像匹配，已启动。看到暗绿色确认灯后可换板。")
+            log(f"{revision} {uuid} 四个镜像匹配，已确认快速发送补丁生效。看到暗绿色确认灯后可换板。")
         return "ok", uuid
     finally:
         os.close(fd)
@@ -207,6 +209,17 @@ def run(args, tool, images):
                     continue
                 last_busy = ""
             state, detail = check(args.port, images, last_uuid, args.expect)
+            if state == "fast_tx_fault":
+                message = f"{detail} 未确认快速发送补丁生效，禁止放行。请隔离此板并核对芯片修订版。"
+                if args.once:
+                    raise SystemExit(message)
+                if last_status != message:
+                    log(message)
+                last_status = message
+                last_uuid = None
+                verify_deadline = None
+                time.sleep(2)
+                continue
             if state == "imu_fault":
                 log("已识别 A1，但 BMI270 初始化失败。请检查传感器和供电后换板。")
                 verify_deadline = None

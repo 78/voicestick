@@ -49,8 +49,10 @@ static void vs_check(int argc, char **argv)
         }
         checksums[i] = fdb_calc_crc32(0, (const void *)images[i].address, length);
     }
-    memcpy(last_probe, argv[1], sizeof(last_probe));
-    rt_kprintf("VS_CHECK %s A%u %s %08x %08x %08x %08x %08x\n", argv[1],
+    unsigned fast_tx = voice_controller_fast_tx_installed() != 0;
+    if (fast_tx)
+        memcpy(last_probe, argv[1], sizeof(last_probe));
+    rt_kprintf("TXFIX=%u VS_CHECK %s A%u %s %08x %08x %08x %08x %08x\n", fast_tx, argv[1],
                board == BOARD_A1, voice_ble_uuid(), HCPU_FLASH_CODE_START_ADDR,
                checksums[0], checksums[1], checksums[2], checksums[3]);
 }

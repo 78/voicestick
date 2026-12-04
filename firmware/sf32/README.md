@@ -73,7 +73,7 @@ Power the board by battery or USB-C. Connect the 3.3 V UART adapter's RX to TP1,
 python firmware/sf32/tools/provision.py --port /dev/ttyUSB0
 ```
 
-The tool verifies four images and checks application startup. Swap boards when the dim green confirmation light appears. Add `--once` to exit after verifying one board.
+The tool verifies four images, checks application startup and reads the running controller patch status for each board. A board qualifies for the dim green confirmation light only after the A3 fast-TX patch is installed. Set aside boards that report a patch fault. Add `--once` to exit after verifying one board.
 
 ## USB updates and diagnostics
 

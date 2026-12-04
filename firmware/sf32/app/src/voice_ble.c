@@ -14,9 +14,6 @@
 #include "bf0_sibles_svc_change.h"
 #include "board_a0.h"
 
-/* Set by the SDK overlay after installing the matching A3 controller fix. */
-extern int voice_controller_fast_tx_installed(void);
-
 /* Advertising data uses the Bluetooth little-endian representation of the UUID. */
 static const uint8_t pairing_uuid[16] = {
     0x06, 0x51, 0xfc, 0xea, 0x3c, 0x3a, 0xf7, 0x88,

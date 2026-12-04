@@ -69,7 +69,7 @@ cd firmware/sf32/app/project
 scons --board=sf32lb52-lcd_n16r8_hcpu -j8
 ```
 
-在仓库根目录启动串口工位程序。板子用 USB-C 或电池供电，3.3 V 串口线 RX 接 TP1、TX 接 TP2、GND 接 TP3。写入后程序校验四个镜像，并确认应用已启动。看到暗绿色确认灯后即可换板。添加 `--once` 可以在验证第一块板后退出。
+在仓库根目录启动串口工位程序。板子用 USB-C 或电池供电，3.3 V 串口线 RX 接 TP1、TX 接 TP2、GND 接 TP3。写入后程序校验四个镜像、应用启动状态和每块板的 A3 快速发送补丁安装标志。工位按 UUID 报告结果，通过后亮暗绿色确认灯。遇到补丁未确认的提示，请隔离该板。添加 `--once` 可以在验证第一块板后退出。
 
 ```bash
 python firmware/sf32/tools/provision.py --port /dev/ttyUSB0
