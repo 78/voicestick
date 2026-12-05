@@ -15,7 +15,6 @@
 static const char *TAG = "status_led";
 
 #define ACTIVE_BRIGHTNESS 128
-#define LOW_BATTERY_PERCENT 10
 #define ERROR_BLINK_US (3 * 1000 * 1000)
 #define CONNECT_FLASH_US (300 * 1000)
 #define RAIL_SETTLE_US 1000
@@ -55,8 +54,6 @@ static const pattern_t s_patterns[] = {
 
 static pattern_t s_host_color;
 static uint32_t s_host_period_ms;
-static bool s_host_low_battery_hint;
-static const pattern_t s_low_battery = {255, 80, 0, 0, 0};
 
 static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_blink_timer;
@@ -66,7 +63,6 @@ static int64_t s_boot_flash_until_us;
 static int64_t s_connect_flash_until_us;
 static uint8_t s_brightness = ACTIVE_BRIGHTNESS;
 static bool s_idle_dimmed;
-static bool s_low_battery_shown;
 static bool s_blink_on;
 static bool s_rendered;
 static bool s_periph_powered;
@@ -126,9 +122,6 @@ static esp_err_t write_led(uint8_t r, uint8_t g, uint8_t b)
 
 static const pattern_t *current_pattern(void)
 {
-    if ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_low_battery_shown) {
-        return &s_low_battery;
-    }
     if (s_scene == SCENE_ERROR && esp_timer_get_time() - s_scene_started_us > ERROR_BLINK_US) {
         static const pattern_t steady_error = {255, 0, 0, 0, 0};
         return &steady_error;
@@ -169,7 +162,7 @@ static void render(void)
         write_led(0, 0, 0);
         return;
     }
-    const bool off = s_brightness == 0 || ((s_scene == SCENE_READY || (s_scene == SCENE_HOST && s_host_low_battery_hint)) && s_idle_dimmed);
+    const bool off = s_brightness == 0 || (s_scene == SCENE_READY && s_idle_dimmed);
     const bool lit = !off && (p->period_ms == 0 || s_blink_on);
 
     if (lit && p == &s_host_color && s_host_period_ms) {
@@ -313,19 +306,17 @@ void ui_status_set_recording(uint32_t session_id)
 
 void ui_status_set_battery(int level_percent, bool charging, bool usb_powered)
 {
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool low = level_percent <= LOW_BATTERY_PERCENT && !charging && !usb_powered;
-    if (low != s_low_battery_shown) {
-        s_low_battery_shown = low;
-        render();
-    }
-    xSemaphoreGive(s_lock);
+    /* Low battery is reported by the app; lighting the LED would drain the cell further. */
+    (void)level_percent;
+    (void)charging;
+    (void)usb_powered;
 }
 
 const char *ui_status_output_kind(void) { return "rgb"; }
 
 void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hint, const char *title, const char *text, const char *icon)
 {
+    (void)low_battery_hint;
     (void)title;
     (void)text;
     (void)icon;
@@ -338,7 +329,6 @@ void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hin
         s_host_color.b != (uint8_t)rgb)
         s_scene_started_us = esp_timer_get_time();
     s_host_period_ms = period_ms;
-    s_host_low_battery_hint = low_battery_hint;
     s_host_color = (pattern_t){.r = rgb >> 16, .g = rgb >> 8, .b = rgb};
     s_scene = SCENE_HOST;
     s_blink_on = true;

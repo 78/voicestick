@@ -29,7 +29,8 @@ A0 and A1 share an SF32LB52 image. Use the onboard USB-C port for application up
 | Processing or awaiting confirmation | Green breathing on a two-second cycle after release. At confirmation the app turns the LED off and keeps renewing the NOP window until confirmation ends. Older apps flash purple during processing. |
 | Update transfer or write | Dim green, 250 ms on and 250 ms off. Brief white light after a BLE update while waiting to restart. |
 | Error | Solid purple, or red with older apps |
-| Ready on battery at 10% or below | Orange, turns off after 30 seconds idle |
+
+Low battery has no LED indication. The app reports the battery level.
 
 Updating the app via USB-C leaves the loader unchanged. Install a loader with LED support once over UART for USB DFU transfer indications. See the [BLE protocol](../../docs/protocol.md) and [board schematics](https://github.com/78/voicestick-sf32).
 

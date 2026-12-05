@@ -40,8 +40,6 @@ static bool wake_pins_configured, wake_pins_ready;
 static uint32_t fast_waits, idle_waits, last_wait_ms;
 static uint32_t idle_timeouts, idle_events, idle_errors;
 static volatile uint32_t pin_interrupts[5], protocol_wakes;
-static rt_tick_t last_activity;
-static bool host_low_battery_hint;
 static enum led_scene display_scene = LED_READY;
 static bool was_ble_ready;
 static volatile rt_tick_t factory_started;
@@ -99,18 +97,12 @@ uint32_t board_led_color(void)
     return led.shown;
 }
 
-void board_note_activity(void)
-{
-    last_activity = rt_tick_get();
-}
-
-void board_display_rgb(uint32_t rgb, bool low_battery_hint, uint32_t period_ms)
+void board_display_rgb(uint32_t rgb, uint32_t period_ms)
 {
     uint32_t color = status_led_scale_rgb(rgb);
     if (led.scene == LED_HOST && (led.host_period_ms != period_ms || led.host_rgb != color))
         led.started = rt_tick_get();
     led.host_period_ms = period_ms;
-    host_low_battery_hint = low_battery_hint;
     led.host_rgb = color;
     display_scene = LED_HOST;
     board_signal_work();
@@ -130,7 +122,6 @@ bool board_display_scene(const char *scene, const char *text)
         return false;
     if (!strcmp(scene, "idle") || !strcmp(scene, "error"))
         voice_ble_wake_window(VOICE_WAKE_OFF);
-    board_note_activity();
     return true;
 }
 
@@ -155,7 +146,6 @@ void board_a0_init(void)
     board_probe();
     board_power_init();
     recorder_clock_idle();
-    board_note_activity();
     status_led_init(&led);
     if (!led.device)
         rt_kprintf("SF32 rgbled unavailable\n");
@@ -192,7 +182,6 @@ void board_a0_poll(void)
         }
         if (button->pressed != pressed && (rt_tick_t)(now - button->changed_at) >= rt_tick_from_millisecond(30))
         {
-            board_note_activity();
             button->pressed = pressed;
             if (pressed)
                 buttons_mask |= 1u << i;
@@ -242,12 +231,6 @@ void board_a0_poll(void)
         scene = display_scene;
         if (show_connected && (scene == LED_READY || (scene == LED_HOST && !led.host_rgb)))
             scene = LED_CONNECTED;
-        else if (scene == LED_READY || (scene == LED_HOST && host_low_battery_hint))
-        {
-            struct battery_state battery = board_battery();
-            if (battery.valid && battery.percent <= 10 && !battery.usb && !battery.charging)
-                scene = now - last_activity < 30 * RT_TICK_PER_SECOND ? LED_LOW_BATTERY : LED_OFF;
-        }
     }
     status_led_render(&led, scene, now);
 }
@@ -300,14 +283,6 @@ void board_wait_for_work(void)
             }
             if (remaining < 1)
                 remaining = 1;
-            if (timeout == RT_WAITING_FOREVER || remaining < timeout)
-                timeout = remaining;
-        }
-        if (led.scene == LED_LOW_BATTERY)
-        {
-            rt_tick_t elapsed = rt_tick_get() - last_activity;
-            rt_tick_t limit = 30 * RT_TICK_PER_SECOND;
-            rt_int32_t remaining = elapsed < limit ? limit - elapsed : 1;
             if (timeout == RT_WAITING_FOREVER || remaining < timeout)
                 timeout = remaining;
         }

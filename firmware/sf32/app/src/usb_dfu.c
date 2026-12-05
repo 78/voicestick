@@ -395,7 +395,6 @@ void usb_dfu_poll(void)
             rt_pm_release(PM_SLEEP_MODE_IDLE);
         }
         usb_enabled = powered;
-        board_note_activity();
         board_power_usb_changed();
     }
     uint32_t length = verify_length;

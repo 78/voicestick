@@ -23,7 +23,6 @@ static void vs_check(int argc, char **argv)
     if (argc != 6 || strlen(argv[1]) != 8 || strspn(argv[1], "0123456789abcdef") != 8)
         return;
     last_probe[0] = 0;
-    board_note_activity();
     uint8_t status[12];
     voice_ble_status(status);
     enum board_revision board = board_revision();

@@ -244,8 +244,6 @@ static void dispatch(const char *text)
         cJSON_Delete(req);
         return;
     }
-    if (strcmp(method, "link.set_nop_window"))
-        board_note_activity();
     static char result[MAX_JSON - 64];
     strcpy(result, "{}");
     const char *error = NULL;
@@ -281,7 +279,7 @@ static void dispatch(const char *text)
                  !rgb_effect_period(params, &period_ms))
             error = "invalid_params";
         else
-            board_display_rgb(rgb->valueint, cJSON_IsTrue(hint), period_ms);
+            board_display_rgb(rgb->valueint, period_ms);
     }
     else if (strcmp(method, "display.set") == 0)
     {
