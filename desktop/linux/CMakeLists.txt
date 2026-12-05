@@ -21,11 +21,13 @@ pkg_check_modules(XEXT REQUIRED IMPORTED_TARGET xext)
 pkg_check_modules(XTST REQUIRED IMPORTED_TARGET xtst)
 pkg_check_modules(PANGOCAIRO REQUIRED IMPORTED_TARGET pangocairo)
 find_package(OpenSSL REQUIRED)
+find_package(EXPAT REQUIRED)
 
 configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/version.h)
 
 add_library(voicestick_core
     src/app_config.cc
+    src/app_update_linux.cc
     src/asr_protocol.cc
     src/ble_protocol.cc
     src/debug_audio_recorder.cc
@@ -45,11 +47,12 @@ target_include_directories(voicestick_core
     PUBLIC src third_party/cjson third_party/tomlplusplus
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 )
-target_link_libraries(voicestick_core PUBLIC PkgConfig::SOUP OpenSSL::Crypto)
+target_link_libraries(voicestick_core PUBLIC PkgConfig::GIO PkgConfig::SOUP OpenSSL::Crypto EXPAT::EXPAT)
 
 add_executable(VoiceStickApp
     src/main.cc
     src/gtk4_app.cc
+    src/gtk4_app_update.cc
     src/status_item_sni.cc
     src/asr_client_linux.cc
     src/opus_pcm_decoder.cc
@@ -109,6 +112,7 @@ set(CPACK_DEBIAN_PACKAGE_SECTION utils)
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS bluez)
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS pkexec)
 set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
 set(CPACK_STRIP_FILES ON)
 include(CPack)

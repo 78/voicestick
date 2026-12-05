@@ -77,6 +77,8 @@ Set the desktop version in `VERSION` and push the matching `linux-v<version>` ta
 The Linux release workflow builds and tests the app on Debian 13 amd64, creates
 a `.deb` and SHA-256 checksum, and publishes them as release assets. It then
 redeploys the homepage with a direct link to the newest published Linux package.
+The same deployment adds the Linux entry to the shared `appcast.xml` with the
+selected version, package URL and size, and GitHub asset SHA-256.
 
 ## macOS-Only Release
 
@@ -194,6 +196,7 @@ For a combined release with all firmware and desktop packages, check:
 
 - macOS appcast entry points to the new Sparkle ZIP.
 - Windows appcast entry points to the new signed MSI.
+- Linux appcast entry points to the new amd64 Debian package and includes its SHA-256.
 - The three `latest/manifest.json` files report the new firmware and minimum app versions.
 - OTA and merged firmware URLs are reachable.
 - the GitHub Release contains all macOS, Windows, and firmware assets.

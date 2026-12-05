@@ -27,7 +27,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build g++ pkg-config dpkg-dev file \
-            libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libopus-dev libatspi2.0-dev libssl-dev \
+            libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libopus-dev libatspi2.0-dev libssl-dev libexpat1-dev \
             libx11-dev libxext-dev libxtst-dev libpango1.0-dev
       - uses: actions/checkout@v4
         with:

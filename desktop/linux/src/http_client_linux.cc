@@ -4,6 +4,7 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <memory>
@@ -92,6 +93,44 @@ ByteVector HttpGetBytes(const std::string& url, std::string& error) {
         return {};
     }
     return ByteVector(response.body.begin(), response.body.end());
+}
+
+HttpResponse HttpGetLimited(const std::string& url, std::size_t max_bytes, bool follow_redirects) {
+    auto session = MakeSession();
+    auto unref = [](gpointer object) { g_object_unref(object); };
+    std::unique_ptr<SoupMessage, decltype(unref)> message(soup_message_new(SOUP_METHOD_GET, url.c_str()), unref);
+    if (!message) return {.error = "Invalid URL"};
+    if (!follow_redirects) soup_message_add_flags(message.get(), SOUP_MESSAGE_NO_REDIRECT);
+    soup_message_headers_replace(soup_message_get_request_headers(message.get()), "Cache-Control", "no-cache");
+
+    GError* error = nullptr;
+    std::unique_ptr<GInputStream, decltype(unref)> stream(
+        soup_session_send(session.get(), message.get(), nullptr, &error), unref);
+    const auto status = static_cast<int>(soup_message_get_status(message.get()));
+    HttpResponse response{.status = status};
+    if (!stream || status != SOUP_STATUS_OK) {
+        response.error = error ? error->message : "HTTP " + std::to_string(status);
+        g_clear_error(&error);
+        return response;
+    }
+
+    std::array<char, 8192> buffer{};
+    while (true) {
+        const auto count = g_input_stream_read(stream.get(), buffer.data(), buffer.size(), nullptr, &error);
+        if (count == 0) return response;
+        if (count < 0) {
+            response.error = error->message;
+            g_error_free(error);
+            break;
+        }
+        if (static_cast<std::size_t>(count) > max_bytes - response.body.size()) {
+            response.error = "Download exceeded the expected size";
+            break;
+        }
+        response.body.append(buffer.data(), count);
+    }
+    response.body.clear();
+    return response;
 }
 
 std::string Sha256Hex(std::span<const std::uint8_t> data) {

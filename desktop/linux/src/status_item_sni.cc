@@ -392,6 +392,9 @@ struct StatusItemSni::Impl {
         add_child(0, "sep:before_website", {.separator = true});
         add_child(0, "item:games", {.label = "Games", .action = "games"});
         add_child(0, "item:website", {.label = "VoiceStick Website", .action = "website"});
+        add_child(0, "item:check_app_updates", {
+            .label = "Check for App Updates…", .action = "check_app_updates",
+        });
         add_child(0, "item:quit", {.label = "Quit", .action = "quit"});
         ++revision;
         if (connection) {
@@ -427,6 +430,7 @@ struct StatusItemSni::Impl {
         else if (action == "preferences" && owner->on_preferences) owner->on_preferences();
         else if (action == "games" && owner->on_open_games) owner->on_open_games();
         else if (action == "website" && owner->on_website) owner->on_website();
+        else if (action == "check_app_updates" && owner->on_check_app_updates) owner->on_check_app_updates();
         else if (action == "quit" && owner->on_quit) owner->on_quit();
         else if (action == "forget" && owner->on_forget) owner->on_forget(payload);
         else if (action == "update" && owner->on_update_firmware) owner->on_update_firmware(payload);

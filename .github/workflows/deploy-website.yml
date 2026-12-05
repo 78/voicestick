@@ -41,7 +41,7 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://78.github.io/voicestick/appcast.xml" \
             -o website/public/appcast.xml || true
-          releases="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -c '
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sc '
             def asset($name): first(.assets[] | select(.name == $name and .size > 0)) // null;
             add
             | map(select((.draft or .prerelease) | not)
@@ -82,8 +82,12 @@ jobs:
             )
           fi
           if jq -e '.linux' <<< "$releases" > /dev/null; then
-            echo "VITE_LINUX_RELEASE_VERSION=$(jq -er '.linux.version' <<< "$releases")" >> "$GITHUB_ENV"
-            echo "VITE_LINUX_DOWNLOAD_URL=$(jq -er '.linux.deb.browser_download_url' <<< "$releases")" >> "$GITHUB_ENV"
+            args+=(
+              --deb-version "$(jq -er '.linux.version' <<< "$releases")"
+              --deb-url "$(jq -er '.linux.deb.browser_download_url' <<< "$releases")"
+              --deb-length "$(jq -er '.linux.deb.size' <<< "$releases")"
+              --deb-sha256 "$(jq -er '.linux.deb.digest | select(startswith("sha256:")) | ltrimstr("sha256:")' <<< "$releases")"
+            )
           fi
           python3 scripts/update-appcast.py "${args[@]}"
           echo "VITE_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
@@ -92,10 +96,11 @@ jobs:
           import xml.etree.ElementTree as ET
           feed = ET.parse("website/public/appcast.xml")
           sparkle = "http://www.andymatuschak.org/xml-namespaces/sparkle"
-          windows = feed.find(".//enclosure[@sparkle:os='windows']", {"sparkle": sparkle})
-          if windows is not None:
-              print("VITE_WINDOWS_DOWNLOAD_URL=" + windows.attrib["url"])
-              print("VITE_WINDOWS_RELEASE_VERSION=" + windows.attrib[f"{{{sparkle}}}shortVersionString"])
+          for platform in ("windows", "linux"):
+              enclosure = feed.find(f".//enclosure[@sparkle:os='{platform}']", {"sparkle": sparkle})
+              if enclosure is not None:
+                  print(f"VITE_{platform.upper()}_DOWNLOAD_URL=" + enclosure.attrib["url"])
+                  print(f"VITE_{platform.upper()}_RELEASE_VERSION=" + enclosure.attrib[f"{{{sparkle}}}shortVersionString"])
           PYTHON
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

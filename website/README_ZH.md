@@ -5,7 +5,7 @@
 官网基于 Vue 和 Vite，也提供 Sparkle/WinSparkle 更新源。网站通过 vue-i18n 提供英文和简体中文，优先使用用户在网站上选过的语言。首次访问时，浏览器首选语言为中文就显示中文，其余情况默认英文。
 
 - [官网](https://78.github.io/voicestick/)
-- [macOS 和 Windows 客户端更新源](https://78.github.io/voicestick/appcast.xml)
+- [macOS、Windows 和 Linux 客户端更新源](https://78.github.io/voicestick/appcast.xml)
 
 ## 发布流程
 
@@ -44,7 +44,7 @@ npm run dev
 
 - `.github/workflows/release.yml` 可通过发布标签或手动触发，将带版本号的固件和 manifest 发布到 OSS 和 GitHub Releases。联合发布也会发布已签名的 macOS 应用，随后触发 Pages 部署。
 - `.github/workflows/release-windows.yml` 可通过 `windows-v*` 标签或手动触发，通过网络 SafeNet 签名服务签名应用和 MSI，发布为非最新的 GitHub Release，随后触发 Pages 部署。
-- `.github/workflows/deploy-website.yml` 在 main 的网站文件变更或发布后运行，也可手动触发。它根据最新 ZIP、签名和 MSI 生成更新源，复制 OTA manifest 后部署官网。macOS 和 Windows 安装包可来自不同版本。
+- `.github/workflows/deploy-website.yml` 在 main 的网站文件变更或发布后运行，也可手动触发。它根据最新的 macOS ZIP 和签名、Windows MSI、Linux Debian 包及其 SHA-256 生成共享更新源，复制 OTA manifest 后部署官网。各平台可以使用不同的发布版本。
 
 发布构建需要以下仓库 secrets：
 

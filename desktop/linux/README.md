@@ -13,6 +13,19 @@ Download the Linux package for Debian 13 (x86-64) from the
 containing the download, install it with `sudo apt install ./voicestick_<version>_amd64.deb`,
 substituting the downloaded filename. Launch **VoiceStick** from the applications menu.
 
+## App updates
+
+VoiceStick checks the shared [appcast](https://78.github.io/voicestick/appcast.xml)
+shortly after launch and every 24 hours while running. When an update is
+available, the desktop notification opens the update dialog. You can also choose
+**Check for App Updates…** from the tray menu.
+
+On a `.deb` installation, **Install Update** downloads the release package,
+checks its SHA-256 digest, and asks for administrator authentication through
+Polkit before installing it with APT. Restart VoiceStick to use the new version.
+If `pkexec` is unavailable or you are running a source build, the dialog offers
+the GitHub release page for a manual update.
+
 ## GNOME top-bar icon
 
 Stock GNOME does not host tray icons. Install and enable the AppIndicator
@@ -32,7 +45,7 @@ Debian 13 / Trixie:
 ```sh
 sudo apt install \
   cmake ninja-build g++ pkg-config \
-  libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev \
+  libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libexpat1-dev \
   libopus-dev libx11-dev libxext-dev libxtst-dev libpango1.0-dev \
   libglib2.0-dev libatspi2.0-dev libssl-dev \
   gnome-shell-extension-appindicator
@@ -81,5 +94,4 @@ says to press Ctrl+V.
 
 - BLE uses BlueZ over D-Bus. The user should be in the `bluetooth` group.
 - Overlay windows are undecorated GTK4 toplevels. GNOME has no layer-shell.
-- App self-update is not included; use your package manager or rebuild.
 - Shared C++ with Windows is still copied, not extracted to `desktop/shared`.

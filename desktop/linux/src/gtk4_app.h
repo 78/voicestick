@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_config.h"
+#include "app_update_linux.h"
 #include "ble_central_bluez.h"
 #include "firmware_requirement_dialog.h"
 #include "firmware_update_dialog.h"
@@ -18,6 +19,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,7 @@ class Gtk4App : public VoiceStickUi {
 public:
     explicit Gtk4App(AdwApplication* application);
     int Run(int argc, char** argv);
+    bool RestartRequested() const { return restart_requested_; }
 
     void SetStatus(const std::string& status) override;
     void SetConnectedDevices(const std::vector<ConnectedDevice>& devices) override;
@@ -75,6 +78,25 @@ public:
     void HideSubtitles() override;
 
 private:
+    void RegisterAppUpdateAction();
+    void StartAppUpdater();
+    void StopAppUpdater();
+    void CheckAppUpdates(bool manual);
+    void ShowAvailableAppUpdate();
+    void InstallAppUpdate();
+    void ShowAppUpdateInstalled();
+
+    guint app_update_timer_ = 0;
+    GCancellable* app_update_lifetime_ = nullptr;
+    std::optional<LinuxAppRelease> available_app_update_;
+    std::string notified_app_version_;
+    bool checking_app_update_ = false;
+    bool show_app_check_result_ = false;
+    bool installing_app_update_ = false;
+    bool app_update_installed_ = false;
+    bool app_update_dialog_open_ = false;
+    bool restart_requested_ = false;
+
     OverlayWindow& OverlayFor(const std::optional<std::string>& device_id);
     void ApplyOverlayStyle(const std::optional<std::string>& device_id);
     std::string OutputModeLabelFor(const std::optional<std::string>& device_id) const;

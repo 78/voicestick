@@ -38,6 +38,7 @@ public:
     std::function<void()> on_pair;
     std::function<void()> on_preferences;
     std::function<void()> on_open_games;
+    std::function<void()> on_check_app_updates;
     std::function<void()> on_website;
     std::function<void()> on_quit;
     std::function<void(std::string)> on_forget;

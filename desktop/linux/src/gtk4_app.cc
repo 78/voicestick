@@ -20,6 +20,7 @@ Gtk4App::Gtk4App(AdwApplication* application)
 }
 
 int Gtk4App::Run(int argc, char** argv) {
+    RegisterAppUpdateAction();
     g_signal_connect(application_, "activate", reinterpret_cast<GCallback>(+[](GtkApplication*, gpointer data) {
         auto* self = static_cast<Gtk4App*>(data);
         if (self->initialized_) {
@@ -35,10 +36,17 @@ int Gtk4App::Run(int argc, char** argv) {
         self->tray_.on_pair = [self] { self->ShowPair(); };
         self->tray_.on_preferences = [self] { self->ShowPreferences(); };
         self->tray_.on_open_games = [self] { self->OpenGames(); };
+        self->tray_.on_check_app_updates = [self] { self->CheckAppUpdates(true); };
         self->tray_.on_website = [] {
             g_app_info_launch_default_for_uri(kWebsiteUrl, nullptr, nullptr);
         };
-        self->tray_.on_quit = [self] { g_application_quit(G_APPLICATION(self->application_)); };
+        self->tray_.on_quit = [self] {
+            if (self->installing_app_update_) {
+                self->ShowAlert("Installing VoiceStick", "Wait for the package manager to finish.");
+            } else {
+                g_application_quit(G_APPLICATION(self->application_));
+            }
+        };
         self->tray_.on_forget = [self](const std::string& id) {
             self->config_.RemovePairedDevice(id);
             if (self->coordinator_) self->coordinator_->RemovePairedDevice(id);
@@ -92,6 +100,7 @@ int Gtk4App::Run(int argc, char** argv) {
         self->StartCoordinator();
         self->RefreshTray();
         self->ShowOnboardingIfNeeded();
+        self->StartAppUpdater();
         // Tray-only apps have no persistent window. Hold the GApplication so GTK
         // does not quit as soon as the last transient dialog closes.
         g_application_hold(G_APPLICATION(self->application_));
@@ -99,6 +108,7 @@ int Gtk4App::Run(int argc, char** argv) {
 
     g_signal_connect(application_, "shutdown", reinterpret_cast<GCallback>(+[](GApplication*, gpointer data) {
         auto* self = static_cast<Gtk4App*>(data);
+        self->StopAppUpdater();
         if (self->motion_bridge_) self->motion_bridge_->Stop();
         if (self->coordinator_) self->coordinator_->Shutdown();
         if (self->ble_ptr_) self->ble_ptr_->Shutdown();

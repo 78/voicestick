@@ -1,5 +1,6 @@
 #include "../../shared/tests/audio_input_stream_test.h"
 #include "../../shared/tests/control_write_queue_test.h"
+#include "app_update_linux.h"
 #include "asr_protocol.h"
 #include "ble_protocol.h"
 #include "byte_utils.h"
@@ -26,6 +27,47 @@
 using namespace voicestick;
 
 namespace {
+
+void TestLinuxAppUpdate() {
+    const std::string digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const auto appcast = [](const std::string& items) {
+        return R"(<rss version="2.0" xmlns:sp="http://www.andymatuschak.org/xml-namespaces/sparkle")"
+               R"( xmlns:vs="https://78.github.io/voicestick/appcast"><channel>)" +
+               items + "</channel></rss>";
+    };
+    const auto linux_item = [&digest](const std::string& version) {
+        const LinuxAppRelease release{version, digest, 3};
+        return R"(<item><enclosure sp:os="linux" sp:version=")" + version +
+               R"(" vs:sha256=")" + digest + R"(" url=")" + release.PackageUrl() + R"(" length="3"/></item>)";
+    };
+    const std::string other_platforms =
+        R"(<item><enclosure sp:os="windows" sp:version="11.0.0"/></item>)"
+        R"(<item><enclosure sp:os="macos" sp:version="12.0.0"/></item>)";
+    const auto manifest = appcast(other_platforms + linux_item("0.10.0") + linux_item("0.9.8"));
+    const auto update = ParseLinuxAppUpdate(manifest, "0.9.9");
+    assert(update.error.empty() && update.release && update.release->version == "0.10.0");
+    assert(update.release->PackageName() == "voicestick_0.10.0_amd64.deb");
+    assert(update.release->MatchesPackage(ByteVector{'a', 'b', 'c'}));
+    assert(!update.release->MatchesPackage(ByteVector{'a', 'b', 'd'}));
+    assert(!update.release->MatchesPackage(ByteVector{'a', 'b'}));
+    assert(!ParseLinuxAppUpdate(manifest, "0.10.0").release);
+    assert(!ParseLinuxAppUpdate(manifest, "1.0.0").release);
+    assert(!ParseLinuxAppUpdate(appcast(other_platforms), "0.9.9").error.empty());
+    assert(!ParseLinuxAppUpdate(manifest + " trailing data", "0.9.9").error.empty());
+    assert(!ParseLinuxAppUpdate("<!DOCTYPE rss>" + manifest, "0.9.9").error.empty());
+    assert(!ParseLinuxAppUpdate(appcast(linux_item("0.10.0-rc1")), "0.9.9").error.empty());
+
+    const auto valid_item = linux_item("0.10.0");
+    auto invalid_item = valid_item;
+    invalid_item.replace(invalid_item.find(digest), digest.size(), "invalid");
+    assert(!ParseLinuxAppUpdate(appcast(invalid_item), "0.9.9").error.empty());
+    invalid_item = valid_item;
+    invalid_item.replace(invalid_item.find(R"(length="3")"), sizeof(R"(length="3")") - 1, R"(length="3.5")");
+    assert(!ParseLinuxAppUpdate(appcast(invalid_item), "0.9.9").error.empty());
+    invalid_item = valid_item;
+    invalid_item.replace(invalid_item.find("github.com"), sizeof("github.com") - 1, "example.org");
+    assert(!ParseLinuxAppUpdate(appcast(invalid_item), "0.9.9").error.empty());
+}
 
 struct SentDisplay {
     std::string scene;
@@ -1456,6 +1498,7 @@ int main() {
     char directory[] = "/tmp/voicestick-linux-tests-XXXXXX";
     if (!mkdtemp(directory) || setenv("XDG_CONFIG_HOME", directory, 1) != 0 ||
         setenv("XDG_DATA_HOME", directory, 1) != 0) return 1;
+    TestLinuxAppUpdate();
     TestDeviceIds();
     TestAudioAndInputFrameParsingV2();
     TestControlParsingAndChunkingV2();

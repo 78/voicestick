@@ -4,20 +4,27 @@ import email.utils
 import html
 import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def existing_windows_item(path: Path) -> str:
-    if not path.exists():
+SPARKLE_NAMESPACE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+VOICESTICK_NAMESPACE = "https://78.github.io/voicestick/appcast"
+
+ET.register_namespace("sparkle", SPARKLE_NAMESPACE)
+ET.register_namespace("voicestick", VOICESTICK_NAMESPACE)
+
+
+def existing_platform_item(path: Path, platform: str) -> str:
+    try:
+        feed = ET.parse(path)
+    except (FileNotFoundError, ET.ParseError):
         return ""
-    content = path.read_text(encoding="utf-8")
-    match = re.search(
-        r"    <item>\s*.*?sparkle:os=\"windows\".*?    </item>\r?\n?",
-        content,
-        flags=re.DOTALL,
-    )
-    return match.group(0) if match else ""
+    for item in feed.findall("./channel/item"):
+        if any(enclosure.get(f"{{{SPARKLE_NAMESPACE}}}os") == platform for enclosure in item.findall("enclosure")):
+            return "    " + ET.tostring(item, encoding="unicode").rstrip() + "\n"
+    return ""
 
 
 def release_notes_html(notes: str, default: str) -> str:
@@ -25,7 +32,7 @@ def release_notes_html(notes: str, default: str) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Write the Sparkle appcast for a VoiceStick release.")
+    parser = argparse.ArgumentParser(description="Write the shared VoiceStick appcast.")
     parser.add_argument("--version", required=True)
     parser.add_argument("--zip-url", required=True)
     parser.add_argument("--signature", required=True)
@@ -34,6 +41,10 @@ def main() -> None:
     parser.add_argument("--msi-length", type=int)
     parser.add_argument("--msi-version")
     parser.add_argument("--msi-release-notes")
+    parser.add_argument("--deb-url")
+    parser.add_argument("--deb-length", type=int)
+    parser.add_argument("--deb-version")
+    parser.add_argument("--deb-sha256")
     parser.add_argument("--output", default="website/public/appcast.xml")
     parser.add_argument("--release-notes", default="VoiceStick macOS release.")
     args = parser.parse_args()
@@ -44,6 +55,15 @@ def main() -> None:
         sys.exit("Error: --signature must be a real Sparkle EdDSA signature.")
     if args.msi_url and (not args.msi_length or args.msi_length <= 0):
         sys.exit("Error: --msi-length must be greater than 0 when --msi-url is set.")
+    deb_args = (args.deb_url, args.deb_length, args.deb_version, args.deb_sha256)
+    if any(value is not None for value in deb_args) and not (
+        args.deb_url
+        and args.deb_length is not None
+        and 0 < args.deb_length <= 64 * 1024 * 1024
+        and re.fullmatch(r"(?:[0-9]{1,9}\.){2}[0-9]{1,9}", args.deb_version or "")
+        and re.fullmatch(r"[0-9a-f]{64}", args.deb_sha256 or "")
+    ):
+        sys.exit("Error: provide a Debian package URL, size, stable version, and SHA-256 together.")
 
     notes = release_notes_html(args.release_notes, "<li>VoiceStick macOS release.</li>")
 
@@ -76,10 +96,28 @@ def main() -> None:
     </item>
 """
     else:
-        windows_item = existing_windows_item(output_path)
+        windows_item = existing_platform_item(output_path, "windows")
+
+    if args.deb_url:
+        linux_item = f"""    <item>
+      <title>Version {args.deb_version}</title>
+      <pubDate>{pub_date}</pubDate>
+      <enclosure
+        url="{html.escape(args.deb_url)}"
+        sparkle:os="linux"
+        sparkle:version="{args.deb_version}"
+        sparkle:shortVersionString="{args.deb_version}"
+        voicestick:sha256="{args.deb_sha256}"
+        length="{args.deb_length}"
+        type="application/vnd.debian.binary-package"
+      />
+    </item>
+"""
+    else:
+        linux_item = existing_platform_item(output_path, "linux")
 
     content = f"""<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<rss version="2.0" xmlns:sparkle="{SPARKLE_NAMESPACE}" xmlns:voicestick="{VOICESTICK_NAMESPACE}">
   <channel>
     <title>VoiceStick</title>
     <link>https://78.github.io/voicestick/appcast.xml</link>
@@ -104,7 +142,7 @@ def main() -> None:
         type="application/octet-stream"
       />
     </item>
-  </channel>
+{linux_item}  </channel>
 </rss>
 """
     output_path.write_text(content, encoding="utf-8")
