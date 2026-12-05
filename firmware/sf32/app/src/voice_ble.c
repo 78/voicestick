@@ -398,8 +398,10 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
     /* Without the A3 fast-TX fix, an idle link can queue both edges of a
      * short press for 1.86 s. Limit that fallback to one skipped event. */
     uint16_t latency = voice_controller_fast_tx_installed() ? 30 : 1;
+    /* Apple centrals reject requests unless min + 15 ms <= max, and
+     * max * (latency + 1) must stay within 2 s. */
     cm_customize_parameter params = {
-        .connection_interval_min = normal ? 48 : 12,
+        .connection_interval_min = normal ? 36 : 12,
         .connection_interval_max = ota ? 24 : (game ? 12 : 48),
         .connection_latency = normal ? latency : 0,
         .supervision_timeout = normal ? 600 : 400,

@@ -110,9 +110,6 @@ typedef enum {
 static conn_itvl_target_t s_itvl_target;
 static bool s_itvl_update_pending;
 static bool s_itvl_update_in_flight;
-#if CONFIG_IDF_TARGET_ESP32C3
-static bool s_normal_interval_rejected;
-#endif
 
 typedef struct {
     bool active;
@@ -995,9 +992,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_link_handle = BLE_HS_CONN_HANDLE_NONE;
         ble_npl_callout_stop(&s_mtu_fallback);
-#if CONFIG_IDF_TARGET_ESP32C3
-        s_normal_interval_rejected = false;
-#endif
         s_itvl_target = CONN_ITVL_NONE;
         s_itvl_update_pending = false;
         s_itvl_update_in_flight = false;
@@ -1640,14 +1634,6 @@ static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
     s_itvl_update_in_flight = false;
     if (status != 0) {
         ESP_LOGW(TAG, "conn params request not accepted status=%d", status);
-#if CONFIG_IDF_TARGET_ESP32C3
-        if (status == BLE_HS_EREJECT && s_itvl_target == CONN_ITVL_SLOW &&
-            !s_itvl_update_pending && !s_normal_interval_rejected) {
-            s_normal_interval_rejected = true;
-            s_itvl_target = CONN_ITVL_NONE;
-            (void)voice_ble_request_slow_interval();
-        }
-#endif
     } else {
         ESP_LOGI(TAG, "L2CAP request accepted");
     }
@@ -1714,21 +1700,6 @@ esp_err_t voice_ble_request_game_interval(void)
     return request_conn_params(CONN_ITVL_GAME, &params, "game");
 }
 
-void voice_ble_check_fast_interval(void)
-{
-    struct ble_gap_conn_desc desc;
-    if (!s_connected || ble_gap_conn_find(s_conn_handle, &desc) != 0 ||
-        (desc.conn_itvl <= 24 && desc.conn_latency == 0)) {
-        return;
-    }
-    const struct ble_gap_upd_params params = {
-        .itvl_min = 12, .itvl_max = 24, .latency = 0, .supervision_timeout = 400,
-    };
-    int rc = ble_gap_update_params(s_conn_handle, &params);
-    ESP_LOGI(TAG, "fast link retry interval=%u latency=%u update=%d",
-             desc.conn_itvl, desc.conn_latency, rc);
-}
-
 esp_err_t voice_ble_request_slow_interval(void)
 {
     /* Normal operating range:
@@ -1742,13 +1713,5 @@ esp_err_t voice_ble_request_slow_interval(void)
         .slave_latency = CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY,
         .timeout_multiplier = 600,  /* 6 s */
     };
-#if CONFIG_IDF_TARGET_ESP32C3
-    /* BlueZ also uses these values for the next connection. Starting at 60 ms
-     * lets the tested multi-link adapter apply latency 30 alongside an SF32.
-     * Offer the configured range to hosts that explicitly reject a fixed interval. */
-    if (!s_normal_interval_rejected) {
-        params.itvl_min = params.itvl_max;
-    }
-#endif
     return request_conn_params(CONN_ITVL_SLOW, &params, "normal");
 }

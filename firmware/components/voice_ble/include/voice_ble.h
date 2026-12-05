@@ -85,4 +85,3 @@ uint32_t voice_ble_last_tx_ms(void);
 esp_err_t voice_ble_request_fast_interval(void);
 esp_err_t voice_ble_request_game_interval(void);
 esp_err_t voice_ble_request_slow_interval(void);
-void voice_ble_check_fast_interval(void);

@@ -32,11 +32,6 @@ CONFIG_VOICE_STICK_OPUS_COMPLEXITY=0
 CONFIG_VOICE_STICK_DEEP_SLEEP_TIMEOUT_S=3600
 CONFIG_VOICE_STICK_BLE_BATTERY_STATUS=y
 
-# Prefer 60 ms and latency 30 (up to 1.86 s between idle radio events).
-# Retain the 45-60 ms range for hosts that reject a fixed interval.
-CONFIG_VOICE_STICK_BLE_ITVL_MIN_UNITS=36
-CONFIG_VOICE_STICK_BLE_ITVL_MAX_UNITS=48
-CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY=30
 CONFIG_BT_CTRL_DFT_TX_POWER_LEVEL_P3=y
 
 # Average out ADC noise and use CHRG to determine the direction of capacity changes.

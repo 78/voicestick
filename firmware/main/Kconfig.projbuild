@@ -24,20 +24,21 @@ menu "Voice Stick"
     config VOICE_STICK_BLE_ITVL_MIN_UNITS
         int "Normal BLE min connection interval (1.25 ms units)"
         range 12 3200
-        default 12
+        default 36
         help
             Minimum BLE connection interval requested for normal operation in
-            1.25 ms units (12 = 15 ms, 36 = 45 ms). Must be >= 12 for Apple
-            Accessory Design Guidelines compliance.
+            1.25 ms units (12 = 15 ms, 36 = 45 ms). Must be >= 12 and a multiple
+            of 12 (15 ms) for Apple Accessory Design Guidelines compliance.
 
     config VOICE_STICK_BLE_ITVL_MAX_UNITS
         int "Normal BLE max connection interval (1.25 ms units)"
         range 24 3200
-        default 24
+        default 48
         help
             Maximum BLE connection interval requested for normal operation in
-            1.25 ms units (24 = 30 ms, 48 = 60 ms). Should be at least 12 units
-            (15 ms) above the minimum interval for Apple compliance.
+            1.25 ms units (24 = 30 ms, 48 = 60 ms). Must be at least 12 units
+            (15 ms) above the minimum interval. Apple centrals reject requests
+            whose minimum equals the maximum.
 
     config VOICE_STICK_BLE_SLAVE_LATENCY
         int "Normal BLE peripheral latency (skipped connection events)"

@@ -577,7 +577,7 @@ Replenishes downlink frame credits as the device drains its playback buffer:
 
 The device requests connection parameters for the active workload. The host selects the actual interval and latency.
 
-- **Normal link (default after connect handshake)**: `interval = 15–30 ms`, `slave_latency = 30`, `supervision_timeout = 6 s` (VoiceStick C3 requests a fixed 60 ms and latency 30, allowing up to 1.86 s between idle radio events. It offers 45–60 ms if the host explicitly rejects the fixed interval).
+- **Normal link (default after connect handshake)**: `interval = 45–60 ms`, `slave_latency = 30`, `supervision_timeout = 6 s`, allowing up to 1.86 s between idle radio events. Recording uses the same link. Apple centrals reject requests whose minimum equals the maximum.
   - Complies with Apple's Bluetooth Accessory Design Guidelines (`interval_min >= 15 ms`, `slave_latency <= 30`, `interval_max * (latency + 1) <= 2 s`, `timeout <= 6 s`).
   - Buttons, voice and the 50 Hz IMU stream use the normal link. A peripheral with queued uplink data can transmit at the next connection event.
   - **Connect handshake grace window**: When a BLE link first connects, hosts start with `slave_latency = 0`. Firmware waits **3 seconds** after connection before requesting `slave_latency = 30`, allowing the serial initialization RPCs (`device.get_info` → `device.reset` → `stream.start`) to finish in milliseconds.

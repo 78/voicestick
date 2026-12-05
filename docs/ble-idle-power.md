@@ -16,16 +16,23 @@ connection interval and peripheral latency, and the central decides those.
 
 ## Current behavior
 
-- After a recording or a failed OTA the firmware asks for 50-200 ms, latency 8,
-  6 s supervision timeout. When recording or OTA starts it asks for 15-30 ms,
-  latency 0, 2 s timeout.
-- Both requests use the L2CAP Connection Parameter Update procedure
+- Normal link, including recording: 3 s after connecting every board asks for
+  45-60 ms, latency 30, 6 s supervision timeout. A peripheral with queued data
+  transmits at the next connection event, so recording does not need a faster
+  interval.
+- OTA asks for 15-30 ms, latency 0, 4 s timeout. A 100 Hz IMU stream asks for
+  15 ms, latency 0, 4 s timeout.
+- These values follow Apple's accessory rules. macOS rejects a request whose
+  minimum equals the maximum, unless both are 15 ms.
+- All requests use the L2CAP Connection Parameter Update procedure
   (`ble_l2cap_sig_update`). The LL procedure is not used because some Windows
   controllers advertise it but never answer, which dropped the link after the
   40 s LL response timeout (reason 0x22 / 546).
 - During OTA the Windows app holds a `ThroughputOptimized` request
   (`OtaConnectionPreference` in `ble_central_win.cc`).
-- macOS should honor the slow request, but this is untested.
+- macOS applied 60 ms, latency 30, 6 s on an SF32 A0 after the 45-60 ms request.
+- The Windows findings below were measured with the older 50-200 ms and
+  60-120 ms requests.
 
 ## Findings so far (Windows)
 
