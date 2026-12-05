@@ -42,7 +42,8 @@ try {
         -o $signed --config $config --cafile $roots --pin-stdin
     if ($LASTEXITCODE) { throw "Signing $Path failed" }
 
-    $options = if ($Path -like '*.msi') { @('-add-msi-dse') } else { @() }
+    $options = @()
+    if ($Path -like '*.msi') { $options += '-add-msi-dse' }
     osslsigncode add -ts $TimestampUrl @options -in $signed -out $Output
     if ($LASTEXITCODE) { throw "Timestamping $Path failed" }
 
