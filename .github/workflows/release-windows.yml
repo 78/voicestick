@@ -1,0 +1,128 @@
+name: Release Windows desktop
+
+on:
+  push:
+    tags: ["windows-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing windows-vX.Y.Z release tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  # One SafeNet key signs every request.
+  group: windows-signing
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  OSSLSIGNCODE_URL: https://github.com/mtrojnar/osslsigncode/releases/download/2.10/osslsigncode-2.10-windows-x64-mingw.zip
+  OSSLSIGNCODE_SHA256: 7909bf36673484a46467004e67132d8340ec4a45ebbbc1055621bdb9262a81cd
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      # Older release tags may predate the signing scripts, so take them from the workflow commit.
+      - uses: actions/checkout@v4
+        with:
+          path: release-tools
+          sparse-checkout: desktop/windows/signing
+          persist-credentials: false
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw VERSION).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:RELEASE_TAG -ne "windows-v$version") { throw "Tag/version mismatch" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Build and test
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "CL=/utf-8"
+          cmake -G Ninja -S desktop\windows -B build-win -DCMAKE_BUILD_TYPE=RelWithDebInfo || exit /b 1
+          cmake --build build-win --target VoiceStickApp || exit /b 1
+          cmake -G Ninja -S desktop\windows -B build-tests -DCMAKE_BUILD_TYPE=Debug "-DFETCHCONTENT_SOURCE_DIR_WINSPARKLE=%CD%\build-win\_deps\winsparkle-src" "-DFETCHCONTENT_SOURCE_DIR_OPUS=%CD%\build-win\_deps\opus-src" || exit /b 1
+          cmake --build build-tests --target voicestick_windows_tests || exit /b 1
+          ctest --test-dir build-tests --output-on-failure || exit /b 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install signing tools
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check asn1crypto==1.5.1 olefile==0.47 certifi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $zip = "$env:RUNNER_TEMP\osslsigncode.zip"
+          Invoke-WebRequest $env:OSSLSIGNCODE_URL -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:OSSLSIGNCODE_SHA256) { throw "osslsigncode checksum mismatch" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\osslsigncode"
+          "$env:RUNNER_TEMP\osslsigncode\bin" >> $env:GITHUB_PATH
+      - name: Sign application files
+        shell: pwsh
+        env:
+          WINDOWS_SIGNER_URL: ${{ secrets.WINDOWS_SIGNER_URL }}
+          WINDOWS_SIGNER_PIN: ${{ secrets.WINDOWS_SIGNER_PIN }}
+        run: |
+          New-Item -ItemType Directory signed | Out-Null
+          foreach ($file in 'VoiceStick.exe', 'WinSparkle.dll') {
+            & release-tools\desktop\windows\signing\sign.ps1 "build-win\$file" "signed\$file"
+          }
+          Copy-Item build-win\Opus-License.txt signed\
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 6.0.2 --tool-path "$env:RUNNER_TEMP\wix"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wix = "$env:RUNNER_TEMP\wix\wix.exe"
+          & $wix extension add WixToolset.UI.wixext/6.0.2 WixToolset.Util.wixext/6.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory unsigned-msi | Out-Null
+          & $wix build desktop\windows\installer\VoiceStick.wxs desktop\windows\installer\zh-CN.wxl -arch x64 -culture zh-CN -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -d "ProductVersion=$env:VERSION" -d "BuildDir=$PWD\signed" -d "ProjectDir=$PWD" -o "$PWD\unsigned-msi\VoiceStick_$env:VERSION.msi"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Sign MSI
+        shell: pwsh
+        env:
+          WINDOWS_SIGNER_URL: ${{ secrets.WINDOWS_SIGNER_URL }}
+          WINDOWS_SIGNER_PIN: ${{ secrets.WINDOWS_SIGNER_PIN }}
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          & release-tools\desktop\windows\signing\sign.ps1 "unsigned-msi\VoiceStick_$env:VERSION.msi" "dist\VoiceStick_$env:VERSION.msi"
+      - name: Verify MSI payload
+        shell: pwsh
+        run: |
+          $msi = "$PWD\dist\VoiceStick_$env:VERSION.msi"
+          $extract = "$env:RUNNER_TEMP\installed"
+          $process = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$extract`"") -Wait -PassThru
+          if ($process.ExitCode) { exit $process.ExitCode }
+          foreach ($file in 'VoiceStick.exe','WinSparkle.dll','Opus-License.txt') {
+            $installed = @(Get-ChildItem $extract -Recurse -Filter $file)
+            if ($installed.Count -ne 1 -or (Get-FileHash $installed[0].FullName).Hash -ne (Get-FileHash "signed/$file").Hash) { throw "$file payload mismatch" }
+          }
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+          "$hash  VoiceStick_$env:VERSION.msi" | Set-Content -Encoding ascii "$msi.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: VoiceStick Windows ${{ env.VERSION }}
+          body: |
+            Signed desktop installer for Windows (x64), with Bluetooth pairing, voice input and firmware updates.
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/VoiceStick_${{ env.VERSION }}.msi
+            dist/VoiceStick_${{ env.VERSION }}.msi.sha256
+      - name: Refresh appcast and downloads
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-website.yml --repo "$env:GITHUB_REPOSITORY" --ref main

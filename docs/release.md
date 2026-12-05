@@ -4,14 +4,9 @@ VoiceStick releases have three moving parts:
 
 - macOS app: built, signed, notarized, and uploaded by GitHub Actions.
 - StickS3, VoiceStick C3, MagiClick 2P5, and VoiceStick SF32 firmware: built by GitHub Actions and uploaded to Aliyun OSS and GitHub Releases.
-- Windows app: built and signed manually on the Windows signing machine, then uploaded to the matching GitHub Release.
+- Windows app: built, signed through the network SafeNet signer, and uploaded by GitHub Actions.
 
-The Windows package is the special case because the signing certificate is local hardware or local machine state. The release process supports either order:
-
-- Build and sign Windows first, then let GitHub Actions publish macOS and firmware.
-- Publish macOS and firmware first, then build/sign Windows and upload it afterward.
-
-In both cases, finish by redeploying the website and verifying all update URLs.
+Each desktop platform has its own tag, so the platforms can be released in any order. Finish by verifying all update URLs.
 
 ## Version Sources
 
@@ -92,13 +87,23 @@ then redeploys the website. Verify the macOS DMG link and Sparkle appcast entry.
 
 ## Windows-Only Release
 
-Set `VERSION` to the Windows release version, then build and verify the signed
-MSI on the Windows signing machine. Commit and push the release commit, then
-create a stable GitHub Release with the MSI and a `windows-v<version>` tag.
-For example, `windows-v0.4.2` publishes `VoiceStick_0.4.2.msi`. Mark the release
-as non-latest so the repository's latest release continues to serve the combined
-desktop downloads. Run `deploy-website.yml` from `main` and verify the Windows
-appcast entry and MSI download URL.
+Set `VERSION` to the Windows release version, commit and push the release commit,
+then push a matching `windows-v<version>` tag. For example, `windows-v0.4.2`
+runs `release-windows.yml`, which builds and tests the app, signs `VoiceStick.exe`,
+`WinSparkle.dll` and `VoiceStick_0.4.2.msi`, and publishes a non-latest GitHub
+Release. The workflow then redeploys the website. Verify the Windows appcast entry
+and MSI download URL.
+
+Signing uses the repository secrets `WINDOWS_SIGNER_URL` and `WINDOWS_SIGNER_PIN`.
+EXE and DLL files stream to the signer, which returns a small JSON patch. The MSI
+sends only its Authenticode attributes. Each file then gets a GlobalSign RFC 3161
+timestamp. The workflow does not retry a failed signing request, because repeated
+wrong PINs lock the SafeNet key. To rerun a Windows release, enter the existing tag
+in the workflow's `tag` field.
+
+GitHub creates no tag push events when a single push contains more than three tags.
+Push release tags in groups of at most three, or start each workflow manually with
+its tag.
 
 ## Standard Flow
 
@@ -138,65 +143,6 @@ voicestick/firmwares/magiclick_2p5/latest/
 After publishing a combined or firmware-only GitHub Release, the workflow
 requests a Pages deployment. The deployment refreshes the appcast and copies
 the three board manifests from OSS.
-
-## Windows First
-
-Use this flow when the Windows package has already been built and signed before the macOS/firmware release.
-
-1. Set the new version in `VERSION`.
-2. On the Windows signing machine, build and sign the MSI:
-
-```bat
-scripts\build-msi.bat
-```
-
-The output is:
-
-```text
-desktop\windows\build-msi-x64\VoiceStick_<version>.msi
-```
-
-3. Confirm `firmware/version.txt` also matches the new version.
-4. Commit, push `main`, and push the matching `v<version>` tag.
-5. Wait for the release workflow to finish successfully.
-6. Upload the signed MSI to the same GitHub Release:
-
-```sh
-gh release upload v0.2.4 desktop/windows/build-msi-x64/VoiceStick_0.2.4.msi --repo 78/voicestick
-```
-
-7. Re-run the website deploy workflow so the appcast includes the Windows MSI:
-
-```sh
-gh workflow run deploy-website.yml --repo 78/voicestick --ref main
-```
-
-## macOS and Firmware First
-
-Use this flow when macOS and firmware should be published before the Windows package is ready.
-
-1. Update `VERSION` and `firmware/version.txt`.
-2. Commit, push `main`, and push the matching `v<version>` tag.
-3. Wait for the release workflow to publish macOS and firmware.
-4. Later, on the Windows signing machine, build and sign the MSI:
-
-```bat
-scripts\build-msi.bat
-```
-
-5. Upload the signed MSI to the already published GitHub Release:
-
-```sh
-gh release upload v0.2.4 desktop/windows/build-msi-x64/VoiceStick_0.2.4.msi --repo 78/voicestick
-```
-
-6. Re-run the website deploy workflow:
-
-```sh
-gh workflow run deploy-website.yml --repo 78/voicestick --ref main
-```
-
-Until the MSI is uploaded and the website deploy has run, Windows clients will not see the new Windows update in the appcast.
 
 ## Verification
 

@@ -43,8 +43,8 @@ npm run dev
 ## GitHub Actions
 
 - `.github/workflows/release.yml` 可通过发布标签或手动触发，将带版本号的固件和 manifest 发布到 OSS 和 GitHub Releases。联合发布也会发布已签名的 macOS 应用，随后触发 Pages 部署。
-- 在已插入 USB 签名密钥的本地 Windows 工位运行 `scripts/build-msi.bat`，把生成的 `VoiceStick_<version>.msi` 上传到对应 Release。
-- `.github/workflows/deploy-website.yml` 在 main 的网站文件变更或发布后运行，也可在上传 Windows MSI 后手动触发。它根据最新 ZIP、签名和 MSI 生成更新源，复制 OTA manifest 后部署官网。macOS 和 Windows 安装包可来自不同版本。
+- `.github/workflows/release-windows.yml` 可通过 `windows-v*` 标签或手动触发，通过网络 SafeNet 签名服务签名应用和 MSI，发布为非最新的 GitHub Release，随后触发 Pages 部署。
+- `.github/workflows/deploy-website.yml` 在 main 的网站文件变更或发布后运行，也可手动触发。它根据最新 ZIP、签名和 MSI 生成更新源，复制 OTA manifest 后部署官网。macOS 和 Windows 安装包可来自不同版本。
 
 发布构建需要以下仓库 secrets：
 
@@ -56,4 +56,6 @@ MACOS_CERTIFICATE_PASSWORD
 APPLE_ID
 APPLE_TEAM_ID
 APPLE_APP_SPECIFIC_PASSWORD
+WINDOWS_SIGNER_URL
+WINDOWS_SIGNER_PIN
 ```

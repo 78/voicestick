@@ -78,8 +78,8 @@ The generated `dist/` directory is deployed to GitHub Pages. It includes `appcas
 ## GitHub Actions
 
 - `.github/workflows/release.yml` runs on `v*` or `firmware-v*` tags or manual dispatch. It publishes versioned firmware images and manifests to OSS and GitHub Releases. Combined releases also publish the signed macOS app. The release workflow then requests a GitHub Pages deployment.
-- `scripts/build-msi.bat` runs on the local Windows signing machine with the USB signing key inserted. Upload the generated `VoiceStick_<version>.msi` to the matching GitHub Release.
-- `.github/workflows/deploy-website.yml` runs on website changes on `main`, after a release, or when manually dispatched after uploading a Windows MSI. It regenerates `public/appcast.xml` from the latest ZIP/signature and MSI assets, copies both OTA manifests, and deploys the built website. The macOS and Windows packages can come from different releases.
+- `.github/workflows/release-windows.yml` runs on `windows-v*` tags or manual dispatch. It signs the app and MSI through the network SafeNet signer, publishes a non-latest GitHub Release, and requests a GitHub Pages deployment.
+- `.github/workflows/deploy-website.yml` runs on website changes on `main`, after a release, or when manually dispatched. It regenerates `public/appcast.xml` from the latest ZIP/signature and MSI assets, copies both OTA manifests, and deploys the built website. The macOS and Windows packages can come from different releases.
 
 Required repository secrets for release builds:
 
@@ -91,4 +91,6 @@ MACOS_CERTIFICATE_PASSWORD
 APPLE_ID
 APPLE_TEAM_ID
 APPLE_APP_SPECIFIC_PASSWORD
+WINDOWS_SIGNER_URL
+WINDOWS_SIGNER_PIN
 ```
