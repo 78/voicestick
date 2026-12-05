@@ -100,6 +100,33 @@ bool board_low_battery(void)
     return low_readings >= 3 && !board_usb_powered();
 }
 
+static uint32_t read_battery_mv(rt_adc_device_t adc)
+{
+    static bool parked;
+    if (parked)
+    {
+        HAL_RCC_EnableModule(RCC_MOD_GPADC);
+        if (adc->ops->init(adc) != RT_EOK)
+            return 0;
+        parked = false;
+    }
+    uint32_t mv = 0;
+    if (rt_adc_enable(adc, 7) == RT_EOK)
+    {
+        uint32_t sample = 0;
+        if (adc->ops->convert(adc, 7, &sample) == RT_EOK)
+            mv = sample / 10;
+        rt_adc_disable(adc, 7);
+    }
+    /* After a conversion the GPADC can keep drawing about 1 mA in deep sleep
+     * even with every enable bit cleared. Hold the block in reset with its
+     * clock gated until the next sample. */
+    HAL_RCC_ResetModule(RCC_MOD_GPADC);
+    HAL_RCC_DisableModule(RCC_MOD_GPADC);
+    parked = true;
+    return mv;
+}
+
 static void monitor(void *ctx)
 {
     rt_adc_device_t adc = (rt_adc_device_t)rt_device_find("bat1");
@@ -122,14 +149,7 @@ static void monitor(void *ctx)
             (status != previous || (int32_t)(rt_tick_get() - next) >= 0))
         {
             previous = status;
-            uint32_t mv = 0;
-            if (rt_adc_enable(adc, 7) == RT_EOK)
-            {
-                uint32_t sample = 0;
-                if (adc->ops->convert(adc, 7, &sample) == RT_EOK)
-                    mv = sample / 10;
-                rt_adc_disable(adc, 7);
-            }
+            uint32_t mv = read_battery_mv(adc);
             bool valid = mv >= 2000 && mv <= 4400;
             bool usb = status & 4;
             struct battery_state value = {.usb = usb, .charging = usb && (status & 3) == 2,
