@@ -43,7 +43,7 @@ try {
     if ($LASTEXITCODE) { throw "Signing $Path failed" }
 
     $options = if ($Path -like '*.msi') { @('-add-msi-dse') } else { @() }
-    osslsigncode add -t $TimestampUrl @options -in $signed -out $Output
+    osslsigncode add -ts $TimestampUrl @options -in $signed -out $Output
     if ($LASTEXITCODE) { throw "Timestamping $Path failed" }
 
     $signature = Get-AuthenticodeSignature $Output
