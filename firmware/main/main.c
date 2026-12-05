@@ -38,6 +38,7 @@ static const char *TAG = "voice_stick";
 #define FAST_DOWNLINK_NOP_INTERVAL_US (FAST_DOWNLINK_NOP_INTERVAL_MS * 1000LL)
 #define DISPLAY_ACTIVE_BRIGHTNESS 128
 #define DISPLAY_DIM_BRIGHTNESS 32
+#define DISPLAY_WAKE_FLUSH_DELAY_MS 25
 #define DEEP_SLEEP_TIMEOUT_US (CONFIG_VOICE_STICK_DEEP_SLEEP_TIMEOUT_S * 1000000ULL)
 #define DISCONNECTED_SLEEP_TIMEOUT_US (CONFIG_VOICE_STICK_DISCONNECTED_SLEEP_TIMEOUT_S * 1000000ULL)
 #define MAX_BUTTONS 4
@@ -129,6 +130,8 @@ static char s_output_title[32], s_output_icon[12];
 static uint32_t s_output_rgb, s_output_period_ms;
 static bool s_output_low_battery_hint;
 static bool s_display_dimmed;
+static bool s_host_screen_off;
+static bool s_display_screen_off;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -164,6 +167,7 @@ static QueueHandle_t s_app_event_queue;
 static void update_battery_status(void);
 static void update_ble_link_speed(void);
 static void render_display_state(void);
+static void sync_display_power(void);
 
 static uint64_t now_timestamp_ms(void)
 {
@@ -261,13 +265,18 @@ static void release_ota_pm_locks(void)
     s_ota_pm_locked = false;
 }
 
+static bool should_display_be_off(void)
+{
+    return s_host_screen_off && !s_ota_updating && !s_pairing_open;
+}
+
 static void restart_inactivity_timer(void)
 {
     if (!s_inactivity_timer) {
         return;
     }
     (void)esp_timer_stop(s_inactivity_timer);
-    if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
+    if (!s_display_screen_off && !s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
         esp_err_t err = esp_timer_start_once(s_inactivity_timer, ACTIVE_WINDOW_TIMEOUT_US);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start inactivity timer failed: %s", esp_err_to_name(err));
@@ -291,6 +300,43 @@ static void restart_deep_sleep_timer(void)
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start deep sleep timer failed: %s", esp_err_to_name(err));
         }
+    }
+}
+
+static void sync_display_power(void)
+{
+    if (!board_has_display() || strcmp(ui_status_output_kind(), "lcd") != 0) {
+        return;
+    }
+    const bool want_off = should_display_be_off();
+    if (want_off == s_display_screen_off) {
+        return;
+    }
+    if (want_off) {
+        esp_err_t err = ui_status_set_screen_off(true);
+        if (err == ESP_OK) {
+            s_display_screen_off = true;
+            s_display_dimmed = false;
+            restart_inactivity_timer();
+            ESP_LOGI(TAG, "display powered off");
+        } else {
+            ESP_LOGW(TAG, "power off display failed: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    esp_err_t err = ui_status_set_screen_off(false);
+    if (err == ESP_OK) {
+        s_display_screen_off = false;
+        s_display_dimmed = false;
+        ui_status_set_idle_dimmed(false);
+        render_display_state();
+        vTaskDelay(pdMS_TO_TICKS(DISPLAY_WAKE_FLUSH_DELAY_MS));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(ui_status_set_brightness(DISPLAY_ACTIVE_BRIGHTNESS));
+        restart_inactivity_timer();
+        ESP_LOGI(TAG, "display powered on");
+    } else {
+        ESP_LOGW(TAG, "power on display failed: %s", esp_err_to_name(err));
     }
 }
 
@@ -328,7 +374,7 @@ static void update_ble_link_speed(void)
 
 static void note_activity(void)
 {
-    if (s_display_dimmed) {
+    if (!s_display_screen_off && s_display_dimmed) {
         esp_err_t err = ui_status_set_brightness(DISPLAY_ACTIVE_BRIGHTNESS);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "restore brightness failed: %s", esp_err_to_name(err));
@@ -467,7 +513,7 @@ static void close_all_streams(bool emit_closed, const char *reason)
     }
 }
 
-static void reset_runtime_state(bool emit_closed, const char *reason)
+static void reset_runtime_state(bool emit_closed, const char *reason, bool preserve_screen_off)
 {
     close_all_streams(emit_closed, reason);
     s_app_controls_nop = false;
@@ -475,6 +521,10 @@ static void reset_runtime_state(bool emit_closed, const char *reason)
     s_next_stream_id = 1;
     s_display_scene = DISPLAY_SCENE_IDLE;
     s_display_text[0] = '\0';
+    if (!preserve_screen_off) {
+        s_host_screen_off = false;
+    }
+    sync_display_power();
     render_display_state();
     restart_inactivity_timer();
     restart_deep_sleep_timer();
@@ -619,6 +669,8 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
         if (!strcmp(ui_status_output_kind(), "rgb")) {
             cJSON *effects = cJSON_AddArrayToObject(display, "effects");
             cJSON_AddItemToArray(effects, cJSON_CreateString("breathe"));
+        } else if (!strcmp(ui_status_output_kind(), "lcd")) {
+            cJSON_AddBoolToObject(display, "power_control", true);
         }
         cJSON *scenes = cJSON_AddArrayToObject(display, "scenes");
         cJSON_AddItemToArray(scenes, cJSON_CreateString("idle"));
@@ -985,6 +1037,30 @@ static void handle_rpc_display_set(bool has_id, double id_num, const cJSON *para
     send_rpc_result(has_id, id_num, cJSON_CreateObject());
 }
 
+static void handle_rpc_display_set_power(bool has_id, double id_num, const cJSON *params)
+{
+    if (!board_has_display() || strcmp(ui_status_output_kind(), "lcd") != 0) {
+        send_rpc_error(has_id, id_num, "unsupported", "lcd power control unavailable");
+        return;
+    }
+    if (!cJSON_IsObject(params)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "params object required");
+        return;
+    }
+    const cJSON *enabled_item = cJSON_GetObjectItemCaseSensitive(params, "enabled");
+    if (!cJSON_IsBool(enabled_item)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "enabled bool required");
+        return;
+    }
+
+    s_host_screen_off = !cJSON_IsTrue(enabled_item);
+    sync_display_power();
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "enabled", !s_display_screen_off);
+    send_rpc_result(has_id, id_num, res);
+}
+
 static void handle_control_rpc(const char *json)
 {
     cJSON *root = cJSON_Parse(json);
@@ -1016,7 +1092,9 @@ static void handle_control_rpc(const char *json)
     const char *method = method_item->valuestring;
 
     /* Renewals keep IMU alive without waking the display if already dimmed. */
-    if (strcmp(method, "stream.renew") != 0 && strcmp(method, "link.set_nop_window") != 0) {
+    if (strcmp(method, "stream.renew") != 0 &&
+        strcmp(method, "link.set_nop_window") != 0 &&
+        strcmp(method, "display.set_power") != 0) {
         note_activity();
     }
 
@@ -1046,7 +1124,7 @@ static void handle_control_rpc(const char *json)
             send_rpc_result(has_id, id_num, cJSON_CreateObject());
         }
     } else if (strcmp(method, "device.reset") == 0) {
-        reset_runtime_state(false, NULL);
+        reset_runtime_state(false, NULL, false);
         send_rpc_result(has_id, id_num, cJSON_CreateObject());
         ESP_LOGI(TAG, "device.reset completed");
     } else if (strcmp(method, "stream.start") == 0) {
@@ -1086,6 +1164,8 @@ static void handle_control_rpc(const char *json)
         }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
+    } else if (strcmp(method, "display.set_power") == 0) {
+        handle_rpc_display_set_power(has_id, id_num, params);
     } else {
         send_rpc_error(has_id, id_num, "unsupported", "unknown method");
     }
@@ -1112,6 +1192,10 @@ static void handle_button_event(const app_event_t *event)
     note_activity();
 
     if (!voice_ble_has_active_link()) {
+        if (s_host_screen_off) {
+            s_host_screen_off = false;
+            sync_display_power();
+        }
         if (idx == 0 && down && !s_audio_stream.capturing && !s_ota_updating) {
             voice_ble_open_pairing();
         }
@@ -1195,6 +1279,13 @@ static void enter_deep_sleep(bool low_battery)
     esp_err_t err = board_prepare_deep_sleep(low_battery);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "deep sleep aborted: %s", esp_err_to_name(err));
+        if (!s_display_screen_off) {
+            (void)ui_status_set_screen_off(false);
+            render_display_state();
+            vTaskDelay(pdMS_TO_TICKS(DISPLAY_WAKE_FLUSH_DELAY_MS));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(ui_status_set_brightness(
+                s_display_dimmed ? DISPLAY_DIM_BRIGHTNESS : DISPLAY_ACTIVE_BRIGHTNESS));
+        }
         restart_deep_sleep_timer();
         return;
     }
@@ -1391,7 +1482,7 @@ static void app_event_task(void *arg)
                 (void)esp_timer_stop(s_handshake_timer);
                 (void)esp_timer_start_once(s_handshake_timer, HANDSHAKE_WINDOW_TIMEOUT_US);
             }
-            reset_runtime_state(false, NULL);
+            reset_runtime_state(false, NULL, false);
             note_activity();
             if (voice_ble_is_connected()) {
                 ui_status_flash_connected();
@@ -1405,19 +1496,20 @@ static void app_event_task(void *arg)
                 (void)esp_timer_stop(s_handshake_timer);
             }
             release_ota_pm_locks();
-            reset_runtime_state(false, NULL);
+            reset_runtime_state(false, NULL, true);
             if (!s_pairing_open) {
                 ui_status_set_advertising();
             }
             break;
         case APP_EVENT_PAIRING_OPENED:
             s_pairing_open = true;
-            reset_runtime_state(false, NULL);
+            reset_runtime_state(false, NULL, false);
             note_activity();
             ui_status_set_pairing(voice_ble_device_name());
             break;
         case APP_EVENT_PAIRING_CLOSED:
             s_pairing_open = false;
+            sync_display_power();
             render_display_state();
             break;
         case APP_EVENT_POWER_IRQ:
@@ -1427,7 +1519,7 @@ static void app_event_task(void *arg)
             update_battery_status();
             break;
         case APP_EVENT_INACTIVITY_TIMEOUT:
-            if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
+            if (!s_display_screen_off && !s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
                 if (!s_display_dimmed) {
                     esp_err_t err = ui_status_set_brightness(DISPLAY_DIM_BRIGHTNESS);
                     if (err == ESP_OK) {
@@ -1447,6 +1539,7 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_OTA_BEGIN:
             s_ota_updating = true;
+            sync_display_power();
             close_all_streams(true, "ota");
             stop_fast_downlink_window();
             if (acquire_ota_pm_locks() != ESP_OK) {
@@ -1467,6 +1560,7 @@ static void app_event_task(void *arg)
             release_ota_pm_locks();
             s_display_scene = DISPLAY_SCENE_IDLE;
             s_display_text[0] = '\0';
+            sync_display_power();
             note_activity();
             render_display_state();
             break;

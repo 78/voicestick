@@ -304,6 +304,7 @@ final class VoiceStickCoordinator {
                 hardware: info.hardware,
                 firmwareVersion: info.firmwareVersion,
                 buttons: info.buttons,
+                supportsDisplayPowerControl: info.display?.supportsPowerControl == true,
                 requiresUpgrade: !info.supportsProtocolV2,
                 peripheralID: peripheralID
             )
@@ -319,6 +320,7 @@ final class VoiceStickCoordinator {
                 hardware: legacy.hardware,
                 firmwareVersion: legacy.firmwareVersion,
                 buttons: nil,
+                supportsDisplayPowerControl: false,
                 requiresUpgrade: true,
                 peripheralID: peripheralID
             )
@@ -326,6 +328,7 @@ final class VoiceStickCoordinator {
 
         ble.onDeviceReady = { [weak self] peripheralID, _ in
             guard let self else { return }
+            self.applyDisplayPower(for: peripheralID)
             if self.activePeripheralID == peripheralID, case .paused = self.pendingPasteState {
                 self.sendDisplayState("pending_confirmation", to: peripheralID)
                 self.startShakeConfirmation(for: peripheralID)
@@ -421,11 +424,20 @@ final class VoiceStickCoordinator {
             finishRecognitionCycle()
         }
 
+        let previousDeviceScreenOff = self.config.deviceScreenOff
         let interactionChanged = self.config.interactionMode != config.interactionMode
+        let displayPowerChanged = previousDeviceScreenOff != config.deviceScreenOff
         self.config = config
+        if displayPowerChanged {
+            applyDisplayPower()
+        }
         if interactionChanged || wasRecognizing {
             for id in ble.connectedReadyPeripheralIDs() {
                 restoreVoiceMode(for: id)
+            }
+        } else if displayPowerChanged && !config.deviceScreenOff {
+            for id in ble.connectedReadyPeripheralIDs() {
+                sendDisplayState("ready", to: id)
             }
         }
         debugAudioRecorder = DebugAudioRecorder(
@@ -650,9 +662,17 @@ final class VoiceStickCoordinator {
         }
     }
 
+    private func applyDisplayPower(for peripheralID: UUID? = nil) {
+        ble.setDisplayPower(
+            enabled: !config.deviceScreenOff,
+            to: peripheralID
+        )
+    }
+
     private func restoreVoiceMode(for peripheralID: UUID) {
         guard ble.supportsProtocolV2(peripheralID),
               !motionWebBridge.ownsDevice(peripheralID) else { return }
+        applyDisplayPower(for: peripheralID)
         if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
             return
         }
@@ -1805,12 +1825,14 @@ final class VoiceStickCoordinator {
         hardware: String?,
         firmwareVersion: String?,
         buttons: [String]?,
+        supportsDisplayPowerControl: Bool,
         requiresUpgrade: Bool,
         peripheralID: UUID
     ) {
         guard let deviceID = ble.deviceID(for: peripheralID) else { return }
         var info = firmwareInfoByDeviceID[deviceID] ?? DeviceFirmwareInfo()
         info.requiresInputFirmware = requiresUpgrade
+        info.supportsDisplayPowerControl = supportsDisplayPowerControl
         if hardware != nil, firmwareVersion != nil, ble.isConnected(peripheralID) {
             if firmwareReportingPeripherals[deviceID] != peripheralID || info.requiresInputFirmware {
                 info.buttons = nil

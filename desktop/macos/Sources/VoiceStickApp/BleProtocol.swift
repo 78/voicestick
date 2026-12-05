@@ -115,6 +115,18 @@ struct DisplayCapabilities: Decodable, Equatable {
     let scenes: [String]
     var output: String?
     var effects: [String]?
+    var powerControl: Bool?
+
+    var supportsPowerControl: Bool {
+        powerControl == true && output == "lcd"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scenes
+        case output
+        case effects
+        case powerControl = "power_control"
+    }
 }
 
 struct DeviceInfoResult: Decodable, Equatable {

@@ -442,6 +442,20 @@ RGB boards advertising `"effects":["breathe"]` in `display` can animate a color 
 
 Direct output and NOP ownership are independent. Desktop voice clients map their own workflow to content, disable local capture display feedback on direct-output boards, and keep the voice window open during the countdown and while awaiting confirmation, and close it after sending ready or error output. A game can send scores or colors using the same method without opening a voice stream or a NOP window. Older firmware omits `display.output`; desktop clients use the original `display.set` scenes there. New firmware continues accepting that legacy method.
 
+#### LCD display power control (`display.set_power`)
+
+LCD boards advertising `"power_control":true` inside `device.get_info.display` allow the host to power down the physical LCD stack (backlight PWM off + LEDC timer pause, `DISPOFF`/`SLPIN` on the panel driver, LVGL tick timer stopped, and LVGL task parked) while keeping BLE and button/audio capture active.
+
+```json
+// Request
+{"id":23,"method":"display.set_power","params":{"enabled":false}}
+// Response
+{"id":23,"result":{"enabled":false}}
+```
+
+- `enabled` (required bool): `false` powers off the LCD stack and suppresses activity-triggered backlight wakes; `true` wakes the panel, refreshes the current scene, and restores normal brightness/dimming behavior.
+- Pairing and OTA automatically wake the screen regardless of the host setting. `device.reset` and new connections clear the override.
+
 ---
 
 ### App-controlled NOP window
