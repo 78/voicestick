@@ -9,6 +9,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+# The signer client prints Chinese messages; the runner console defaults to cp1252.
+$env:PYTHONUTF8 = '1'
 
 foreach ($name in 'WINDOWS_SIGNER_URL', 'WINDOWS_SIGNER_PIN') {
     if (-not [Environment]::GetEnvironmentVariable($name)) { throw "$name is not set" }
