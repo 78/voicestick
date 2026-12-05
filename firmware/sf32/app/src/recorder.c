@@ -44,8 +44,10 @@ void recorder_clock_idle(void)
     HAL_PIN_Set(PAD_PA07, GPIO_A7, PIN_NOPULL, 1);
     rt_pin_write(7, PIN_LOW);
     rt_pin_mode(7, PIN_MODE_OUTPUT);
-    HAL_PIN_Set(PAD_PA08, GPIO_A8, PIN_NOPULL, 1);
-    rt_pin_mode(8, PIN_MODE_INPUT);
+    /* The unpowered microphone leaves PDM data high-impedance. Keep the
+     * input at a defined level instead of floating. */
+    HAL_PIN_Set(PAD_PA08, GPIO_A8, PIN_PULLDOWN, 1);
+    rt_pin_mode(8, PIN_MODE_INPUT_PULLDOWN);
 }
 
 bool recorder_active(void)
