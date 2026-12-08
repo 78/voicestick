@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <memory>
 #include <sstream>
 #include <thread>
@@ -106,15 +107,7 @@ std::string LLMTranslationClient::TransformSync(const std::string& text,
     AddHeader(request, "Authorization: Bearer " + api_key);
     AddHeader(request, "Content-Type: application/json");
 
-    const auto model = uses_openai ? "gpt-6-luna" : config_.llm_model;
-    const std::string options = uses_openai ? "\"reasoning_effort\":\"none\",\"store\":false," : "\"temperature\":0,";
-    const auto payload =
-        "{\"model\":\"" + JsonEscape(model) + "\"," + options +
-        "\"messages\":["
-        "{\"role\":\"system\",\"content\":\"" + JsonEscape(SystemPrompt(profile, hotwords)) + "\"},"
-        "{\"role\":\"user\",\"content\":\"" + JsonEscape(text) + "\"}"
-        "]}";
-
+    const auto payload = RequestBody(text, profile, hotwords);
     const BOOL sent = WinHttpSendRequest(
         request,
         WINHTTP_NO_ADDITIONAL_HEADERS,
@@ -174,6 +167,19 @@ std::string LLMTranslationClient::TransformSync(const std::string& text,
     }
     *error = "Invalid LLM text response";
     return {};
+}
+
+std::string LLMTranslationClient::RequestBody(const std::string& text,
+                                              const OutputProfile& profile,
+                                              const std::vector<std::string>& hotwords) const {
+    const bool uses_openai = config_.asr_provider == AsrProvider::kOpenAI;
+    const auto model = uses_openai ? "gpt-6-luna" : config_.llm_model;
+    const std::string options = uses_openai ? "\"reasoning_effort\":\"none\",\"store\":false," : "\"temperature\":0,";
+    return "{\"model\":\"" + JsonEscape(model) + "\"," + options +
+           "\"messages\":["
+           "{\"role\":\"system\",\"content\":\"" + JsonEscape(SystemPrompt(profile, hotwords)) + "\"},"
+           "{\"role\":\"user\",\"content\":\"" + JsonEscape(text) + "\"}"
+           "]}";
 }
 
 std::string LLMTranslationClient::ChatCompletionsPathAndQuery(std::wstring* host,
@@ -249,14 +255,22 @@ std::string LLMTranslationClient::SystemPrompt(const OutputProfile& profile,
 std::string LLMTranslationClient::JsonEscape(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
-    for (char ch : text) {
+    for (unsigned char ch : text) {
         switch (ch) {
         case '\\': out += "\\\\"; break;
         case '"': out += "\\\""; break;
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default: out.push_back(ch); break;
+        default:
+            if (ch < 0x20) {
+                char buf[7];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+            break;
         }
     }
     return out;

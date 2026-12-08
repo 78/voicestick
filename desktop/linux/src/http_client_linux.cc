@@ -146,14 +146,22 @@ std::string Sha256Hex(std::span<const std::uint8_t> data) {
 std::string JsonEscape(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
-    for (char ch : text) {
+    for (unsigned char ch : text) {
         switch (ch) {
         case '\\': out += "\\\\"; break;
         case '"': out += "\\\""; break;
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default: out.push_back(ch); break;
+        default:
+            if (ch < 0x20) {
+                char buf[7];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+            break;
         }
     }
     return out;

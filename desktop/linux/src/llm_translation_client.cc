@@ -60,15 +60,7 @@ std::string LLMTranslationClient::TransformSync(const std::string& text,
     const auto url = ChatCompletionsUrl(base_url, error);
     if (!error->empty()) return {};
 
-    const std::string model = uses_openai ? "gpt-6-luna" : config_.llm_model;
-    const std::string extra = uses_openai ? "\"reasoning_effort\":\"none\",\"store\":false," : "\"temperature\":0,";
-    const auto payload =
-        "{\"model\":\"" + JsonEscape(model) + "\"," + extra +
-        "\"messages\":["
-        "{\"role\":\"system\",\"content\":\"" + JsonEscape(SystemPrompt(profile, hotwords)) + "\"},"
-        "{\"role\":\"user\",\"content\":\"" + JsonEscape(text) + "\"}"
-        "]}";
-
+    const auto payload = RequestBody(text, profile, hotwords);
     auto response = HttpPostJson(url, payload, {{"Authorization", "Bearer " + api_key}});
     if (!response.ok()) {
         *error = "LLM request failed: " + response.error;
@@ -101,6 +93,19 @@ std::string LLMTranslationClient::TransformSync(const std::string& text,
         return {};
     }
     return trimmed;
+}
+
+std::string LLMTranslationClient::RequestBody(const std::string& text,
+                                              const OutputProfile& profile,
+                                              const std::vector<std::string>& hotwords) const {
+    const bool uses_openai = config_.asr_provider == AsrProvider::kOpenAI;
+    const std::string model = uses_openai ? "gpt-6-luna" : config_.llm_model;
+    const std::string extra = uses_openai ? "\"reasoning_effort\":\"none\",\"store\":false," : "\"temperature\":0,";
+    return "{\"model\":\"" + JsonEscape(model) + "\"," + extra +
+           "\"messages\":["
+           "{\"role\":\"system\",\"content\":\"" + JsonEscape(SystemPrompt(profile, hotwords)) + "\"},"
+           "{\"role\":\"user\",\"content\":\"" + JsonEscape(text) + "\"}"
+           "]}";
 }
 
 std::string LLMTranslationClient::ChatCompletionsUrl(const std::string& base_url, std::string* error) {

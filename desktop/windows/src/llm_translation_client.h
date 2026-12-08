@@ -23,6 +23,11 @@ public:
     static std::wstring Utf16FromUtf8(std::string_view text);
     static std::string Utf8FromUtf16(std::wstring_view text);
 
+    // The chat completions request body that Transform sends.
+    std::string RequestBody(const std::string& text,
+                            const OutputProfile& profile,
+                            const std::vector<std::string>& hotwords) const;
+
 private:
     std::string TransformSync(const std::string& text,
                               const OutputProfile& profile,
