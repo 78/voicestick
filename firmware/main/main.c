@@ -304,6 +304,16 @@ static void restart_deep_sleep_timer(void)
     }
 }
 
+static void restart_handshake_window(void)
+{
+    s_screen_off_confirmed_on_link = false;
+    s_handshake_window_open = true;
+    if (s_handshake_timer) {
+        (void)esp_timer_stop(s_handshake_timer);
+        (void)esp_timer_start_once(s_handshake_timer, HANDSHAKE_WINDOW_TIMEOUT_US);
+    }
+}
+
 static void sync_display_power(void)
 {
     if (!board_has_display() || strcmp(ui_status_output_kind(), "lcd") != 0) {
@@ -1126,7 +1136,8 @@ static void handle_control_rpc(const char *json)
             send_rpc_result(has_id, id_num, cJSON_CreateObject());
         }
     } else if (strcmp(method, "device.reset") == 0) {
-        reset_runtime_state(false, NULL, false);
+        restart_handshake_window();
+        reset_runtime_state(false, NULL, true);
         send_rpc_result(has_id, id_num, cJSON_CreateObject());
         ESP_LOGI(TAG, "device.reset completed");
     } else if (strcmp(method, "stream.start") == 0) {
@@ -1479,12 +1490,7 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_BLE_CONNECTED:
             s_battery_reported = false;
-            s_screen_off_confirmed_on_link = false;
-            s_handshake_window_open = true;
-            if (s_handshake_timer) {
-                (void)esp_timer_stop(s_handshake_timer);
-                (void)esp_timer_start_once(s_handshake_timer, HANDSHAKE_WINDOW_TIMEOUT_US);
-            }
+            restart_handshake_window();
             reset_runtime_state(false, NULL, true);
             note_activity();
             if (voice_ble_is_connected() && !s_display_screen_off) {

@@ -454,7 +454,7 @@ LCD boards advertising `"power_control":true` inside `device.get_info.display` a
 ```
 
 - `enabled` (required bool): `false` powers off the LCD stack and suppresses activity-triggered backlight wakes; `true` wakes the panel, refreshes the current scene, and restores normal brightness/dimming behavior.
-- Pairing and OTA automatically wake the screen regardless of the host setting. `device.reset` and new connections clear the override.
+- Pairing and OTA automatically wake the screen regardless of the host setting. Across `device.reset` and BLE reconnects, firmware holds any existing screen-off state through the 3 s handshake window and wakes the screen automatically unless the host re-applies `display.set_power`.
 
 ---
 

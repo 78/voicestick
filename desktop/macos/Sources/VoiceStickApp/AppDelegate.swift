@@ -298,6 +298,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusController?.setPairedDeviceIDs(config.pairedDeviceIDs)
                 self?.statusController?.setDeviceThemeColors(config.deviceThemeColors)
                 self?.statusController?.setDeviceOverlayPositions(config.deviceOverlayPositions)
+                self?.statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
+                self?.coordinator?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
                 self?.coordinator?.updatePairedDeviceIDs(config.pairedDeviceIDs)
                 self?.coordinator?.checkFirmwareAfterPairing()
             } catch {
@@ -488,16 +490,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func forgetDevice(_ deviceID: String) {
+        let normalized = AppConfig.normalizedDeviceID(deviceID)
         var config = AppConfig.load()
         config.pairedDeviceIDs.removeAll { $0 == deviceID }
         config.deviceThemeColors.removeValue(forKey: deviceID)
         config.deviceOverlayPositions.removeValue(forKey: deviceID)
+        config.deviceScreenOffIDs.remove(normalized)
         do {
             try config.save()
             self.config = config
             statusController?.setPairedDeviceIDs(config.pairedDeviceIDs)
             statusController?.setDeviceThemeColors(config.deviceThemeColors)
             statusController?.setDeviceOverlayPositions(config.deviceOverlayPositions)
+            statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
+            coordinator?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
             coordinator?.updatePairedDeviceIDs(config.pairedDeviceIDs)
         } catch {
             statusController?.setStatus("Forget device failed")

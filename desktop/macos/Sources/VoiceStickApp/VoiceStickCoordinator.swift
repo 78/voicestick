@@ -544,6 +544,10 @@ final class VoiceStickCoordinator {
         }
     }
 
+    func setDeviceScreenOffIDs(_ screenOffIDs: Set<String>) {
+        config.deviceScreenOffIDs = screenOffIDs
+    }
+
     func updatePairedDeviceIDs(_ deviceIDs: [String]) {
         let wasEmpty = pairedDeviceIDs.isEmpty
         pairedDeviceIDs = deviceIDs
