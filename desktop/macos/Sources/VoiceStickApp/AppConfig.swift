@@ -184,9 +184,15 @@ struct AppConfig {
     var deviceOverlayPositions: [String: OverlayPosition]
     var defaultOutputProfile: OutputProfile
     var deviceOutputProfiles: [String: OutputProfile]
+    var deviceScreenOffIDs: Set<String>
     var autoEnter: Bool
     var debugAudioCache: Bool
     var debugAudioDirectory: URL
+
+    func isDeviceScreenOff(for deviceID: String?) -> Bool {
+        guard let deviceID else { return false }
+        return deviceScreenOffIDs.contains(Self.normalizedDeviceID(deviceID))
+    }
 
     static var configDirectory: URL {
         FileManager.default
@@ -260,6 +266,7 @@ struct AppConfig {
             deviceOverlayPositions: [:],
             defaultOutputProfile: .default,
             deviceOutputProfiles: [:],
+            deviceScreenOffIDs: [],
             autoEnter: true,
             debugAudioCache: false,
             debugAudioDirectory: defaultDebugAudioDirectory
@@ -307,6 +314,7 @@ struct AppConfig {
                     default: defaults.defaultOutputProfile
                 )
             ),
+            deviceScreenOffIDs: Set(deviceIDList(file.device_screen_off ?? "")),
             autoEnter: file.auto_enter ?? defaults.autoEnter,
             debugAudioCache: file.debug_audio_cache ?? defaults.debugAudioCache,
             debugAudioDirectory: directoryValue(file.debug_audio_dir, default: defaults.debugAudioDirectory)
@@ -333,6 +341,7 @@ struct AppConfig {
         paired_device_ids = "\(pairedDeviceIDs.joined(separator: ",").tomlEscaped)"
         device_theme_colors = "\(deviceThemeColorText.tomlEscaped)"
         device_overlay_positions = "\(deviceOverlayPositionText.tomlEscaped)"
+        device_screen_off = "\(deviceScreenOffIDs.sorted().joined(separator: ",").tomlEscaped)"
         auto_enter = \(autoEnter.tomlValue)
         debug_audio_cache = \(debugAudioCache.tomlValue)
         debug_audio_dir = "\(debugAudioDirectory.path.tomlEscaped)"
@@ -379,6 +388,7 @@ struct AppConfig {
                 default: defaults.defaultOutputProfile
             ),
             deviceOutputProfiles: [:],
+            deviceScreenOffIDs: Set(deviceIDList(values["device_screen_off"] ?? "")),
             autoEnter: boolValue(values["auto_enter"], default: defaults.autoEnter),
             debugAudioCache: boolValue(values["debug_audio_cache"], default: defaults.debugAudioCache),
             debugAudioDirectory: directoryValue(values["debug_audio_dir"], default: defaults.debugAudioDirectory)
@@ -611,6 +621,7 @@ private struct ConfigFile: Decodable {
     var paired_device_ids: String?
     var device_theme_colors: String?
     var device_overlay_positions: String?
+    var device_screen_off: String?
     var auto_enter: Bool?
     var debug_audio_cache: Bool?
     var debug_audio_dir: String?

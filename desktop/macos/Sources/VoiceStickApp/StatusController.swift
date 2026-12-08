@@ -82,6 +82,7 @@ final class StatusController {
     var onRestoreLastInput: (() -> Bool)?
     var onSetInteractionMode: ((InteractionMode) -> Void)?
     var onSetAutoEnter: ((Bool) -> Void)?
+    var onSetDeviceScreenOff: ((String, Bool) -> Void)?
     var onSetDefaultOutputProfile: ((OutputProfile) -> Void)?
     var onSetDeviceOutputProfile: ((String, OutputProfile) -> Void)?
     var onCheckForUpdates: (() -> Void)? {
@@ -107,6 +108,7 @@ final class StatusController {
     private var firmwareInfoByDeviceID: [String: DeviceFirmwareInfo] = [:]
     private var interactionMode: InteractionMode
     private var autoEnter: Bool
+    private var deviceScreenOffIDs: Set<String>
     private var defaultOutputProfile: OutputProfile
     private var deviceOutputProfiles: [String: OutputProfile]
 
@@ -115,6 +117,7 @@ final class StatusController {
          deviceOverlayPositions: [String: OverlayPosition] = [:],
          interactionMode: InteractionMode = .holdToTalk,
          autoEnter: Bool = true,
+         deviceScreenOffIDs: Set<String> = [],
          defaultOutputProfile: OutputProfile = .default,
          deviceOutputProfiles: [String: OutputProfile] = [:]) {
         self.pairedDeviceIDs = pairedDeviceIDs
@@ -122,6 +125,7 @@ final class StatusController {
         self.deviceOverlayPositions = deviceOverlayPositions
         self.interactionMode = interactionMode
         self.autoEnter = autoEnter
+        self.deviceScreenOffIDs = deviceScreenOffIDs
         self.defaultOutputProfile = defaultOutputProfile
         self.deviceOutputProfiles = deviceOutputProfiles
         self.needsPairing = pairedDeviceIDs.isEmpty
@@ -182,6 +186,12 @@ final class StatusController {
         guard self.interactionMode != interactionMode || self.autoEnter != autoEnter else { return }
         self.interactionMode = interactionMode
         self.autoEnter = autoEnter
+        rebuildMenu()
+    }
+
+    func setDeviceScreenOffIDs(_ screenOffIDs: Set<String>) {
+        guard deviceScreenOffIDs != screenOffIDs else { return }
+        deviceScreenOffIDs = screenOffIDs
         rebuildMenu()
     }
 
@@ -371,6 +381,16 @@ final class StatusController {
             addThemeColorItems(to: submenu, deviceID: deviceID)
             addOverlayPositionItems(to: submenu, deviceID: deviceID)
             addDeviceTextItems(to: submenu, deviceID: deviceID)
+            if connectedDevice != nil, firmwareInfoByDeviceID[deviceID]?.supportsDisplayPowerControl == true {
+                let screenOffItem = makeMenuItem(
+                    title: "Keep Screen Off",
+                    symbolName: "moon",
+                    action: #selector(toggleDeviceScreenOff(_:))
+                )
+                screenOffItem.representedObject = deviceID
+                screenOffItem.state = deviceScreenOffIDs.contains(AppConfig.normalizedDeviceID(deviceID)) ? .on : .off
+                submenu.addItem(screenOffItem)
+            }
             submenu.addItem(NSMenuItem.separator())
 
             addFirmwareItems(to: submenu, deviceID: deviceID, isConnected: connectedDevice != nil)
@@ -861,6 +881,21 @@ final class StatusController {
         autoEnter.toggle()
         rebuildMenu()
         onSetAutoEnter?(autoEnter)
+    }
+
+    @objc private func toggleDeviceScreenOff(_ sender: NSMenuItem) {
+        guard let deviceID = sender.representedObject as? String else { return }
+        let normalized = AppConfig.normalizedDeviceID(deviceID)
+        let nextOff: Bool
+        if deviceScreenOffIDs.contains(normalized) {
+            deviceScreenOffIDs.remove(normalized)
+            nextOff = false
+        } else {
+            deviceScreenOffIDs.insert(normalized)
+            nextOff = true
+        }
+        rebuildMenu()
+        onSetDeviceScreenOff?(normalized, nextOff)
     }
 
     @objc private func selectConfirmationMode(_ sender: NSMenuItem) {
