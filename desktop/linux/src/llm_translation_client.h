@@ -23,6 +23,11 @@ public:
                    std::vector<std::string> hotwords,
                    std::function<void(bool, std::string)> completion) const;
 
+    // The chat completions request body that Transform sends.
+    std::string RequestBody(const std::string& text,
+                            const OutputProfile& profile,
+                            const std::vector<std::string>& hotwords) const;
+
 private:
     std::string TransformSync(const std::string& text,
                               const OutputProfile& profile,

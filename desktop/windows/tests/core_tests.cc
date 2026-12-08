@@ -3,7 +3,9 @@
 #include "asr_protocol.h"
 #include "ble_protocol.h"
 #include "byte_utils.h"
+#include "cJSON.h"
 #include "firmware_manifest.h"
+#include "llm_translation_client.h"
 #include "ogg_opus_muxer.h"
 #include "openai_realtime_protocol.h"
 #include "voice_stick_coordinator.h"
@@ -598,6 +600,45 @@ void TestOpenAIRealtimeProtocol() {
 
     const std::int16_t samples[] = {0x1234, -2};
     assert(OpenAIAudioAppend(samples) == R"({"type":"input_audio_buffer.append","audio":"NBL+/w=="})");
+}
+
+void TestLLMRequestBody() {
+    // ASR text and hotwords can carry control characters, such as a stray \b from the recognizer.
+    const std::string text = "caf\xc3\xa9 \"quoted\" back\\slash\b\f\x01\x1f\n\t end";
+    const std::vector<std::string> hotwords = {"Voice\bStick", "hot\x02word"};
+    const OutputProfile refine{OutputTarget::kFocusedApp, TextTransform::kRefine, "en"};
+    const OutputProfile translate{OutputTarget::kFocusedApp, TextTransform::kTranslate, "ja"};
+    const auto content = [](cJSON* messages, int index) {
+        return std::string(cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(messages, index), "content")));
+    };
+
+    AppConfig config;
+    config.asr_provider = AsrProvider::kVoiceStickCloud;
+    config.llm_model = "test-model";
+    for (const auto& profile : {refine, translate}) {
+        const auto body = LLMTranslationClient(config).RequestBody(text, profile, hotwords);
+        assert(std::none_of(body.begin(), body.end(), [](unsigned char ch) { return ch < 0x20; }));
+        assert(body.starts_with(R"({"model":"test-model","temperature":0,"messages":[{"role":"system","content":")"));
+        auto* root = cJSON_Parse(body.c_str());
+        assert(root);
+        auto* messages = cJSON_GetObjectItemCaseSensitive(root, "messages");
+        assert(cJSON_GetArraySize(messages) == 2);
+        const auto system = content(messages, 0);
+        assert(system.find(profile.transform == TextTransform::kRefine ? "raw speech transcript" : "into ja.") !=
+               std::string::npos);
+        assert(system.find("- Voice\bStick\n- hot\x02word\n") != std::string::npos);
+        assert(content(messages, 1) == text);
+        cJSON_Delete(root);
+    }
+
+    config.asr_provider = AsrProvider::kOpenAI;
+    const auto body = LLMTranslationClient(config).RequestBody(text, translate, hotwords);
+    assert(body.starts_with(R"({"model":"gpt-6-luna","reasoning_effort":"none","store":false,"messages":[)"));
+    auto* root = cJSON_Parse(body.c_str());
+    assert(root);
+    assert(content(cJSON_GetObjectItemCaseSensitive(root, "messages"), 1) == text);
+    cJSON_Delete(root);
 }
 
 void TestAppConfig() {
@@ -1348,6 +1389,7 @@ int main() {
     TestAsrProtocol();
     TestOpenAIRealtimeProtocol();
     TestAppConfig();
+    TestLLMRequestBody();
     TestFirmwareManifestParsingAndVersionCompare();
     TestFirmwareWindowsAppVersionRequirement();
     TestFirmwareAvailabilityForDeviceMenuAndReminders();
