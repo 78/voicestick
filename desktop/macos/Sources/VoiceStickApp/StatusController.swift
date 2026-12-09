@@ -98,9 +98,9 @@ final class StatusController {
     private var batteryStatusByDeviceID: [String: DeviceBatteryStatus] = [:] {
         didSet {
             for (deviceID, overlay) in overlays {
-                let percent = batteryStatusByDeviceID[deviceID]?.percent
-                if oldValue[deviceID]?.percent != percent {
-                    overlay.setBatteryPercentage(percent)
+                let status = batteryStatusByDeviceID[deviceID]
+                if oldValue[deviceID] != status {
+                    overlay.setBatteryStatus(status)
                 }
             }
         }
@@ -728,7 +728,7 @@ final class StatusController {
         }
         let overlay = OverlayController(
             deviceID: self.deviceID(forOverlayKey: key),
-            batteryPercent: batteryStatusByDeviceID[key]?.percent
+            batteryStatus: batteryStatusByDeviceID[key]
         )
         overlays[key] = overlay
         return overlay

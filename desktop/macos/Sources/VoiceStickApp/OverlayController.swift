@@ -13,6 +13,8 @@ final class OverlayController {
     private let textLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
     private let deviceStatusLabel = NSTextField(labelWithString: "")
+    private let batteryIndicator = BatteryIndicatorView()
+    private var outputModeAfterBatteryConstraint: NSLayoutConstraint?
     private let outputModeLabel = NSTextField(labelWithString: "")
     private let draftScroll = NSScrollView()
     private let draftEditor = OverlayTextView(frame: .zero)
@@ -38,7 +40,7 @@ final class OverlayController {
     private var position: OverlayPosition = .center
     private var stackIndex = 0
 
-    init(deviceID: String?, batteryPercent: Int?) {
+    init(deviceID: String?, batteryStatus: DeviceBatteryStatus?) {
         self.deviceID = deviceID
         window = EditableOverlayPanel(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 132),
@@ -87,17 +89,23 @@ final class OverlayController {
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
         deviceStatusLabel.font = .systemFont(ofSize: 10)
-        deviceStatusLabel.textColor = NSColor.black.withAlphaComponent(0.36)
+        deviceStatusLabel.textColor = BatteryIndicatorView.normalColor
         deviceStatusLabel.alignment = .left
         deviceStatusLabel.lineBreakMode = .byTruncatingTail
         deviceStatusLabel.usesSingleLineMode = true
         deviceStatusLabel.translatesAutoresizingMaskIntoConstraints = false
         deviceStatusLabel.isHidden = deviceID == nil
-        setBatteryPercentage(batteryPercent)
+        deviceStatusLabel.stringValue = deviceID.map { "VS-\($0)" } ?? ""
+        deviceStatusLabel.setAccessibilityLabel(deviceID.map { "VS-\($0)" })
         surface.addSubview(deviceStatusLabel)
 
+        batteryIndicator.translatesAutoresizingMaskIntoConstraints = false
+        batteryIndicator.isHidden = true
+        surface.addSubview(batteryIndicator)
+        setBatteryStatus(batteryStatus)
+
         outputModeLabel.font = .systemFont(ofSize: 10)
-        outputModeLabel.textColor = NSColor.black.withAlphaComponent(0.36)
+        outputModeLabel.textColor = BatteryIndicatorView.normalColor
         outputModeLabel.alignment = .right
         outputModeLabel.lineBreakMode = .byTruncatingTail
         outputModeLabel.usesSingleLineMode = true
@@ -138,9 +146,20 @@ final class OverlayController {
         let textCenterYConstraint = textLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
         self.textCenterYConstraint = textCenterYConstraint
 
+        let outputModeAfterBattery = outputModeLabel.leadingAnchor.constraint(
+            greaterThanOrEqualTo: batteryIndicator.trailingAnchor,
+            constant: 8
+        )
+        outputModeAfterBattery.isActive = !batteryIndicator.isHidden
+        self.outputModeAfterBatteryConstraint = outputModeAfterBattery
+
+        let capCenterOffset = -(deviceStatusLabel.font?.capHeight ?? 7.0) / 2.0
+
         NSLayoutConstraint.activate([
             deviceStatusLabel.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 14),
             deviceStatusLabel.topAnchor.constraint(equalTo: surface.topAnchor, constant: 8),
+            batteryIndicator.leadingAnchor.constraint(equalTo: deviceStatusLabel.trailingAnchor, constant: 5),
+            batteryIndicator.centerYAnchor.constraint(equalTo: deviceStatusLabel.firstBaselineAnchor, constant: capCenterOffset),
             outputModeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: deviceStatusLabel.trailingAnchor, constant: 8),
             outputModeLabel.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -14),
             outputModeLabel.topAnchor.constraint(equalTo: deviceStatusLabel.topAnchor),
@@ -165,11 +184,12 @@ final class OverlayController {
         ])
     }
 
-    func setBatteryPercentage(_ percent: Int?) {
-        guard let deviceID else { return }
-        let name = "VS-\(deviceID)"
-        deviceStatusLabel.stringValue = percent.map { "\(name) · \($0)%" } ?? name
-        deviceStatusLabel.setAccessibilityLabel(percent.map { "\(name), battery \($0) percent" } ?? name)
+    func setBatteryStatus(_ status: DeviceBatteryStatus?) {
+        guard deviceID != nil else { return }
+        batteryIndicator.status = status
+        let hasBattery = status != nil
+        batteryIndicator.isHidden = !hasBattery
+        outputModeAfterBatteryConstraint?.isActive = hasBattery
     }
 
     func setThemeColor(_ color: OverlayThemeColor) {
@@ -721,6 +741,138 @@ private final class RecognitionIndicatorView: NSView {
     private func setXLayersHidden(_ isHidden: Bool) {
         for xLayer in xLayers {
             xLayer.isHidden = isHidden
+        }
+    }
+}
+
+final class BatteryIndicatorView: NSView {
+    static let lowBatteryThreshold = 20
+    static let iconSize = NSSize(width: 16, height: 8)
+    static let normalColor = NSColor.black.withAlphaComponent(0.40)
+    static let normalTrackColor = NSColor.black.withAlphaComponent(0.18)
+    static let lowBatteryColor = NSColor(calibratedRed: 0.90, green: 0.18, blue: 0.16, alpha: 0.92)
+    static let lowBatteryTrackColor = NSColor(calibratedRed: 0.90, green: 0.18, blue: 0.16, alpha: 0.24)
+
+    var status: DeviceBatteryStatus? {
+        didSet {
+            guard oldValue != status else { return }
+            updateAccessibility()
+            needsDisplay = true
+        }
+    }
+
+    var isLowBattery: Bool {
+        guard let status else { return false }
+        return !status.charging && status.percent < Self.lowBatteryThreshold
+    }
+
+    var isCharging: Bool {
+        status?.charging ?? false
+    }
+
+    var fillRatio: CGFloat {
+        guard let status else { return 0 }
+        let clamped = max(0, min(100, status.percent))
+        return CGFloat(clamped) / 100.0
+    }
+
+    var tintColor: NSColor {
+        isLowBattery ? Self.lowBatteryColor : Self.normalColor
+    }
+
+    private var trackColor: NSColor {
+        isLowBattery ? Self.lowBatteryTrackColor : Self.normalTrackColor
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.levelIndicator)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        Self.iconSize
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let status, let context = NSGraphicsContext.current?.cgContext else { return }
+
+        let mainColor = tintColor.cgColor
+        let bodyRect = CGRect(x: 0.0, y: 0.0, width: 14.0, height: 8.0)
+        let capRect = CGRect(x: 14.7, y: 2.5, width: 1.3, height: 3.0)
+        let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+
+        context.saveGState()
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+
+        // Positive terminal cap
+        let capPath = CGPath(roundedRect: capRect, cornerWidth: 0.65, cornerHeight: 0.65, transform: nil)
+        context.setFillColor(mainColor)
+        context.addPath(capPath)
+        context.fillPath()
+
+        if status.charging {
+            // Solid battery body with crisp cutout lightning bolt
+            context.setFillColor(mainColor)
+            context.addPath(bodyPath)
+            context.fillPath()
+
+            let boltPath = makeChargingBoltPath()
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.addPath(boltPath)
+            context.fillPath()
+            context.restoreGState()
+        } else {
+            // Solid translucent track + solid proportional fill clipped inside
+            context.setFillColor(trackColor.cgColor)
+            context.addPath(bodyPath)
+            context.fillPath()
+
+            let clampedPercent = max(0, min(100, status.percent))
+            if clampedPercent > 0 {
+                context.saveGState()
+                context.addPath(bodyPath)
+                context.clip()
+                let fillWidth = max(2.0, bodyRect.width * CGFloat(clampedPercent) / 100.0)
+                let fillRect = CGRect(x: bodyRect.minX, y: bodyRect.minY, width: fillWidth, height: bodyRect.height)
+                context.setFillColor(mainColor)
+                context.fill(fillRect)
+                context.restoreGState()
+            }
+        }
+
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+
+    private func makeChargingBoltPath() -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 7.8, y: 7.0))
+        path.addLine(to: CGPoint(x: 5.0, y: 3.85))
+        path.addLine(to: CGPoint(x: 6.85, y: 3.85))
+        path.addLine(to: CGPoint(x: 6.2, y: 1.0))
+        path.addLine(to: CGPoint(x: 9.0, y: 4.15))
+        path.addLine(to: CGPoint(x: 7.15, y: 4.15))
+        path.closeSubpath()
+        return path
+    }
+
+    private func updateAccessibility() {
+        guard let status else {
+            setAccessibilityLabel(nil)
+            return
+        }
+        if status.charging {
+            setAccessibilityLabel("Battery \(status.percent) percent, charging")
+        } else if isLowBattery {
+            setAccessibilityLabel("Battery \(status.percent) percent, low")
+        } else {
+            setAccessibilityLabel("Battery \(status.percent) percent")
         }
     }
 }
