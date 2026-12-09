@@ -71,7 +71,12 @@ struct DeviceInfoResult {
     bool has_display = false;
     std::string output_kind;
     bool supports_breathe = false;
+    bool display_power_control = false;
     bool supports_voice_nop = false;
+
+    bool SupportsDisplayPowerControl() const {
+        return display_power_control && output_kind == "lcd";
+    }
 
     std::string DisplayFormat() const {
         if (output_kind.empty() && (hardware == "stick_s3" || hardware == "m5stack_stick_s3" || hardware == "magiclick_2p5"))
@@ -198,6 +203,7 @@ public:
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);
     static std::string RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
+    static std::string RpcDisplaySetPower(std::uint32_t id, bool enabled);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();
 

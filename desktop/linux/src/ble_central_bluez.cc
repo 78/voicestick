@@ -328,6 +328,8 @@ struct BleCentralBluez::Impl {
         std::optional<std::string> last_display_scene;
         std::optional<std::string> last_display_text;
         std::uint64_t display_request = 0;
+        bool display_powered_off = false;
+        std::optional<bool> last_requested_display_power_off;
         gint64 legacy_ready_sent_at_us = 0;
     };
 
@@ -859,7 +861,8 @@ struct BleCentralBluez::Impl {
             {
                 std::lock_guard lock(mutex);
                 auto it = proto_states.find(device_id);
-                if (!alive || it == proto_states.end() || it->second.display_request != request) return;
+                if (!alive || it == proto_states.end() || it->second.display_request != request ||
+                    it->second.display_powered_off) return;
                 if (reply || !retry) {
                     it->second.last_display_scene.reset();
                     it->second.last_display_text.reset();
@@ -1733,12 +1736,73 @@ void BleCentralBluez::SetDisplay(const std::string& scene,
             auto it = impl_->proto_states.find(id);
             if (it == impl_->proto_states.end()) continue;
             auto& state = it->second;
+            if (state.display_powered_off) continue;
             if (state.last_display_scene == scene && state.last_display_text == trimmed) continue;
             state.last_display_scene = scene;
             state.last_display_text = trimmed;
             state.display_request = request = ++impl_->next_display_request;
         }
         impl_->WriteDisplay(id, scene, trimmed, request, true);
+    }
+}
+
+void BleCentralBluez::SetDisplayPower(bool enabled, const std::optional<std::string>& device_id) {
+    std::vector<std::string> targets;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (device_id) {
+            auto it = impl_->proto_states.find(*device_id);
+            if (it != impl_->proto_states.end() && it->second.initialized &&
+                it->second.info && it->second.info->SupportsDisplayPowerControl()) {
+                targets.push_back(*device_id);
+            }
+        } else {
+            for (const auto& [id, state] : impl_->proto_states) {
+                if (state.initialized && state.info && state.info->SupportsDisplayPowerControl()) {
+                    targets.push_back(id);
+                }
+            }
+        }
+    }
+    const bool want_off = !enabled;
+    for (const auto& id : targets) {
+        {
+            std::lock_guard lock(impl_->mutex);
+            auto it = impl_->proto_states.find(id);
+            if (it == impl_->proto_states.end()) continue;
+            auto& state = it->second;
+            if (state.last_requested_display_power_off == want_off) continue;
+            if (enabled && !state.last_requested_display_power_off.has_value()) continue;
+            state.display_powered_off = want_off;
+            state.last_requested_display_power_off = want_off;
+            state.display_request = ++impl_->next_display_request;
+            state.last_display_scene.reset();
+            state.last_display_text.reset();
+        }
+        impl_->SendRpc(
+            id,
+            [enabled](std::uint32_t rpc_id) {
+                return BleProtocol::RpcDisplaySetPower(rpc_id, enabled);
+            },
+            [this, id, enabled, want_off](std::optional<ControlRpcResponse> reply) {
+                if (reply && !reply->is_error) {
+                    LogBle("BLE display.set_power ok dev=VS-" + id +
+                           " enabled=" + (enabled ? "true" : "false"));
+                    return;
+                }
+                LogBle("BLE display.set_power failed dev=VS-" + id +
+                       (reply && !reply->error_message.empty() ? (": " + reply->error_message) : ""));
+                std::lock_guard lock(impl_->mutex);
+                auto it = impl_->proto_states.find(id);
+                if (!impl_->alive || it == impl_->proto_states.end()) return;
+                if (it->second.last_requested_display_power_off == want_off) {
+                    it->second.last_requested_display_power_off.reset();
+                    if (want_off) {
+                        it->second.display_powered_off = false;
+                    }
+                }
+            },
+            8000, ControlUpdate::kDisplay);
     }
 }
 

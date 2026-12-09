@@ -29,6 +29,7 @@ struct DeviceFirmwareInfo {
     std::vector<std::string> buttons;
     bool reported_on_connection = false;
     bool requires_input_firmware = false;
+    bool supports_display_power_control = false;
     std::string latest_version;
     bool update_available = false;
     bool is_checking = false;

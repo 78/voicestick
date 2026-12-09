@@ -49,6 +49,7 @@ public:
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
+    void SetDisplayPower(bool enabled, const std::optional<std::string>& device_id) override;
     void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;

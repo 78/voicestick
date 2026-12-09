@@ -132,6 +132,7 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
     }
     if (const auto* display = ble_json::ChildObject(result, "display")) {
         info.output_kind = ble_json::String(display, "output");
+        info.display_power_control = ble_json::Bool(display, "power_control").value_or(false);
         const auto* effects = ble_json::ChildArray(display, "effects");
         const cJSON* effect;
         cJSON_ArrayForEach(effect, effects) {
@@ -491,6 +492,12 @@ std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene,
     return "{\"id\":" + std::to_string(id) +
            ",\"method\":\"display.set\",\"params\":{\"scene\":\"" +
            JsonEscape(scene) + "\",\"text\":\"" + JsonEscape(text) + "\"}}";
+}
+
+std::string BleProtocol::RpcDisplaySetPower(std::uint32_t id, bool enabled) {
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"display.set_power\",\"params\":{\"enabled\":" +
+           std::string(enabled ? "true" : "false") + "}}";
 }
 
 ByteVector BleProtocol::LegacyGetDeviceInfoPayload() {

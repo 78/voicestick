@@ -276,6 +276,10 @@ void ApplyConfigValue(AppConfig& config, const std::string& key, const std::stri
     if (key == "device_overlay_positions") {
         config.device_overlay_positions = ParseDeviceValueMap<OverlayPosition>(value, OverlayPositionFromName);
     }
+    if (key == "device_screen_off") {
+        const auto ids = ParseDeviceIdList(value);
+        config.device_screen_off_ids = std::set<std::string>(ids.begin(), ids.end());
+    }
     if (key == "output_target") config.default_output_profile.target = OutputTargetFromName(value);
     if (key == "text_transform") config.default_output_profile.transform = TextTransformFromName(value);
     if (key == "translation_target" && !value.empty()) config.default_output_profile.translation_target = value;
@@ -348,6 +352,10 @@ AppConfig AppConfig::Load() {
         }
         if (auto value = TomlString(table, "device_overlay_positions")) {
             config.device_overlay_positions = ParseDeviceValueMap<OverlayPosition>(*value, OverlayPositionFromName);
+        }
+        if (auto value = TomlString(table, "device_screen_off")) {
+            const auto ids = ParseDeviceIdList(*value);
+            config.device_screen_off_ids = std::set<std::string>(ids.begin(), ids.end());
         }
         if (auto value = TomlString(table, "output_target")) {
             config.default_output_profile.target = OutputTargetFromName(*value);
@@ -450,6 +458,14 @@ void AppConfig::Save() const {
         device_theme_colors, paired_device_ids, OverlayThemeColor::kWhite, OverlayThemeColorName)) << "\"\n";
     output << "device_overlay_positions = \"" << TomlEscape(FormatDeviceValueMap<OverlayPosition>(
         device_overlay_positions, paired_device_ids, OverlayPosition::kCenter, OverlayPositionName)) << "\"\n";
+    std::ostringstream screen_off;
+    bool first_screen_off = true;
+    for (const auto& id : device_screen_off_ids) {
+        if (!first_screen_off) screen_off << ",";
+        first_screen_off = false;
+        screen_off << id;
+    }
+    output << "device_screen_off = \"" << TomlEscape(screen_off.str()) << "\"\n";
     output << "auto_enter = " << (auto_enter ? "true" : "false") << "\n";
     output << "confirmation_countdown_ms = " << confirmation_countdown_ms << "\n";
     output << "debug_audio_cache = " << (debug_audio_cache ? "true" : "false") << "\n";
@@ -570,8 +586,14 @@ void AppConfig::RemovePairedDevice(const std::string& device_id) {
     device_theme_colors.erase(device_id);
     device_overlay_positions.erase(device_id);
     device_output_profiles.erase(device_id);
+    device_screen_off_ids.erase(BleProtocol::NormalizeDeviceId(device_id));
     firmware_update_reminded_versions.erase(device_id);
     Save();
+}
+
+bool AppConfig::IsDeviceScreenOff(const std::optional<std::string>& device_id) const {
+    if (!device_id.has_value() || device_id->empty()) return false;
+    return device_screen_off_ids.contains(BleProtocol::NormalizeDeviceId(*device_id));
 }
 
 OutputProfile AppConfig::OutputProfileForDevice(const std::optional<std::string>& device_id) const {

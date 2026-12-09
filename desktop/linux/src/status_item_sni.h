@@ -19,6 +19,7 @@ public:
         std::optional<DeviceBatteryStatus> battery;
         OverlayThemeColor theme = OverlayThemeColor::kWhite;
         OverlayPosition position = OverlayPosition::kCenter;
+        bool screen_off = false;
         OutputProfile output;
         DeviceFirmwareInfo firmware;
     };
@@ -50,6 +51,7 @@ public:
     std::function<void(int)> on_countdown;
     std::function<void(std::string, OverlayThemeColor)> on_theme;
     std::function<void(std::string, OverlayPosition)> on_position;
+    std::function<void(std::string, bool)> on_screen_off;
     std::function<void(std::string, TextTransform)> on_text_transform;
     std::function<void(std::string, std::string)> on_translation_language;
 

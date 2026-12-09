@@ -132,6 +132,10 @@ public:
         output_sequence.push_back(scene);
         sent_displays.push_back(SentDisplay{scene, text, device_id});
     }
+    std::vector<std::pair<std::optional<std::string>, bool>> display_power_calls;
+    void SetDisplayPower(bool enabled, const std::optional<std::string>& device_id) override {
+        display_power_calls.emplace_back(device_id, enabled);
+    }
     std::vector<std::string> confirmation_presses;
     void ConsumeConfirmationPress(const std::string& device_id) override {
         confirmation_presses.push_back(device_id);
@@ -1533,6 +1537,67 @@ void TestMotionInputAndBridgeProtocol() {
     assert(AppConfig::Load().authorized_motion_origins.empty());
 }
 
+void TestDisplayPowerControlAndScreenOffConfig() {
+    // BLE protocol: display.power_control requires output == "lcd"
+    const auto lcd_rpc = BleProtocol::ParseControlMessage(
+        R"({"id":1,"result":{"protocol_version":2,"hardware":"m5stack_stick_s3","firmware_version":"0.7.0",)"
+        R"("display":{"scenes":["idle","recording"],"output":"lcd","power_control":true}}})");
+    assert(lcd_rpc && lcd_rpc->rpc_response.device_info);
+    assert(lcd_rpc->rpc_response.device_info->SupportsDisplayPowerControl());
+
+    const auto rgb_rpc = BleProtocol::ParseControlMessage(
+        R"({"id":2,"result":{"protocol_version":2,"hardware":"voicestick_c3","firmware_version":"0.7.0",)"
+        R"("display":{"scenes":["idle"],"output":"rgb","power_control":true}}})");
+    assert(rgb_rpc && rgb_rpc->rpc_response.device_info);
+    assert(!rgb_rpc->rpc_response.device_info->SupportsDisplayPowerControl());
+
+    const auto set_off = BleProtocol::RpcDisplaySetPower(7, false);
+    assert(set_off == R"({"id":7,"method":"display.set_power","params":{"enabled":false}})");
+    const auto set_on = BleProtocol::RpcDisplaySetPower(8, true);
+    assert(set_on == R"({"id":8,"method":"display.set_power","params":{"enabled":true}})");
+
+    // AppConfig persistence and forget cleanup
+    AppConfig cfg = AppConfig::Defaults();
+    cfg.paired_device_ids = {"5A74", "6B85"};
+    cfg.device_screen_off_ids = {"5A74"};
+    cfg.Save();
+    AppConfig loaded = AppConfig::Load();
+    assert(loaded.IsDeviceScreenOff(std::optional<std::string>("5a74")));
+    assert(!loaded.IsDeviceScreenOff(std::optional<std::string>("6B85")));
+    loaded.RemovePairedDevice("5A74");
+    assert(!AppConfig::Load().IsDeviceScreenOff(std::optional<std::string>("5A74")));
+
+    // Coordinator applies screen-off on ready, updates on config change, restores scene on wake
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    AppConfig coord_cfg = AppConfig::Defaults();
+    coord_cfg.paired_device_ids = {"5A74", "6B85"};
+    coord_cfg.device_screen_off_ids = {"5A74"};
+    VoiceStickCoordinator coordinator(coord_cfg, std::move(ble),
+                                      std::make_unique<FakeAsrClient>(), &ui, &input);
+    coordinator.Start();
+
+    bool saw_5a74_off = false;
+    bool saw_6b85_on = false;
+    for (const auto& [dev, enabled] : ble_ptr->display_power_calls) {
+        if (dev == std::optional<std::string>("5A74") && !enabled) saw_5a74_off = true;
+        if (dev == std::optional<std::string>("6B85") && enabled) saw_6b85_on = true;
+    }
+    assert(saw_5a74_off);
+    assert(saw_6b85_on);
+
+    ble_ptr->display_power_calls.clear();
+    ble_ptr->sent_displays.clear();
+    coord_cfg.device_screen_off_ids.erase("5A74");
+    coordinator.UpdateConfig(coord_cfg);
+    assert(!ble_ptr->display_power_calls.empty());
+    assert(ble_ptr->display_power_calls.back().first == std::optional<std::string>("5A74"));
+    assert(ble_ptr->display_power_calls.back().second == true);
+    assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
+}
+
 } // namespace
 
 int main() {
@@ -1575,6 +1640,7 @@ int main() {
     TestCoordinatorSecondaryDoubleClickAndWraparound();
     TestCoordinatorBatteryAndFirmwareRequirementAndShortcuts();
     TestMotionInputAndBridgeProtocol();
+    TestDisplayPowerControlAndScreenOffConfig();
     std::filesystem::remove_all(directory);
     return 0;
 }

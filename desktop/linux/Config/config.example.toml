@@ -7,6 +7,8 @@ asr_hotwords = "小智,VoiceStick"
 paired_device_ids = ""
 device_theme_colors = ""
 device_overlay_positions = ""
+# Comma-separated device IDs to keep LCD screen off, e.g. "9298,C3D8"
+device_screen_off = ""
 auto_enter = true
 # Milliseconds to wait after recognition before auto-paste.
 # 0 pastes immediately, -1 waits for manual confirmation, up to 15000.

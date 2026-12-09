@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_config.h"
+#include "ble_protocol.h"
 #include "secondary_button_clicks.h"
 
 #include <gtk/gtk.h>
@@ -20,7 +21,7 @@ public:
 
     void SetThemeColor(OverlayThemeColor color);
     void SetPosition(OverlayPosition position);
-    void SetDeviceStatus(std::string device_id, std::optional<int> battery_percent);
+    void SetDeviceStatus(std::string device_id, std::optional<DeviceBatteryStatus> battery_status);
     void SetOutputMode(std::string mode_text);
     void ShowListening();
     void ShowPartial(const std::string& text);

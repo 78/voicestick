@@ -237,12 +237,41 @@ void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
         EnterReady("config_update_cancel");
     }
 
+    const auto previous_screen_off_ids = config_.device_screen_off_ids;
     const bool interaction_changed = config_.interaction_mode != config.interaction_mode;
     config_ = std::move(config);
     translator_ = LLMTranslationClient(config_);
+
+    std::set<std::string> changed_screen_off_ids;
+    std::set<std::string> turned_back_on_ids;
+    for (const auto& id : previous_screen_off_ids) {
+        if (!config_.device_screen_off_ids.contains(id)) {
+            changed_screen_off_ids.insert(id);
+            turned_back_on_ids.insert(id);
+        }
+    }
+    for (const auto& id : config_.device_screen_off_ids) {
+        if (!previous_screen_off_ids.contains(id)) {
+            changed_screen_off_ids.insert(id);
+        }
+    }
+    if (!changed_screen_off_ids.empty()) {
+        for (const auto& device_id : ble_->ConnectedReadyDeviceIds()) {
+            const auto normalized = BleProtocol::NormalizeDeviceId(device_id);
+            if (!changed_screen_off_ids.contains(normalized)) continue;
+            ble_->SetDisplayPower(!config_.device_screen_off_ids.contains(normalized), device_id);
+        }
+    }
     if (interaction_changed || was_recognizing) {
         for (const auto& device_id : ble_->ConnectedReadyDeviceIds()) {
             RestoreVoiceMode(device_id);
+        }
+    }
+    if (!turned_back_on_ids.empty()) {
+        for (const auto& device_id : ble_->ConnectedReadyDeviceIds()) {
+            const auto normalized = BleProtocol::NormalizeDeviceId(device_id);
+            if (!turned_back_on_ids.contains(normalized)) continue;
+            RestoreDisplayScene(device_id);
         }
     }
     debug_audio_recorder_ = DebugAudioRecorder(config_.debug_audio_cache, config_.debug_audio_directory);
@@ -294,6 +323,7 @@ void VoiceStickCoordinator::RemovePairedDevice(const std::string& device_id) {
     if (it == paired_device_ids_.end()) return;
     paired_device_ids_.erase(it);
     config_.paired_device_ids = paired_device_ids_;
+    config_.device_screen_off_ids.erase(BleProtocol::NormalizeDeviceId(device_id));
     secondary_clicks_.RemoveDevice(device_id);
     device_imu_caps_.erase(device_id);
     if (shake_device_id_ == device_id) StopShakeCancellation();
@@ -626,6 +656,7 @@ void VoiceStickCoordinator::HandleDeviceInfo(const DeviceInfoResult& info, const
     }
     ui_->SetDeviceInfo(DeviceInfo{device_id, info.hardware, info.firmware_version});
     UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, info.buttons,
+                             info.SupportsDisplayPowerControl(),
                              !info.SupportsProtocolV2(), device_id);
     RefreshConfirmationShortcuts();
     if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
@@ -635,12 +666,13 @@ void VoiceStickCoordinator::HandleLegacyDeviceInfo(const LegacyDeviceInfo& info,
     device_imu_caps_.erase(device_id);
     device_reported_uuids_.erase(device_id);
     ui_->SetDeviceInfo(DeviceInfo{device_id, info.hardware, info.firmware_version});
-    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, {}, true, device_id);
+    UpdateDeviceFirmwareInfo(info.hardware, info.firmware_version, {}, false, true, device_id);
     RefreshConfirmationShortcuts();
     if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
 void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std::string& device_id) {
+    ApplyDisplayPower(device_id);
     RestoreVoiceMode(device_id);
     RefreshConfirmationShortcuts();
     if (session_state_ == SessionState::kPausedConfirmation && active_device_id_ == device_id) {
@@ -649,10 +681,37 @@ void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std
     if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
+void VoiceStickCoordinator::ApplyDisplayPower(const std::optional<std::string>& device_id) {
+    std::vector<std::string> targets;
+    if (device_id.has_value()) {
+        targets.push_back(*device_id);
+    } else {
+        targets = ble_->ConnectedReadyDeviceIds();
+    }
+    for (const auto& id : targets) {
+        const bool screen_off = config_.IsDeviceScreenOff(id);
+        ble_->SetDisplayPower(!screen_off, id);
+    }
+}
+
+void VoiceStickCoordinator::RestoreDisplayScene(const std::string& device_id) {
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) {
+        return;
+    }
+    if ((session_state_ == SessionState::kPendingConfirmation ||
+         session_state_ == SessionState::kPausedConfirmation) &&
+        active_device_id_ == device_id) {
+        RefreshDeviceUiState(device_id);
+    } else {
+        SendDisplayState("ready", "", device_id);
+    }
+}
+
 void VoiceStickCoordinator::RestoreVoiceMode(const std::string& device_id) {
     if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) {
         return;
     }
+    ApplyDisplayPower(device_id);
     if ((session_state_ == SessionState::kPendingConfirmation ||
          session_state_ == SessionState::kPausedConfirmation) &&
         active_device_id_ == device_id) {
@@ -1699,6 +1758,7 @@ void VoiceStickCoordinator::FinishRecognitionCycle() {
 void VoiceStickCoordinator::UpdateDeviceFirmwareInfo(const std::string& hardware,
                                                      const std::string& firmware_version,
                                                      const std::vector<std::string>& buttons,
+                                                     bool supports_display_power_control,
                                                      bool requires_update,
                                                      const std::string& device_id) {
     std::string hardware_to_save;
@@ -1720,6 +1780,7 @@ void VoiceStickCoordinator::UpdateDeviceFirmwareInfo(const std::string& hardware
         }
         info.reported_on_connection = true;
         info.requires_input_firmware = requires_update;
+        info.supports_display_power_control = supports_display_power_control;
         info.error_message.clear();
         resolved_hardware = info.hardware;
     }

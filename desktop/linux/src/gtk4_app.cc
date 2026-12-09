@@ -76,6 +76,15 @@ int Gtk4App::Run(int argc, char** argv) {
             self->config_.device_overlay_positions[id] = position;
             self->PersistConfig();
         };
+        self->tray_.on_screen_off = [self](std::string id, bool screen_off) {
+            const auto normalized = BleProtocol::NormalizeDeviceId(id);
+            if (screen_off) {
+                self->config_.device_screen_off_ids.insert(normalized);
+            } else {
+                self->config_.device_screen_off_ids.erase(normalized);
+            }
+            self->PersistConfig();
+        };
         self->tray_.on_text_transform = [self](std::string id, TextTransform transform) {
             OutputProfile profile = self->config_.OutputProfileForDevice(id);
             profile.transform = transform;
@@ -351,7 +360,7 @@ void Gtk4App::ApplyOverlayStyle(const std::optional<std::string>& device_id) {
     if (it == overlays_.end()) return;
     OverlayThemeColor color = OverlayThemeColor::kWhite;
     OverlayPosition position = OverlayPosition::kCenter;
-    std::optional<int> battery_percent;
+    std::optional<DeviceBatteryStatus> battery_status;
     if (device_id) {
         if (auto color_it = config_.device_theme_colors.find(*device_id);
             color_it != config_.device_theme_colors.end()) {
@@ -363,12 +372,12 @@ void Gtk4App::ApplyOverlayStyle(const std::optional<std::string>& device_id) {
         }
         if (auto bat_it = battery_status_by_device_id_.find(*device_id);
             bat_it != battery_status_by_device_id_.end()) {
-            battery_percent = static_cast<int>(bat_it->second.percent);
+            battery_status = bat_it->second;
         }
     }
     it->second->SetThemeColor(color);
     it->second->SetPosition(position);
-    it->second->SetDeviceStatus(device_id.value_or(""), battery_percent);
+    it->second->SetDeviceStatus(device_id.value_or(""), battery_status);
     it->second->SetOutputMode(OutputModeLabelFor(device_id));
 }
 
@@ -464,6 +473,7 @@ void Gtk4App::RefreshTrayDevices() {
         if (auto it = config_.device_overlay_positions.find(id); it != config_.device_overlay_positions.end()) {
             row.position = it->second;
         }
+        row.screen_off = config_.IsDeviceScreenOff(id);
         row.output = config_.OutputProfileForDevice(id);
         if (auto it = firmware_info_.find(id); it != firmware_info_.end()) row.firmware = it->second;
         rows.push_back(row);
@@ -506,9 +516,7 @@ void Gtk4App::SetDeviceBatteryStatus(const std::string& device_id,
         }
         RefreshTrayDevices();
         if (auto it = overlays_.find(device_id); it != overlays_.end()) {
-            std::optional<int> pct;
-            if (status.has_value()) pct = static_cast<int>(status->percent);
-            it->second->SetDeviceStatus(device_id, pct);
+            it->second->SetDeviceStatus(device_id, status);
         }
     });
 }

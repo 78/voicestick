@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -93,6 +94,7 @@ struct AppConfig {
     std::map<std::string, OverlayPosition> device_overlay_positions;
     OutputProfile default_output_profile;
     std::map<std::string, OutputProfile> device_output_profiles;
+    std::set<std::string> device_screen_off_ids;
     bool auto_enter = true;
     static constexpr int kManualConfirmationCountdownMs = -1;
     int confirmation_countdown_ms = 1000;
@@ -118,6 +120,7 @@ struct AppConfig {
     std::string ActiveWebsocketUrl() const;
     OutputProfile OutputProfileForDevice(const std::optional<std::string>& device_id) const;
     OutputProfile ToggleDeviceTranslation(const std::string& device_id);
+    bool IsDeviceScreenOff(const std::optional<std::string>& device_id) const;
     void RecordFirmwareUpdateReminder(const std::string& device_id, const std::string& version);
     std::string RemindedFirmwareVersion(const std::string& device_id) const;
     void AddAuthorizedMotionOrigin(const std::string& origin);

@@ -265,6 +265,16 @@ struct StatusItemSni::Impl {
                 });
             }
 
+            if (device.connected && device.firmware.supports_display_power_control) {
+                add_child(device_menu, "check:" + dev_prefix + "screen_off", {
+                    .label = "Keep Screen Off",
+                    .action = "screen_off",
+                    .payload = device.id + ":" + (device.screen_off ? "0" : "1"),
+                    .toggle_type = "checkmark",
+                    .toggle_state = device.screen_off ? 1 : 0,
+                });
+            }
+
             add_child(device_menu, "sep:" + dev_prefix + "before_fw", {.separator = true});
             add_child(device_menu, "label:" + dev_prefix + "fw_version", {
                 .label = device.firmware.current_version.empty()
@@ -463,6 +473,10 @@ struct StatusItemSni::Impl {
             if (colon == std::string::npos) return;
             owner->on_text_transform(payload.substr(0, colon),
                                      TextTransformFromName(payload.substr(colon + 1)));
+        } else if (action == "screen_off" && owner->on_screen_off) {
+            const auto colon = payload.find(':');
+            if (colon == std::string::npos) return;
+            owner->on_screen_off(payload.substr(0, colon), payload.substr(colon + 1) == "1");
         } else if (action == "translation_language" && owner->on_translation_language) {
             const auto colon = payload.find(':');
             if (colon == std::string::npos) return;

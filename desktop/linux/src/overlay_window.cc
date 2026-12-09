@@ -35,12 +35,34 @@ std::string ThemeCssRgba(OverlayThemeColor color) {
     }
 }
 
-std::string FormatDeviceStatusText(const std::string& device_id, std::optional<int> battery_percent) {
+constexpr int kLowBatteryThreshold = 20;
+constexpr int kBatteryIconW = 16;
+constexpr int kBatteryIconH = 8;
+
+std::string FormatDeviceStatusText(const std::string& device_id) {
     if (device_id.empty()) return {};
-    if (battery_percent.has_value()) {
-        return "VS-" + device_id + " · " + std::to_string(*battery_percent) + "%";
-    }
     return "VS-" + device_id;
+}
+
+std::string FormatBatteryAccessibilityLabel(const DeviceBatteryStatus& status) {
+    const std::string base = "Battery " + std::to_string(status.percent) + " percent";
+    if (status.charging) {
+        return base + ", charging";
+    }
+    if (status.percent < kLowBatteryThreshold) {
+        return base + ", low";
+    }
+    return base;
+}
+
+void AppendRoundedRectPath(cairo_t* cr, double x, double y, double w, double h, double r) {
+    const double radius = std::min(r, std::min(w, h) / 2.0);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - radius, y + radius, radius, -M_PI / 2.0, 0.0);
+    cairo_arc(cr, x + w - radius, y + h - radius, radius, 0.0, M_PI / 2.0);
+    cairo_arc(cr, x + radius, y + h - radius, radius, M_PI / 2.0, M_PI);
+    cairo_arc(cr, x + radius, y + radius, radius, M_PI, 3.0 * M_PI / 2.0);
+    cairo_close_path(cr);
 }
 
 bool IsBlankText(std::string_view text) {
@@ -138,7 +160,9 @@ struct OverlayWindow::Impl {
     GtkWidget* canvas_box = nullptr;
     GtkWidget* card = nullptr;
     GtkWidget* header_box = nullptr;
+    GtkWidget* device_status_box = nullptr;
     GtkWidget* device_status_label = nullptr;
+    GtkWidget* battery_indicator = nullptr;
     GtkWidget* output_mode_label = nullptr;
     GtkWidget* body_box = nullptr;
     GtkWidget* indicator = nullptr;
@@ -158,7 +182,7 @@ struct OverlayWindow::Impl {
     OverlayThemeColor color = OverlayThemeColor::kWhite;
     OverlayPosition position = OverlayPosition::kCenter;
     std::string device_id;
-    std::optional<int> battery_percent;
+    std::optional<DeviceBatteryStatus> battery_status;
     std::string output_mode_text;
     std::string active_output_mode_text;
     std::string text;
@@ -224,7 +248,7 @@ struct OverlayWindow::Impl {
             scope + " .voicestick-overlay-card { background-color: " + bg + "; "
             "border-radius: 18px; border: 1px solid rgba(0,0,0,0.12); "
             "padding: 10px 24px 12px 24px; }\n" +
-            scope + " .voicestick-overlay-meta { font-size: 11px; color: rgba(0,0,0,0.38); }\n" +
+            scope + " .voicestick-overlay-meta { font-size: 11px; color: rgba(0,0,0,0.40); }\n" +
             scope + " .voicestick-overlay-text { font-size: 22px; color: rgba(0,0,0,0.78); }\n" +
             scope + " .voicestick-overlay-hint { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.44); }\n" +
             scope + " textview.voicestick-overlay-editor { font-size: 22px; color: rgba(0,0,0,0.82); "
@@ -249,9 +273,39 @@ struct OverlayWindow::Impl {
 
     void UpdateHeaderLabels() {
         if (!device_status_label || !output_mode_label) return;
-        const auto left_text = FormatDeviceStatusText(device_id, battery_percent);
+        const auto left_text = FormatDeviceStatusText(device_id);
         gtk_label_set_text(GTK_LABEL(device_status_label), left_text.c_str());
         gtk_widget_set_visible(device_status_label, !left_text.empty());
+        if (!left_text.empty()) {
+            gtk_accessible_update_property(
+                GTK_ACCESSIBLE(device_status_label),
+                GTK_ACCESSIBLE_PROPERTY_LABEL, left_text.c_str(),
+                -1);
+        } else {
+            gtk_accessible_reset_property(
+                GTK_ACCESSIBLE(device_status_label),
+                GTK_ACCESSIBLE_PROPERTY_LABEL);
+        }
+
+        const bool show_battery = !left_text.empty() && battery_status.has_value();
+        if (battery_indicator) {
+            gtk_widget_set_visible(battery_indicator, show_battery);
+            if (show_battery) {
+                const auto a11y_label = FormatBatteryAccessibilityLabel(*battery_status);
+                gtk_accessible_update_property(
+                    GTK_ACCESSIBLE(battery_indicator),
+                    GTK_ACCESSIBLE_PROPERTY_LABEL, a11y_label.c_str(),
+                    -1);
+                gtk_widget_queue_draw(battery_indicator);
+            } else {
+                gtk_accessible_reset_property(
+                    GTK_ACCESSIBLE(battery_indicator),
+                    GTK_ACCESSIBLE_PROPERTY_LABEL);
+            }
+        }
+        if (device_status_box) {
+            gtk_widget_set_visible(device_status_box, !left_text.empty());
+        }
 
         gtk_label_set_text(GTK_LABEL(output_mode_label), active_output_mode_text.c_str());
         gtk_widget_set_visible(output_mode_label, !active_output_mode_text.empty());
@@ -259,6 +313,71 @@ struct OverlayWindow::Impl {
         if (header_box) {
             gtk_widget_set_visible(header_box, !left_text.empty() || !active_output_mode_text.empty());
         }
+    }
+
+    void DrawBatteryIndicator(cairo_t* cr, int width, int height) const {
+        if (!battery_status.has_value()) return;
+        const auto& status = *battery_status;
+        const bool is_low = !status.charging && status.percent < kLowBatteryThreshold;
+
+        const double main_r = is_low ? 0.90 : 0.0;
+        const double main_g = is_low ? 0.18 : 0.0;
+        const double main_b = is_low ? 0.16 : 0.0;
+        const double main_a = is_low ? 0.92 : 0.40;
+        const double track_a = is_low ? 0.24 : 0.18;
+
+        const double dx = (width - static_cast<double>(kBatteryIconW)) / 2.0;
+        const double dy = (height - static_cast<double>(kBatteryIconH)) / 2.0;
+
+        cairo_save(cr);
+        cairo_translate(cr, dx, dy);
+        cairo_push_group(cr);
+
+        // Positive terminal cap
+        AppendRoundedRectPath(cr, 14.7, 2.5, 1.3, 3.0, 0.65);
+        cairo_set_source_rgba(cr, main_r, main_g, main_b, main_a);
+        cairo_fill(cr);
+
+        if (status.charging) {
+            // Solid battery body with crisp cutout lightning bolt
+            AppendRoundedRectPath(cr, 0.0, 0.0, 14.0, 8.0, 2.0);
+            cairo_set_source_rgba(cr, main_r, main_g, main_b, main_a);
+            cairo_fill(cr);
+
+            cairo_save(cr);
+            cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+            cairo_new_sub_path(cr);
+            cairo_move_to(cr, 7.8, 1.0);
+            cairo_line_to(cr, 5.0, 4.15);
+            cairo_line_to(cr, 6.85, 4.15);
+            cairo_line_to(cr, 6.2, 7.0);
+            cairo_line_to(cr, 9.0, 3.85);
+            cairo_line_to(cr, 7.15, 3.85);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            cairo_restore(cr);
+        } else {
+            // Solid translucent track + solid proportional fill clipped inside
+            AppendRoundedRectPath(cr, 0.0, 0.0, 14.0, 8.0, 2.0);
+            cairo_set_source_rgba(cr, main_r, main_g, main_b, track_a);
+            cairo_fill(cr);
+
+            const int clamped_percent = std::clamp<int>(status.percent, 0, 100);
+            if (clamped_percent > 0) {
+                cairo_save(cr);
+                AppendRoundedRectPath(cr, 0.0, 0.0, 14.0, 8.0, 2.0);
+                cairo_clip(cr);
+                const double fill_w = std::max(2.0, 14.0 * static_cast<double>(clamped_percent) / 100.0);
+                cairo_rectangle(cr, 0.0, 0.0, fill_w, 8.0);
+                cairo_set_source_rgba(cr, main_r, main_g, main_b, main_a);
+                cairo_fill(cr);
+                cairo_restore(cr);
+            }
+        }
+
+        cairo_pop_group_to_source(cr);
+        cairo_paint(cr);
+        cairo_restore(cr);
     }
 
     void UpdateConfirmButtons() {
@@ -406,18 +525,37 @@ struct OverlayWindow::Impl {
         gtk_widget_set_vexpand(card, TRUE);
 
         header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        device_status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+        gtk_widget_set_hexpand(device_status_box, TRUE);
+        gtk_widget_set_halign(device_status_box, GTK_ALIGN_START);
+        gtk_widget_set_valign(device_status_box, GTK_ALIGN_CENTER);
+
         device_status_label = gtk_label_new("");
         gtk_label_set_xalign(GTK_LABEL(device_status_label), 0.0f);
         gtk_label_set_ellipsize(GTK_LABEL(device_status_label), PANGO_ELLIPSIZE_END);
-        gtk_widget_set_hexpand(device_status_label, TRUE);
         gtk_widget_add_css_class(device_status_label, "voicestick-overlay-meta");
+
+        battery_indicator = gtk_drawing_area_new();
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(battery_indicator), kBatteryIconW);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(battery_indicator), kBatteryIconH);
+        gtk_widget_set_valign(battery_indicator, GTK_ALIGN_CENTER);
+        gtk_widget_set_visible(battery_indicator, FALSE);
+        gtk_drawing_area_set_draw_func(
+            GTK_DRAWING_AREA(battery_indicator),
+            [](GtkDrawingArea*, cairo_t* cr, int w, int h, gpointer data) {
+                static_cast<Impl*>(data)->DrawBatteryIndicator(cr, w, h);
+            },
+            this, nullptr);
+
+        gtk_box_append(GTK_BOX(device_status_box), device_status_label);
+        gtk_box_append(GTK_BOX(device_status_box), battery_indicator);
 
         output_mode_label = gtk_label_new("");
         gtk_label_set_xalign(GTK_LABEL(output_mode_label), 1.0f);
         gtk_label_set_ellipsize(GTK_LABEL(output_mode_label), PANGO_ELLIPSIZE_END);
         gtk_widget_add_css_class(output_mode_label, "voicestick-overlay-meta");
 
-        gtk_box_append(GTK_BOX(header_box), device_status_label);
+        gtk_box_append(GTK_BOX(header_box), device_status_box);
         gtk_box_append(GTK_BOX(header_box), output_mode_label);
         gtk_box_append(GTK_BOX(card), header_box);
 
@@ -693,7 +831,7 @@ struct OverlayWindow::Impl {
                 MeasurePangoText(value, wrap_w, text_w, text_h);
             }
             const int hint_h = hint.empty() ? 0 : 22;
-            const int header_h = (!FormatDeviceStatusText(device_id, battery_percent).empty() ||
+            const int header_h = (!FormatDeviceStatusText(device_id).empty() ||
                                   !active_output_mode_text.empty())
                                      ? 18
                                      : 0;
@@ -1105,10 +1243,10 @@ void OverlayWindow::SetPosition(OverlayPosition position) {
     }
 }
 
-void OverlayWindow::SetDeviceStatus(std::string device_id, std::optional<int> battery_percent) {
-    if (impl_->device_id == device_id && impl_->battery_percent == battery_percent) return;
+void OverlayWindow::SetDeviceStatus(std::string device_id, std::optional<DeviceBatteryStatus> battery_status) {
+    if (impl_->device_id == device_id && impl_->battery_status == battery_status) return;
     impl_->device_id = std::move(device_id);
-    impl_->battery_percent = battery_percent;
+    impl_->battery_status = battery_status;
     impl_->UpdateHeaderLabels();
 }
 

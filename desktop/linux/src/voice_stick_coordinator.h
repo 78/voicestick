@@ -57,6 +57,10 @@ public:
     virtual void SetDisplay(const std::string& scene,
                             const std::string& text,
                             const std::optional<std::string>& device_id) = 0;
+    virtual void SetDisplayPower(bool enabled, const std::optional<std::string>& device_id) {
+        (void)enabled;
+        (void)device_id;
+    }
     virtual void ConsumeConfirmationPress(const std::string& device_id) = 0;
     virtual void StartAudioIn(const std::string& device_id, InteractionMode mode) = 0;
     virtual void StopAudioIn(const std::string& device_id) = 0;
@@ -328,6 +332,8 @@ private:
     void HandleDeviceInfo(const DeviceInfoResult& info, const std::string& device_id);
     void HandleLegacyDeviceInfo(const LegacyDeviceInfo& info, const std::string& device_id);
     void HandleDeviceReady(const DeviceInfoResult& info, const std::string& device_id);
+    void ApplyDisplayPower(const std::optional<std::string>& device_id = std::nullopt);
+    void RestoreDisplayScene(const std::string& device_id);
     void RestoreVoiceMode(const std::string& device_id);
     bool CanUseDeviceInput(const std::string& device_id);
     void HandleButtonEvent(const std::string& device_id, const std::string& button,
@@ -401,6 +407,7 @@ private:
     void UpdateDeviceFirmwareInfo(const std::string& hardware,
                                   const std::string& firmware_version,
                                   const std::vector<std::string>& buttons,
+                                  bool supports_display_power_control,
                                   bool requires_update,
                                   const std::string& device_id);
     void CheckFirmwareUpdatesIfNeeded(bool force, bool show_errors);
