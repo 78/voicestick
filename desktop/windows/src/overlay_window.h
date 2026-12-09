@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_config.h"
+#include "ble_protocol.h"
 
 #include <Windows.h>
 
@@ -38,8 +39,10 @@ public:
     void Hide(std::function<void()> on_hidden = {});
     void SetThemeColor(OverlayThemeColor color);
     void SetPosition(OverlayPosition position);
+    void SetDeviceStatus(const std::string& device_id, std::optional<DeviceBatteryStatus> battery_status);
 
     HWND hwnd() const { return hwnd_; }
+    const std::string& device_id() const { return device_id_; }
     void OnTimer(UINT_PTR timer_id);
     void OnPaint();
     void OnDpiChanged(UINT new_dpi, const RECT* suggested_rect);
@@ -62,6 +65,7 @@ private:
     float DpF(int px) const;
     void PaintShadow(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds);
     void PaintText(void* bits, int width, int height);
+    void PaintDeviceStatus(Gdiplus::Graphics& graphics, int width) const;
     void PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size);
 
     bool CreateConfirmationControls();
@@ -96,6 +100,9 @@ private:
     Mode mode_ = Mode::kHidden;
     std::wstring text_;
     std::wstring output_mode_;
+    std::string device_id_;
+    std::wstring device_label_;
+    std::optional<DeviceBatteryStatus> battery_status_;
     int body_text_height_ = 0;
     int draft_requested_height_ = 0;
     int max_content_height_ = 0;
@@ -145,8 +152,8 @@ private:
     static constexpr BYTE kInkRgb = 0;
     static constexpr BYTE kTextAlpha = 173;
     static constexpr BYTE kOutputModeAlpha = 92;
-    static constexpr BYTE kIndicatorAlpha = 87;
-    static constexpr BYTE kIndicatorTrackAlpha = 45;
+    // About 34% visible contrast after the layered window applies kBackgroundAlpha.
+    static constexpr BYTE kIndicatorAlpha = 92;
     static constexpr int kShadowPadding = 12;
     static constexpr int kShadowBlur = 11;
     static constexpr int kShadowYOffset = 2;

@@ -281,6 +281,9 @@ void Win32App::SetConnectedDevices(const std::vector<ConnectedDevice>& devices) 
                 return device.id == entry.first;
             });
         });
+        if (overlay_ && !battery_status_by_device_id_.contains(overlay_->device_id())) {
+            overlay_->SetDeviceStatus(overlay_->device_id(), std::nullopt);
+        }
         if (pair_device_dialog_) pair_device_dialog_->SetConnectedDevices(devices);
         RebuildTooltip();
     });
@@ -319,6 +322,9 @@ void Win32App::SetDeviceBatteryStatus(const std::string& device_id, const Device
         if (const auto previous = battery_status_by_device_id_.find(device_id);
             previous != battery_status_by_device_id_.end() && previous->second == status) return;
         battery_status_by_device_id_[device_id] = status;
+        if (overlay_ && overlay_->device_id() == device_id) {
+            overlay_->SetDeviceStatus(device_id, status);
+        }
         RebuildTooltip();
     });
 }
@@ -528,14 +534,14 @@ void Win32App::ShowListening(const OutputProfile& profile, const std::optional<s
         if (profile.target == OutputTarget::kFocusedApp) {
             input_injector_.CaptureForegroundTarget();
         }
-        ApplyOverlayStyle(device_id);
+        PrepareOverlayForDevice(device_id);
         if (overlay_) overlay_->ShowListening(OverlayOutputMode(profile));
     });
 }
 
 void Win32App::ShowPartial(const std::string& text, const std::optional<std::string>& device_id) {
     DispatchToUi([this, text, device_id] {
-        ApplyOverlayStyle(device_id);
+        PrepareOverlayForDevice(device_id);
         if (overlay_) overlay_->ShowPartial(text, OverlayOutputMode(config_.OutputProfileForDevice(device_id)));
     });
 }
@@ -544,14 +550,14 @@ void Win32App::ShowFinalCountdown(const std::string& text,
                                   const std::optional<std::string>& device_id,
                                   int duration_ms, std::function<void()> on_complete) {
     DispatchToUi([this, text, device_id, duration_ms, on_complete = std::move(on_complete)]() mutable {
-        ApplyOverlayStyle(device_id);
+        PrepareOverlayForDevice(device_id);
         if (overlay_) overlay_->ShowFinalCountdown(text, duration_ms, std::move(on_complete));
     });
 }
 
 void Win32App::ShowPausedFinal(const std::string& text, const std::optional<std::string>& device_id) {
     DispatchToUi([this, text, device_id] {
-        ApplyOverlayStyle(device_id);
+        PrepareOverlayForDevice(device_id);
         const auto info = device_id ? device_info_map_.find(*device_id) : device_info_map_.end();
         const std::string hardware = info != device_info_map_.end() ? info->second.hardware : "";
         const bool stick_s3 = hardware == "stick_s3" || hardware == "sticks3" || hardware == "m5stack_stick_s3";
@@ -587,7 +593,7 @@ void Win32App::ShowError(const std::string& text,
                          const std::optional<std::string>& device_id,
                          std::function<void()> on_complete) {
     DispatchToUi([this, text, device_id, on_complete = std::move(on_complete)]() mutable {
-        ApplyOverlayStyle(device_id);
+        PrepareOverlayForDevice(device_id);
         if (overlay_) overlay_->ShowError(text, std::move(on_complete));
     });
 }
@@ -1165,6 +1171,17 @@ void Win32App::SaveDeviceOutputProfile(const std::string& device_id, OutputProfi
         LogLine(std::string("Output profile save failed: ") + error.what());
         SetStatus("Output save failed");
     }
+}
+
+void Win32App::PrepareOverlayForDevice(const std::optional<std::string>& device_id) {
+    if (!overlay_) return;
+    std::optional<DeviceBatteryStatus> battery_status;
+    if (device_id) {
+        const auto battery = battery_status_by_device_id_.find(*device_id);
+        if (battery != battery_status_by_device_id_.end()) battery_status = battery->second;
+    }
+    overlay_->SetDeviceStatus(device_id.value_or(""), battery_status);
+    ApplyOverlayStyle(device_id);
 }
 
 void Win32App::ApplyOverlayStyle(const std::optional<std::string>& device_id) {

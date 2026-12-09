@@ -38,6 +38,14 @@ constexpr wchar_t kCancelSideTitle[] = L"Cancel [Side]";
 constexpr int kConfirmationMargin = 24;
 constexpr int kConfirmationButtonGap = 10;
 constexpr COLORREF kConfirmationTextColor = RGB(32, 32, 32);
+constexpr int kDeviceStatusInset = 14;
+constexpr int kDeviceStatusTop = 8;
+constexpr int kDeviceStatusHeight = 16;
+constexpr int kDeviceStatusFontSize = 10;
+constexpr int kBatteryIconWidth = 16;
+constexpr int kBatteryIconHeight = 8;
+constexpr int kBatteryIconGap = 5;
+constexpr unsigned int kLowBatteryThreshold = 20;
 
 void SetDraftTextColor(HWND edit, WPARAM scope) {
     CHARFORMATW format{};
@@ -111,6 +119,45 @@ void AddRoundedRect(Gdiplus::GraphicsPath& path, Gdiplus::RectF rect, float radi
                 diameter, diameter, 0.0f, 90.0f);
     path.AddArc(rect.X, rect.GetBottom() - diameter, diameter, diameter, 90.0f, 90.0f);
     path.CloseFigure();
+}
+
+void PaintBatteryIcon(Gdiplus::Graphics& graphics, float x, float y, float scale,
+                      const DeviceBatteryStatus& status) {
+    const bool low = !status.charging && status.percent < kLowBatteryThreshold;
+    const Gdiplus::SolidBrush ink(low ? Gdiplus::Color(235, 230, 46, 41)
+                                     : Gdiplus::Color(102, 0, 0, 0));
+    const auto state = graphics.Save();
+    graphics.TranslateTransform(x, y);
+    graphics.ScaleTransform(scale, scale);
+
+    Gdiplus::GraphicsPath terminal;
+    AddRoundedRect(terminal, {14.7f, 2.5f, 1.3f, 3.0f}, 0.65f);
+    graphics.FillPath(&ink, &terminal);
+
+    constexpr float body_width = 14.0f;
+    Gdiplus::GraphicsPath body(Gdiplus::FillModeAlternate);
+    AddRoundedRect(body, {0.0f, 0.0f, body_width, kBatteryIconHeight}, 2.0f);
+    if (status.charging) {
+        // A second contour in the path cuts the bolt out of the solid body.
+        const Gdiplus::PointF bolt[] = {
+            {7.8f, 1.0f}, {5.0f, 4.15f}, {6.85f, 4.15f},
+            {6.2f, 7.0f}, {9.0f, 3.85f}, {7.15f, 3.85f},
+        };
+        body.StartFigure();
+        body.AddPolygon(bolt, static_cast<INT>(std::size(bolt)));
+        graphics.FillPath(&ink, &body);
+    } else {
+        const Gdiplus::SolidBrush track(low ? Gdiplus::Color(61, 230, 46, 41)
+                                           : Gdiplus::Color(46, 0, 0, 0));
+        graphics.FillPath(&track, &body);
+        if (status.percent > 0) {
+            const float fill_width = std::max(2.0f, body_width * std::min(status.percent, 100u) / 100.0f);
+            graphics.SetClip(Gdiplus::RectF(0.0f, 0.0f, fill_width, kBatteryIconHeight),
+                             Gdiplus::CombineModeIntersect);
+            graphics.FillPath(&ink, &body);
+        }
+    }
+    graphics.Restore(state);
 }
 
 IDWriteFactory* SharedDwriteFactory() {
@@ -599,7 +646,6 @@ void OverlayWindow::UpdateShadow(int x, int y, int width, int height) {
     {
         Gdiplus::Graphics graphics(frame_dc_);
         graphics.SetPageUnit(Gdiplus::UnitPixel);
-        graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         const float inset = static_cast<float>(padding) + 0.5f;
@@ -696,6 +742,25 @@ void OverlayWindow::SetPosition(OverlayPosition position) {
     if (mode_ != Mode::kHidden) Reposition();
 }
 
+void OverlayWindow::SetDeviceStatus(const std::string& device_id,
+                                    std::optional<DeviceBatteryStatus> battery_status) {
+    if (device_id_ == device_id && battery_status_ == battery_status) return;
+    if (device_id_ != device_id) {
+        device_id_ = device_id;
+        device_label_ = device_id_.empty() ? L"" : L"VS-" + Utf16FromUtf8(device_id_);
+    }
+    battery_status_ = battery_status;
+    auto title = device_label_;
+    if (!title.empty() && battery_status_) {
+        title += L", Battery " + std::to_wstring(battery_status_->percent) + L" percent";
+        if (battery_status_->charging) title += L", charging";
+        else if (battery_status_->percent < kLowBatteryThreshold) title += L", low";
+    }
+    SetWindowTextW(hwnd_, title.c_str());
+    InvalidateStaticLayer();
+    if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void OverlayWindow::Hide(std::function<void()> on_hidden) {
     KillTimer(hwnd_, kAutoHideTimerId);
     KillTimer(hwnd_, kAnimationTimerId);
@@ -738,11 +803,13 @@ void OverlayWindow::OnPaint() {
         SetDCBrushColor(dc, BackgroundColor());
         FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         Gdiplus::Graphics graphics(dc);
+        graphics.SetPageUnit(Gdiplus::UnitPixel);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         const int indicator = Dp(kIndicatorSize);
         RECT client{};
         GetClientRect(hwnd_, &client);
         const int body_height = client.bottom - Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
+        PaintDeviceStatus(graphics, client.right);
         PaintIndicator(graphics, Dp(kHorizontalPadding), (body_height - indicator) / 2, indicator);
     } else {
         PaintPreview(dc);
@@ -999,6 +1066,12 @@ void OverlayWindow::BuildStaticLayer(int width, int height) {
                         (static_cast<DWORD>(GetGValue(color)) << 8) | GetBValue(color);
     std::fill_n(static_cast<DWORD*>(frame_bits_), byte_count / sizeof(DWORD), pixel);
     PaintText(frame_bits_, width, height);
+    {
+        Gdiplus::Graphics graphics(frame_dc_);
+        graphics.SetPageUnit(Gdiplus::UnitPixel);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        PaintDeviceStatus(graphics, width);
+    }
     std::memcpy(static_layer_bits_.data(), frame_bits_, byte_count);
     static_layer_dirty_ = false;
 }
@@ -1059,7 +1132,8 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
         }
     }
 
-    const float block_y = std::max(0.0f, (static_cast<float>(height) - text_metrics.height) / 2.0f);
+    const float top = device_label_.empty() ? 0.0f : DpF(kVerticalPadding);
+    const float block_y = std::max(top, (static_cast<float>(height) - text_metrics.height) / 2.0f);
     auto render_target = CreateBitmapRenderTarget(bits, width, height);
     if (!render_target.target || !render_target.bitmap) return;
     const D2D1_RECT_F text_clip = D2D1::RectF(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
@@ -1094,7 +1168,42 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
     }
 }
 
+void OverlayWindow::PaintDeviceStatus(Gdiplus::Graphics& graphics, int width) const {
+    if (device_label_.empty()) return;
+
+    const float inset = DpF(kDeviceStatusInset);
+    const float top = DpF(kDeviceStatusTop);
+    const float height = DpF(kDeviceStatusHeight);
+    const float icon_width = DpF(kBatteryIconWidth);
+    const float gap = DpF(kBatteryIconGap);
+    const float reserved = battery_status_ ? icon_width + gap : 0.0f;
+    const float available = width - 2.0f * inset - reserved;
+    if (available <= 0.0f) return;
+
+    const Gdiplus::Font font(kOverlayFontFamily, DpF(kDeviceStatusFontSize),
+                             Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    Gdiplus::RectF measured;
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    graphics.MeasureString(device_label_.c_str(), -1, &font, Gdiplus::PointF{}, &format, &measured);
+    const Gdiplus::RectF label(inset, top, available, height);
+    const Gdiplus::SolidBrush ink(Gdiplus::Color(102, 0, 0, 0));
+    graphics.DrawString(device_label_.c_str(), -1, &font, label, &format, &ink);
+
+    if (battery_status_) {
+        const float scale = icon_width / kBatteryIconWidth;
+        const float x = inset + std::min(std::ceil(measured.Width), available) + gap;
+        const float y = top + (height - kBatteryIconHeight * scale) / 2.0f;
+        PaintBatteryIcon(graphics, x, y, scale, *battery_status_);
+    }
+}
+
 void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size) {
+    // Blend the indicator in sRGB channel values to match the other desktop overlays.
+    graphics.SetCompositingQuality(Gdiplus::CompositingQualityAssumeLinear);
     const int cx = x + size / 2;
     const int cy = y + size / 2;
 
@@ -1103,20 +1212,23 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
         const int spacing = Dp(5);
         const int num_bars = 3;
         const int total_w = num_bars * bar_width + (num_bars - 1) * spacing;
-        int start_x = cx - total_w / 2;
+        const float radius = bar_width / 2.0f;
+        const float start_x = cx - total_w / 2.0f + radius;
         const double elapsed = static_cast<double>(GetTickCount64() % 100000) / 1000.0;
 
-        Gdiplus::SolidBrush bar_brush(Gdiplus::Color(kIndicatorAlpha, kInkRgb, kInkRgb, kInkRgb));
+        Gdiplus::Pen bar_pen(Gdiplus::Color(kIndicatorAlpha, kInkRgb, kInkRgb, kInkRgb),
+                            static_cast<float>(bar_width));
+        bar_pen.SetStartCap(Gdiplus::LineCapRound);
+        bar_pen.SetEndCap(Gdiplus::LineCapRound);
         for (int i = 0; i < num_bars; ++i) {
             const double phase = elapsed * 5.5 + i * 0.85;
             const int bar_h = Dp(9) + static_cast<int>(Dp(10) * (0.5 + 0.5 * std::sin(phase)));
-            int bx = start_x + i * (bar_width + spacing);
-            int by = cy - bar_h / 2;
-            graphics.FillRectangle(&bar_brush, bx, by, bar_width, bar_h);
+            const float bar_x = start_x + i * (bar_width + spacing);
+            const float half_stroke_length = bar_h / 2.0f - radius;
+            graphics.DrawLine(&bar_pen, bar_x, cy - half_stroke_length,
+                              bar_x, cy + half_stroke_length);
         }
     } else if (mode_ == Mode::kCountdown || mode_ == Mode::kPaused) {
-        Gdiplus::Pen track_pen(Gdiplus::Color(kIndicatorTrackAlpha, kInkRgb,
-                                              kInkRgb, kInkRgb), DpF(3));
         Gdiplus::Pen ring_pen(Gdiplus::Color(kIndicatorAlpha, kInkRgb, kInkRgb, kInkRgb), DpF(3));
         ring_pen.SetStartCap(Gdiplus::LineCapRound);
         ring_pen.SetEndCap(Gdiplus::LineCapRound);
@@ -1125,8 +1237,6 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
                                  static_cast<Gdiplus::REAL>(y + inset),
                                  static_cast<Gdiplus::REAL>(size - inset * 2),
                                  static_cast<Gdiplus::REAL>(size - inset * 2));
-        graphics.DrawEllipse(&track_pen, ring_rect);
-
         const ULONGLONG elapsed_ms = countdown_started_at_ms_ == 0
             ? 0
             : GetTickCount64() - countdown_started_at_ms_;

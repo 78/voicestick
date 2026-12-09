@@ -73,6 +73,7 @@ private:
     void SaveDeviceThemeColor(const std::string& device_id, OverlayThemeColor color);
     void SaveDeviceOverlayPosition(const std::string& device_id, OverlayPosition position);
     void SaveDeviceOutputProfile(const std::string& device_id, OutputProfile profile);
+    void PrepareOverlayForDevice(const std::optional<std::string>& device_id);
     void ApplyOverlayStyle(const std::optional<std::string>& device_id);
     void StartFirmwareUpdate(const std::string& device_id, std::string_view expected_version);
     void CheckDeviceFirmwareUpdates(std::string device_id);
