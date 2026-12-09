@@ -7,6 +7,7 @@
 #include "firmware_manifest.h"
 #include "llm_translation_client.h"
 #include "ogg_opus_muxer.h"
+#include "../../shared/secondary_button_clicks.h"
 #include "../../shared/shake_detector.h"
 
 #include <atomic>
@@ -193,6 +194,9 @@ public:
                                   std::function<void(FirmwareUpdateProgress)> progress,
                                   std::function<void(bool, std::string)> completion);
     void CancelFirmwareUpdate();
+    void SetUiTimerScheduler(SecondaryButtonClicks::Scheduler scheduler);
+
+    std::function<void(const std::string&)> on_toggle_translation_mode;
 
 private:
     enum class PendingPasteKind {
@@ -260,6 +264,7 @@ private:
     void HandleDeviceReady(const DeviceInfoResult& info, const std::string& device_id);
     void RestoreVoiceMode(const std::string& device_id);
     bool CanUseDeviceInput(const std::string& device_id);
+    bool CanDoubleClickSecondary(const std::string& device_id);
     void HandleButtonEvent(const std::string& device_id, const std::string& button,
                            bool is_down, std::uint32_t timestamp_ms);
     void HandleSecondaryButtonClick(const std::string& device_id);
@@ -377,7 +382,8 @@ private:
     std::optional<std::string> last_recoverable_text_;
     std::optional<std::string> last_recoverable_device_id_;
     std::vector<std::string> paired_device_ids_;
-    std::map<std::string, std::uint64_t> secondary_down_ms_;
+    std::map<std::string, std::uint32_t> secondary_down_ms_;
+    SecondaryButtonClicks secondary_clicks_;
     std::map<std::string, std::uint32_t> active_capture_utterance_;
     std::uint32_t next_utterance_id_ = 1;
     std::map<std::string, DeviceImuCapabilities> device_imu_caps_;

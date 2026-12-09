@@ -937,6 +937,60 @@ void TestCoordinatorSecondaryCancelsFinalizing() {
     assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
 }
 
+void TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle() {
+    auto config = AppConfig::Defaults();
+    config.send_confirmation_ms = 0;
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    std::function<void()> pending_timer;
+    std::vector<std::string> toggled_devices;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.SetUiTimerScheduler([&](std::chrono::milliseconds delay, std::function<void()> action) {
+        assert(delay == std::chrono::milliseconds(180));
+        pending_timer = std::move(action);
+    });
+    coordinator.on_toggle_translation_mode = [&](const std::string& device_id) {
+        toggled_devices.push_back(device_id);
+    };
+    coordinator.Start();
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 2, 600));
+    asr_ptr->on_final({"recoverable text", true});
+    assert(input.pasted_text == "recoverable text");
+
+    const auto tap = [&](std::uint32_t time) {
+        ble_ptr->on_button_event("5A74", "secondary", true, time);
+        ble_ptr->on_button_event("5A74", "secondary", false, time + 50);
+    };
+    tap(1000);
+    assert(pending_timer && toggled_devices.empty() && ui.paused_finals.empty());
+    tap(1100);
+    assert(toggled_devices == std::vector<std::string>{"5A74"});
+    std::exchange(pending_timer, {})();
+    assert(ui.paused_finals.empty());
+
+    tap(2000);
+    assert(pending_timer && ui.paused_finals.empty());
+    std::exchange(pending_timer, {})();
+    assert(ui.paused_finals == std::vector<std::string>{"recoverable text"});
+    tap(2250);
+    assert(!pending_timer && ui.statuses.back() == "Ready" && toggled_devices.size() == 1);
+
+    tap(3000);
+    auto invalidated_timer = std::exchange(pending_timer, {});
+    ble_ptr->on_input_gap("5A74");
+    tap(3100);
+    invalidated_timer();
+    assert(pending_timer && ui.paused_finals.size() == 1 && toggled_devices.size() == 1);
+}
+
 void TestCoordinatorAcceptsAudioFramesUntilEnd() {
     auto ble = std::make_unique<FakeBleCentral>();
     auto* ble_ptr = ble.get();
@@ -1398,6 +1452,7 @@ int main() {
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
     TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
+    TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
     TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();
     TestRapidTapControlQueue();

@@ -38,10 +38,12 @@ constexpr wchar_t kCancelSideTitle[] = L"Cancel [Side]";
 constexpr int kConfirmationMargin = 24;
 constexpr int kConfirmationButtonGap = 10;
 constexpr COLORREF kConfirmationTextColor = RGB(32, 32, 32);
-constexpr int kDeviceStatusInset = 14;
-constexpr int kDeviceStatusTop = 8;
-constexpr int kDeviceStatusHeight = 16;
-constexpr int kDeviceStatusFontSize = 10;
+constexpr int kStatusInset = 14;
+constexpr int kStatusTop = 8;
+constexpr int kStatusHeight = 16;
+constexpr int kStatusFontSize = 10;
+constexpr int kStatusGap = 8;
+const Gdiplus::Color kIndicatorColor(92, 0, 0, 0);
 constexpr int kBatteryIconWidth = 16;
 constexpr int kBatteryIconHeight = 8;
 constexpr int kBatteryIconGap = 5;
@@ -124,8 +126,7 @@ void AddRoundedRect(Gdiplus::GraphicsPath& path, Gdiplus::RectF rect, float radi
 void PaintBatteryIcon(Gdiplus::Graphics& graphics, float x, float y, float scale,
                       const DeviceBatteryStatus& status) {
     const bool low = !status.charging && status.percent < kLowBatteryThreshold;
-    const Gdiplus::SolidBrush ink(low ? Gdiplus::Color(235, 230, 46, 41)
-                                     : Gdiplus::Color(102, 0, 0, 0));
+    const Gdiplus::SolidBrush ink(low ? Gdiplus::Color(235, 230, 46, 41) : kIndicatorColor);
     const auto state = graphics.Save();
     graphics.TranslateTransform(x, y);
     graphics.ScaleTransform(scale, scale);
@@ -149,13 +150,16 @@ void PaintBatteryIcon(Gdiplus::Graphics& graphics, float x, float y, float scale
     } else {
         const Gdiplus::SolidBrush track(low ? Gdiplus::Color(61, 230, 46, 41)
                                            : Gdiplus::Color(46, 0, 0, 0));
-        graphics.FillPath(&track, &body);
         if (status.percent > 0) {
             const float fill_width = std::max(2.0f, body_width * std::min(status.percent, 100u) / 100.0f);
-            graphics.SetClip(Gdiplus::RectF(0.0f, 0.0f, fill_width, kBatteryIconHeight),
-                             Gdiplus::CombineModeIntersect);
+            const Gdiplus::RectF fill_bounds(0.0f, 0.0f, fill_width, kBatteryIconHeight);
+            const auto fill_clip = graphics.Save();
+            graphics.SetClip(fill_bounds, Gdiplus::CombineModeIntersect);
             graphics.FillPath(&ink, &body);
+            graphics.Restore(fill_clip);
+            graphics.ExcludeClip(fill_bounds);
         }
+        graphics.FillPath(&track, &body);
     }
     graphics.Restore(state);
 }
@@ -339,7 +343,12 @@ void OverlayWindow::ShowListening(std::string output_mode) {
 }
 
 void OverlayWindow::ShowPartial(const std::string& text, std::string output_mode) {
-    Show(Mode::kListening, text.empty() ? "Listening..." : text, output_mode);
+    Show(Mode::kListening, text.empty() ? "Listening..." : text, output_mode, true);
+}
+
+void OverlayWindow::ShowOutputModeToast(const std::string& text) {
+    Show(Mode::kOutputMode, text);
+    SetTimer(hwnd_, kAutoHideTimerId, 1500, nullptr);
 }
 
 void OverlayWindow::ShowFinalCountdown(const std::string& text, int duration_ms,
@@ -774,6 +783,7 @@ void OverlayWindow::Hide(std::function<void()> on_hidden) {
     target_window_height_ = 0;
     target_window_x_ = 0;
     target_window_y_ = 0;
+    resize_animation_.reset();
     ReleaseFrameBitmap();
     auto callback = std::exchange(pending_callback_, {});
     if (callback) callback();
@@ -781,7 +791,7 @@ void OverlayWindow::Hide(std::function<void()> on_hidden) {
 
 void OverlayWindow::OnTimer(UINT_PTR timer_id) {
     if (timer_id == kAutoHideTimerId) {
-        if (mode_ != Mode::kCountdown && mode_ != Mode::kError) return;
+        if (mode_ != Mode::kCountdown && mode_ != Mode::kOutputMode && mode_ != Mode::kError) return;
         if (mode_ == Mode::kCountdown &&
             GetTickCount64() - countdown_started_at_ms_ < static_cast<ULONGLONG>(countdown_duration_ms_)) {
             return;
@@ -789,7 +799,7 @@ void OverlayWindow::OnTimer(UINT_PTR timer_id) {
         Hide(std::move(pending_callback_));
     } else if (timer_id == kAnimationTimerId) {
         if (mode_ == Mode::kListening || mode_ == Mode::kCountdown) {
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            if (!AdvancePreviewSize()) InvalidateRect(hwnd_, nullptr, FALSE);
         } else {
             KillTimer(hwnd_, kAnimationTimerId);
         }
@@ -809,7 +819,7 @@ void OverlayWindow::OnPaint() {
         RECT client{};
         GetClientRect(hwnd_, &client);
         const int body_height = client.bottom - Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
-        PaintDeviceStatus(graphics, client.right);
+        PaintStatusHeader(graphics, client.right);
         PaintIndicator(graphics, Dp(kHorizontalPadding), (body_height - indicator) / 2, indicator);
     } else {
         PaintPreview(dc);
@@ -817,7 +827,10 @@ void OverlayWindow::OnPaint() {
     EndPaint(hwnd_, &ps);
 }
 
-void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& output_mode) {
+void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& output_mode,
+                         bool animate_resize) {
+    const bool was_animating = mode_ == Mode::kListening || mode_ == Mode::kCountdown;
+    const bool continue_listening = mode_ == Mode::kListening && mode == Mode::kListening;
     KillTimer(hwnd_, kAutoHideTimerId);
     SetConfirmationMode(false);
     pending_callback_ = {};
@@ -825,18 +838,19 @@ void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& 
     text_ = Utf16FromUtf8(text);
     output_mode_ = Utf16FromUtf8(output_mode);
     InvalidateStaticLayer();
-    Reposition();
+    Reposition(animate_resize && continue_listening);
 
     if (mode == Mode::kListening || mode == Mode::kCountdown) {
-        SetTimer(hwnd_, kAnimationTimerId, kAnimationStepMs, nullptr);
+        if (!was_animating) SetTimer(hwnd_, kAnimationTimerId, kAnimationStepMs, nullptr);
     } else {
         KillTimer(hwnd_, kAnimationTimerId);
     }
-
 }
 
-void OverlayWindow::Reposition() {
+void OverlayWindow::Reposition(bool animate_resize) {
+    const UINT previous_dpi = dpi_;
     RefreshDpi();
+    animate_resize = animate_resize && dpi_ == previous_dpi && IsWindowVisible(hwnd_);
 
     RECT work_area = GetWorkAreaForWindow(parent_ ? parent_ : hwnd_);
     const int screen_w = work_area.right - work_area.left;
@@ -851,7 +865,6 @@ void OverlayWindow::Reposition() {
     const int side_chrome_width = horizontal_padding + indicator_size +
                                   content_spacing + horizontal_padding;
 
-    // Same layout algorithm for all modes, mirroring the macOS implementation.
     const int preferred_max_width = std::clamp(screen_w * 45 / 100, Dp(kMinWidthLimit), Dp(kMaxWidthLimit));
     const int available_max_width = std::max(side_chrome_width + 1,
         std::min(preferred_max_width, screen_w - Dp(48) - shadow_padding * 2));
@@ -867,8 +880,11 @@ void OverlayWindow::Reposition() {
     const bool can_confirm = mode_ == Mode::kCountdown || mode_ == Mode::kPaused;
     const int min_width = can_confirm ? std::max(Dp(kMinContentWidth), MinimumConfirmationWidth())
                                       : Dp(kMinContentWidth);
+    const int previous_width = target_window_width_ - shadow_padding * 2;
+    // Interim recognition results can rewrite or remove words in the current utterance.
+    const int preview_floor = animate_resize ? previous_width : 0;
     const int content_width = std::min(available_max_width,
-        std::max(min_width, static_cast<int>(measured_text_width) + side_chrome_width));
+        std::max({min_width, static_cast<int>(measured_text_width) + side_chrome_width, preview_floor}));
     const int text_width = content_width - side_chrome_width;
     should_wrap_text_ = measured_text_width > static_cast<float>(max_text_width) ||
                         text_.find(L'\n') != std::wstring::npos;
@@ -885,6 +901,7 @@ void OverlayWindow::Reposition() {
         vertical_padding * 2 + std::max(text_height, static_cast<float>(indicator_size))));
 
     // Keep the body height stable through partial results and confirmation.
+    const int previous_height = largest_visible_height_;
     largest_visible_height_ = std::min(max_content_height_,
         std::max({min_content_height, desired_content_height, largest_visible_height_}));
 
@@ -896,16 +913,64 @@ void OverlayWindow::Reposition() {
         std::min(static_cast<int>(origin.y),
                  static_cast<int>(work_area.bottom) - Dp(kPositionMargin) - target_window_height_ - footer));
 
+    if (!animate_resize) resize_animation_.reset();
     if (confirmation_active_) {
         LayoutConfirmationControls();
-    } else {
-        const int x = target_window_x_ + shadow_padding;
-        const int y = target_window_y_ + shadow_padding;
-        SetSurfaceBounds(x, y, content_width, largest_visible_height_);
-        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-        UpdateShadow(x, y, content_width, largest_visible_height_);
+        return;
     }
+    if (animate_resize) {
+        RECT current{};
+        GetClientRect(hwnd_, &current);
+        if (current.right == content_width && current.bottom == largest_visible_height_) {
+            resize_animation_.reset();
+        } else {
+            const bool target_changed = content_width != previous_width || largest_visible_height_ != previous_height;
+            if (!resize_animation_ || (target_changed &&
+                (current.right != resize_animation_->from.cx || current.bottom != resize_animation_->from.cy))) {
+                resize_animation_ = ResizeAnimation{{current.right, current.bottom}, std::chrono::steady_clock::now()};
+            }
+            ApplyPreviewSize(current.right, current.bottom);
+            return;
+        }
+    }
+    ApplyPreviewSize(content_width, largest_visible_height_);
+}
+
+void OverlayWindow::ApplyPreviewSize(int width, int height) {
+    const int shadow_padding = Dp(kShadowPadding);
+    const int target_width = target_window_width_ - shadow_padding * 2;
+    const int x = target_window_x_ + shadow_padding + VisualOffsetX(target_width, width);
+    int y = target_window_y_ + shadow_padding;
+    const int height_difference = largest_visible_height_ - height;
+    if (position_ == OverlayPosition::kCenter) {
+        y += height_difference / 2;
+    } else if (position_ == OverlayPosition::kBottomLeft || position_ == OverlayPosition::kBottomRight) {
+        y += height_difference;
+    }
+    SetSurfaceBounds(x, y, width, height);
+    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    UpdateShadow(x, y, width, height);
+}
+
+bool OverlayWindow::AdvancePreviewSize() {
+    if (!resize_animation_) return false;
+
+    const auto elapsed = std::chrono::steady_clock::now() - resize_animation_->started_at;
+    const float elapsed_ms = std::chrono::duration<float, std::milli>(elapsed).count();
+    const float t = std::min(1.0f, elapsed_ms / kResizeAnimationMs);
+    const float progress = t * t * (3.0f - 2.0f * t);
+    const int target_width = target_window_width_ - 2 * Dp(kShadowPadding);
+    const auto from = resize_animation_->from;
+    const int width = from.cx + static_cast<int>(std::lround((target_width - from.cx) * progress));
+    const int height = from.cy + static_cast<int>(std::lround((largest_visible_height_ - from.cy) * progress));
+    if (width == target_width && height == largest_visible_height_) resize_animation_.reset();
+
+    RECT current{};
+    GetClientRect(hwnd_, &current);
+    if (width == current.right && height == current.bottom) return false;
+    ApplyPreviewSize(width, height);
+    return true;
 }
 
 POINT OverlayWindow::TargetWindowOrigin(const RECT& work_area, int width, int height) const {
@@ -1070,7 +1135,7 @@ void OverlayWindow::BuildStaticLayer(int width, int height) {
         Gdiplus::Graphics graphics(frame_dc_);
         graphics.SetPageUnit(Gdiplus::UnitPixel);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        PaintDeviceStatus(graphics, width);
+        PaintStatusHeader(graphics, width);
     }
     std::memcpy(static_layer_bits_.data(), frame_bits_, byte_count);
     static_layer_dirty_ = false;
@@ -1110,15 +1175,18 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
     const int indicator_size = Dp(kIndicatorSize);
     const int content_spacing = Dp(kContentSpacing);
     const float text_x = static_cast<float>(horizontal_padding + indicator_size + content_spacing);
-    const float text_width = static_cast<float>(width - horizontal_padding * 2 -
-                                                indicator_size - content_spacing);
+    const float side_chrome_width = text_x + horizontal_padding;
+    const float text_width = width - side_chrome_width;
+    const float layout_width = resize_animation_ && should_wrap_text_
+        ? target_window_width_ - 2 * Dp(kShadowPadding) - side_chrome_width
+        : text_width;
 
     const float text_font_size = DpF(kTextFontSize);
     const float extra_gap = should_wrap_text_ ? DpF(kMultilineGap) : 0;
     const float text_line_height = text_font_size * kTextLineHeightMultiplier + extra_gap;
     const float text_baseline = text_font_size * kTextBaselineMultiplier + extra_gap / 2;
     auto text_format = CreateTextFormat(text_font_size);
-    auto text_layout = CreateTextLayout(text_, text_format.Get(), text_width,
+    auto text_layout = CreateTextLayout(text_, text_format.Get(), layout_width,
                                         should_wrap_text_, text_line_height,
                                         text_baseline);
     TextLayoutSize text_metrics;
@@ -1129,37 +1197,23 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
                 std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace));
             text_metrics.height = std::ceil(metrics.height);
             text_metrics.line_count = std::max<UINT32>(1, metrics.lineCount);
+            if (resize_animation_ && !should_wrap_text_ && text_metrics.width > text_width) {
+                text_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
         }
     }
 
-    const float top = device_label_.empty() ? 0.0f : DpF(kVerticalPadding);
+    const float top = device_label_.empty() && output_mode_.empty() ? 0.0f : DpF(kVerticalPadding);
     const float block_y = std::max(top, (static_cast<float>(height) - text_metrics.height) / 2.0f);
     auto render_target = CreateBitmapRenderTarget(bits, width, height);
     if (!render_target.target || !render_target.bitmap) return;
-    const D2D1_RECT_F text_clip = D2D1::RectF(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+    const D2D1_RECT_F text_clip = resize_animation_
+        ? D2D1::RectF(text_x, top, text_x + std::max(0.0f, text_width), static_cast<float>(height))
+        : D2D1::RectF(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
     render_target.target->BeginDraw();
     render_target.target->PushAxisAlignedClip(text_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     DrawTextLayout(render_target.target.Get(), text_layout.Get(), text_x, block_y,
                    kTextAlpha, kInkRgb);
-    if (!output_mode_.empty()) {
-        auto format = CreateTextFormat(DpF(kOutputModeFontSize));
-        if (format) {
-            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            ComPtr<IDWriteInlineObject> ellipsis;
-            if (SUCCEEDED(SharedDwriteFactory()->CreateEllipsisTrimmingSign(format.Get(), &ellipsis))) {
-                format->SetTrimming(&trimming, ellipsis.Get());
-            }
-            const float left = text_clip.left + DpF(23);
-            const float right = text_clip.right - DpF(11);
-            auto label = CreateTextLayout(output_mode_, format.Get(), right - left, false);
-            DWRITE_TEXT_METRICS metrics{};
-            if (label && SUCCEEDED(label->GetMetrics(&metrics))) {
-                DrawTextLayout(render_target.target.Get(), label.Get(), left,
-                               text_clip.bottom - DpF(11) - metrics.height, kOutputModeAlpha, kInkRgb);
-            }
-        }
-    }
     render_target.target->PopAxisAlignedClip();
     if (SUCCEEDED(render_target.target->EndDraw())) {
         render_target.bitmap->CopyPixels(nullptr, render_target.stride,
@@ -1168,41 +1222,56 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
     }
 }
 
-void OverlayWindow::PaintDeviceStatus(Gdiplus::Graphics& graphics, int width) const {
-    if (device_label_.empty()) return;
+void OverlayWindow::PaintStatusHeader(Gdiplus::Graphics& graphics, int width) const {
+    if (device_label_.empty() && output_mode_.empty()) return;
 
-    const float inset = DpF(kDeviceStatusInset);
-    const float top = DpF(kDeviceStatusTop);
-    const float height = DpF(kDeviceStatusHeight);
-    const float icon_width = DpF(kBatteryIconWidth);
-    const float gap = DpF(kBatteryIconGap);
-    const float reserved = battery_status_ ? icon_width + gap : 0.0f;
-    const float available = width - 2.0f * inset - reserved;
-    if (available <= 0.0f) return;
+    const float inset = DpF(kStatusInset);
+    const float top = DpF(kStatusTop);
+    const float height = DpF(kStatusHeight);
+    const float right = width - inset;
+    const float status_gap = DpF(kStatusGap);
 
-    const Gdiplus::Font font(kOverlayFontFamily, DpF(kDeviceStatusFontSize),
+    const Gdiplus::Font font(L"Segoe UI Semibold", DpF(kStatusFontSize),
                              Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
     format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    Gdiplus::RectF measured;
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-    graphics.MeasureString(device_label_.c_str(), -1, &font, Gdiplus::PointF{}, &format, &measured);
-    const Gdiplus::RectF label(inset, top, available, height);
-    const Gdiplus::SolidBrush ink(Gdiplus::Color(102, 0, 0, 0));
-    graphics.DrawString(device_label_.c_str(), -1, &font, label, &format, &ink);
+    const Gdiplus::SolidBrush ink(kIndicatorColor);
 
-    if (battery_status_) {
-        const float scale = icon_width / kBatteryIconWidth;
-        const float x = inset + std::min(std::ceil(measured.Width), available) + gap;
-        const float y = top + (height - kBatteryIconHeight * scale) / 2.0f;
-        PaintBatteryIcon(graphics, x, y, scale, *battery_status_);
+    float mode_left = inset;
+    if (!device_label_.empty()) {
+        const float icon_width = DpF(kBatteryIconWidth);
+        const float gap = DpF(kBatteryIconGap);
+        const float reserved = battery_status_ ? icon_width + gap : 0.0f;
+        const float device_right = output_mode_.empty() ? right : (width - status_gap) / 2.0f;
+        const float available = device_right - inset - reserved;
+        if (available > 0.0f) {
+            Gdiplus::RectF measured;
+            graphics.MeasureString(device_label_.c_str(), -1, &font, Gdiplus::PointF{}, &format, &measured);
+            const Gdiplus::RectF label(inset, top, available, height);
+            graphics.DrawString(device_label_.c_str(), -1, &font, label, &format, &ink);
+
+            const float label_end = inset + std::min(std::ceil(measured.Width), available);
+            if (battery_status_) {
+                const float scale = icon_width / kBatteryIconWidth;
+                const float y = top + (height - kBatteryIconHeight * scale) / 2.0f;
+                PaintBatteryIcon(graphics, label_end + gap, y, scale, *battery_status_);
+            }
+            mode_left = label_end + reserved + status_gap;
+        }
+    }
+
+    if (!output_mode_.empty() && right > mode_left) {
+        format.SetAlignment(Gdiplus::StringAlignmentFar);
+        const Gdiplus::RectF label(mode_left, top, right - mode_left, height);
+        graphics.DrawString(output_mode_.c_str(), -1, &font, label, &format, &ink);
     }
 }
 
 void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size) {
-    // Blend the indicator in sRGB channel values to match the other desktop overlays.
+    // Blend the indicator directly in sRGB channel values.
     graphics.SetCompositingQuality(Gdiplus::CompositingQualityAssumeLinear);
     const int cx = x + size / 2;
     const int cy = y + size / 2;
@@ -1216,8 +1285,7 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
         const float start_x = cx - total_w / 2.0f + radius;
         const double elapsed = static_cast<double>(GetTickCount64() % 100000) / 1000.0;
 
-        Gdiplus::Pen bar_pen(Gdiplus::Color(kIndicatorAlpha, kInkRgb, kInkRgb, kInkRgb),
-                            static_cast<float>(bar_width));
+        Gdiplus::Pen bar_pen(kIndicatorColor, static_cast<float>(bar_width));
         bar_pen.SetStartCap(Gdiplus::LineCapRound);
         bar_pen.SetEndCap(Gdiplus::LineCapRound);
         for (int i = 0; i < num_bars; ++i) {
@@ -1228,8 +1296,8 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
             graphics.DrawLine(&bar_pen, bar_x, cy - half_stroke_length,
                               bar_x, cy + half_stroke_length);
         }
-    } else if (mode_ == Mode::kCountdown || mode_ == Mode::kPaused) {
-        Gdiplus::Pen ring_pen(Gdiplus::Color(kIndicatorAlpha, kInkRgb, kInkRgb, kInkRgb), DpF(3));
+    } else if (mode_ == Mode::kCountdown || mode_ == Mode::kPaused || mode_ == Mode::kOutputMode) {
+        Gdiplus::Pen ring_pen(kIndicatorColor, DpF(3));
         ring_pen.SetStartCap(Gdiplus::LineCapRound);
         ring_pen.SetEndCap(Gdiplus::LineCapRound);
         const int inset = Dp(5);
@@ -1237,6 +1305,10 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
                                  static_cast<Gdiplus::REAL>(y + inset),
                                  static_cast<Gdiplus::REAL>(size - inset * 2),
                                  static_cast<Gdiplus::REAL>(size - inset * 2));
+        if (mode_ == Mode::kOutputMode) {
+            graphics.DrawEllipse(&ring_pen, ring_rect);
+            return;
+        }
         const ULONGLONG elapsed_ms = countdown_started_at_ms_ == 0
             ? 0
             : GetTickCount64() - countdown_started_at_ms_;

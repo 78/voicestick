@@ -72,7 +72,7 @@ private:
     void SaveInputOptions();
     void SaveDeviceThemeColor(const std::string& device_id, OverlayThemeColor color);
     void SaveDeviceOverlayPosition(const std::string& device_id, OverlayPosition position);
-    void SaveDeviceOutputProfile(const std::string& device_id, OutputProfile profile);
+    bool SaveDeviceOutputProfile(const std::string& device_id, OutputProfile profile);
     void PrepareOverlayForDevice(const std::optional<std::string>& device_id);
     void ApplyOverlayStyle(const std::optional<std::string>& device_id);
     void StartFirmwareUpdate(const std::string& device_id, std::string_view expected_version);
@@ -95,6 +95,8 @@ private:
     HINSTANCE instance_;
     HWND hwnd_ = nullptr;
     DWORD ui_thread_id_ = 0;
+    UINT_PTR next_ui_timer_id_ = 100;
+    std::map<UINT_PTR, std::function<void()>> ui_timer_callbacks_;
     UINT taskbar_created_message_ = 0;
     AppConfig config_;
     InputInjectorWin input_injector_;

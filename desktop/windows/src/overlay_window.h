@@ -5,6 +5,7 @@
 
 #include <Windows.h>
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@ public:
 
     void ShowListening(std::string output_mode);
     void ShowPartial(const std::string& text, std::string output_mode);
+    void ShowOutputModeToast(const std::string& text);
     void ShowFinalCountdown(const std::string& text, int duration_ms, std::function<void()> on_complete);
     void ShowPausedFinal(const std::string& text, bool supports_shake,
                          bool has_secondary_button, bool has_primary_button);
@@ -48,10 +50,13 @@ public:
     void OnDpiChanged(UINT new_dpi, const RECT* suggested_rect);
 
 private:
-    enum class Mode { kListening, kCountdown, kPaused, kError, kHidden };
+    enum class Mode { kListening, kCountdown, kPaused, kOutputMode, kError, kHidden };
 
-    void Show(Mode mode, const std::string& text, const std::string& output_mode = "");
-    void Reposition();
+    void Show(Mode mode, const std::string& text, const std::string& output_mode = "",
+              bool animate_resize = false);
+    void Reposition(bool animate_resize = false);
+    void ApplyPreviewSize(int width, int height);
+    bool AdvancePreviewSize();
     POINT TargetWindowOrigin(const RECT& work_area, int width, int height) const;
     int VisualOffsetX(int width, int visual_width) const;
     void SetSurfaceBounds(int x, int y, int width, int height);
@@ -65,7 +70,7 @@ private:
     float DpF(int px) const;
     void PaintShadow(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds);
     void PaintText(void* bits, int width, int height);
-    void PaintDeviceStatus(Gdiplus::Graphics& graphics, int width) const;
+    void PaintStatusHeader(Gdiplus::Graphics& graphics, int width) const;
     void PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size);
 
     bool CreateConfirmationControls();
@@ -113,6 +118,11 @@ private:
     int target_window_height_ = 0;
     int target_window_x_ = 0;
     int target_window_y_ = 0;
+    struct ResizeAnimation {
+        SIZE from;
+        std::chrono::steady_clock::time_point started_at;
+    };
+    std::optional<ResizeAnimation> resize_animation_;
     OverlayThemeColor theme_color_ = OverlayThemeColor::kWhite;
     OverlayPosition position_ = OverlayPosition::kCenter;
     ULONGLONG countdown_started_at_ms_ = 0;
@@ -130,9 +140,10 @@ private:
 
     static constexpr UINT_PTR kAutoHideTimerId = 50;
     static constexpr UINT_PTR kAnimationTimerId = 52;
-    static constexpr int kAnimationStepMs = 16;
+    static constexpr int kAnimationStepMs = 15;
+    static constexpr int kResizeAnimationMs = 180;
     static constexpr int kCornerRadius = 24;
-    static constexpr int kMinContentWidth = 300;
+    static constexpr int kMinContentWidth = 400;
     static constexpr int kMinWidthLimit = 645;
     static constexpr int kMaxWidthLimit = 960;
     static constexpr int kMinContentHeight = 112;
@@ -145,15 +156,11 @@ private:
     static constexpr float kTextBaselineMultiplier = 0.92f;
     static constexpr int kMultilineGap = 4;
     static constexpr int kDraftLineSpacing = 22; // Twentieths of a line.
-    static constexpr int kOutputModeFontSize = 10;
     static constexpr int kConfirmationFooterHeight = 50;
     static constexpr int kPasteFailureFooterHeight = 68;
     static constexpr BYTE kBackgroundAlpha = 242;
     static constexpr BYTE kInkRgb = 0;
     static constexpr BYTE kTextAlpha = 173;
-    static constexpr BYTE kOutputModeAlpha = 92;
-    // About 34% visible contrast after the layered window applies kBackgroundAlpha.
-    static constexpr BYTE kIndicatorAlpha = 92;
     static constexpr int kShadowPadding = 12;
     static constexpr int kShadowBlur = 11;
     static constexpr int kShadowYOffset = 2;

@@ -217,6 +217,23 @@ int Win32App::Run() {
                 return std::make_unique<AsrClientWin>(config, post_to_ui);
             },
             post_to_ui);
+        coordinator_->SetUiTimerScheduler([this](std::chrono::milliseconds delay, std::function<void()> action) {
+            const UINT_PTR timer_id = next_ui_timer_id_++;
+            if (SetTimer(hwnd_, timer_id, static_cast<UINT>(delay.count()), nullptr)) {
+                ui_timer_callbacks_.emplace(timer_id, std::move(action));
+            } else {
+                action();
+            }
+        });
+        coordinator_->on_toggle_translation_mode = [this](const std::string& device_id) {
+            auto profile = config_.OutputProfileForDevice(device_id);
+            const bool translating = profile.transform != TextTransform::kTranslate;
+            profile.transform = translating ? TextTransform::kTranslate : TextTransform::kOriginal;
+            if (!SaveDeviceOutputProfile(device_id, profile) || !overlay_) return;
+            PrepareOverlayForDevice(device_id);
+            const auto mode = TextTransformDisplayName(profile.transform);
+            overlay_->ShowOutputModeToast(translating ? mode + " " + OverlayOutputMode(profile) : mode);
+        };
         LogLine("Starting coordinator");
         coordinator_->Start();
         LogLine("Coordinator started");
@@ -686,6 +703,11 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
             if (coordinator_) coordinator_->CheckFirmwareUpdates();
             return 0;
         }
+        if (auto timer = ui_timer_callbacks_.extract(w_param); !timer.empty()) {
+            KillTimer(hwnd_, w_param);
+            timer.mapped()();
+            return 0;
+        }
         break;
     case WM_COMMAND:
         switch (LOWORD(w_param)) {
@@ -817,6 +839,8 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
     case WM_DESTROY:
         KillTimer(hwnd_, kFirmwareReminderTimer);
         KillTimer(hwnd_, kFirmwareCheckTimer);
+        for (const auto& [timer_id, _] : ui_timer_callbacks_) KillTimer(hwnd_, timer_id);
+        ui_timer_callbacks_.clear();
         updater_window.store(nullptr);
         pair_device_dialog_.reset();
         ble_central_ = nullptr;
@@ -1152,24 +1176,27 @@ void Win32App::SaveDeviceOverlayPosition(const std::string& device_id, OverlayPo
     }
 }
 
-void Win32App::SaveDeviceOutputProfile(const std::string& device_id, OutputProfile profile) {
+bool Win32App::SaveDeviceOutputProfile(const std::string& device_id, OutputProfile profile) {
     try {
-        profile.target = config_.default_output_profile.target;
-        OutputProfile default_profile = config_.default_output_profile;
-        default_profile.target = profile.target;
+        auto config = config_;
+        const auto& default_profile = config.default_output_profile;
+        profile.target = default_profile.target;
         if (profile.transform == default_profile.transform &&
             profile.translation_target == default_profile.translation_target) {
-            config_.device_output_profiles.erase(device_id);
+            config.device_output_profiles.erase(device_id);
         } else {
-            config_.device_output_profiles[device_id] = profile;
+            config.device_output_profiles[device_id] = profile;
         }
-        config_.Save();
+        config.Save();
+        config_ = std::move(config);
         if (coordinator_) coordinator_->UpdateConfig(config_);
         LogLine("Output profile saved VS-" + device_id + "=" +
                 TextTransformName(profile.transform) + ":" + profile.translation_target);
+        return true;
     } catch (const std::exception& error) {
         LogLine(std::string("Output profile save failed: ") + error.what());
         SetStatus("Output save failed");
+        return false;
     }
 }
 

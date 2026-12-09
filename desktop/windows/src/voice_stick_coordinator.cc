@@ -95,6 +95,7 @@ void VoiceStickCoordinator::Start() {
                 if (is_disconnected(device_id)) {
                     info.reported_on_connection = false;
                     info.buttons.reset();
+                    secondary_clicks_.RemoveDevice(device_id);
                 }
             }
         }
@@ -145,6 +146,7 @@ void VoiceStickCoordinator::Start() {
     ble_->on_input_gap = [this](std::string device_id) {
         if (is_shutdown_) return;
         secondary_down_ms_.erase(device_id);
+        secondary_clicks_.RemoveDevice(device_id);
     };
     ble_->on_audio_frame = [this](std::string device_id, AudioStreamFrame frame) {
         if (is_shutdown_) return;
@@ -166,6 +168,7 @@ void VoiceStickCoordinator::Start() {
 void VoiceStickCoordinator::Shutdown() {
     if (is_shutdown_) return;
     is_shutdown_ = true;
+    secondary_clicks_.CancelAll();
     StopShakeConfirmation();
     ble_->on_connection_change = nullptr;
     ble_->on_connection_error = nullptr;
@@ -285,6 +288,8 @@ void VoiceStickCoordinator::RemovePairedDevice(const std::string& device_id) {
     auto it = std::find(paired_device_ids_.begin(), paired_device_ids_.end(), device_id);
     if (it == paired_device_ids_.end()) return;
     paired_device_ids_.erase(it);
+    secondary_down_ms_.erase(device_id);
+    secondary_clicks_.RemoveDevice(device_id);
     config_.paired_device_ids = paired_device_ids_;
     config_.device_output_profiles.erase(device_id);
     if (std::ranges::any_of(subtitle_cycles_, [&device_id](const auto& entry) {
@@ -557,6 +562,16 @@ bool VoiceStickCoordinator::CanUseDeviceInput(const std::string& device_id) {
            !info->second.requires_input_firmware;
 }
 
+void VoiceStickCoordinator::SetUiTimerScheduler(SecondaryButtonClicks::Scheduler scheduler) {
+    secondary_clicks_.SetScheduler(std::move(scheduler));
+}
+
+bool VoiceStickCoordinator::CanDoubleClickSecondary(const std::string& device_id) {
+    return on_toggle_translation_mode && !is_shutdown_ && session_state_ == SessionState::kReady &&
+           !active_session_id_ && pending_paste_state_.IsIdle() && subtitle_cycles_.empty() &&
+           ble_->IsConnected(device_id) && CanUseDeviceInput(device_id);
+}
+
 void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
                                               const std::string& button,
                                               bool is_down,
@@ -564,6 +579,7 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
     if (!CanUseDeviceInput(device_id)) return;
     if (button == "primary") {
         if (is_down) {
+            secondary_clicks_.CancelAll();
             if (HandleFrontButtonDuringPendingPaste(device_id)) return;
             if (session_state_ != SessionState::kReady && !active_capture_utterance_.contains(device_id)) {
                 RefreshDeviceUiState(device_id);
@@ -578,10 +594,13 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
     } else if (button == "secondary") {
         if (is_down) {
             secondary_down_ms_[device_id] = timestamp_ms;
-        } else if (const auto press = secondary_down_ms_.extract(device_id);
-                   !press.empty() && timestamp_ms >= press.mapped() &&
-                   timestamp_ms - press.mapped() < 3000) {
-            HandleSecondaryButtonClick(device_id);
+            secondary_clicks_.Press(device_id, timestamp_ms, CanDoubleClickSecondary(device_id));
+        } else if (const auto press = secondary_down_ms_.extract(device_id); !press.empty()) {
+            secondary_clicks_.Release(
+                device_id, timestamp_ms, timestamp_ms - press.mapped(),
+                [this, device_id] { return CanDoubleClickSecondary(device_id); },
+                [this, device_id] { HandleSecondaryButtonClick(device_id); },
+                [this, device_id] { on_toggle_translation_mode(device_id); });
         }
     }
 }
@@ -601,6 +620,7 @@ void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device
 
 void VoiceStickCoordinator::HandlePrimaryButtonDown(std::uint32_t session_id, const std::string& device_id,
                                                    std::uint32_t start_timestamp_ms) {
+    secondary_clicks_.CancelAll();
     if (config_.default_output_profile.target == OutputTarget::kSubtitle) {
         HandleSubtitlePrimaryButtonDown(session_id, device_id, start_timestamp_ms);
         return;

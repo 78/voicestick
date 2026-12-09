@@ -2,7 +2,7 @@
 
 #include "app_config.h"
 #include "ble_protocol.h"
-#include "secondary_button_clicks.h"
+#include "confirmation_shortcuts.h"
 
 #include <gtk/gtk.h>
 

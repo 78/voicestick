@@ -8,7 +8,8 @@
 #include "llm_translation_client.h"
 #include "motion_input.h"
 #include "ogg_opus_muxer.h"
-#include "secondary_button_clicks.h"
+#include "confirmation_shortcuts.h"
+#include "../../shared/secondary_button_clicks.h"
 #include "../../shared/shake_detector.h"
 
 #include <algorithm>
