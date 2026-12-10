@@ -2,7 +2,9 @@
 #include <board.h>
 #include <string.h>
 #include <flashdb.h>
+#include "bf0_ble_common.h"
 #include "bf0_ble_gap.h"
+#include "bf0_hal_efuse.h"
 #include "board_power.h"
 #include "bf0_sibles.h"
 #include "bf0_sibles_advertising.h"
@@ -123,6 +125,64 @@ static bool store_tag(uint8_t id, const void *data, uint8_t length, uint8_t upda
     return sifli_nvds_write_tag_value(tag) == NVDS_OK;
 }
 
+static bool fill_random_words(uint32_t *words, unsigned count)
+{
+    RNG_HandleTypeDef rng = {.Instance = TRNG};
+    if (HAL_RNG_Init(&rng) != HAL_OK)
+        return false;
+    bool valid = true;
+    for (unsigned i = 0; valid && i < count; ++i)
+    {
+        uint32_t seed;
+        valid = HAL_RNG_Generate(&rng, &seed, 1) == HAL_OK &&
+                HAL_RNG_Generate(&rng, &words[i], 0) == HAL_OK;
+    }
+    HAL_RNG_DeInit(&rng);
+    return valid;
+}
+
+static bool migrated_default_mac;
+
+/* Override the SDK weak hook so boards without an OTP-burned FACTORY_CFG_ID_MAC
+ * replace the shared default 12:34:56:78:AB:CD (VS-3412) address once in NVDS. */
+ble_common_update_type_t ble_request_public_address(bd_addr_t *addr)
+{
+    static const uint8_t default_nvds_mac[6] = {0x12, 0x34, 0x56, 0x78, 0xab, 0xcd};
+    if (!addr)
+        return BLE_UPDATE_NO_UPDATE;
+
+    bd_addr_t current;
+    if (ble_get_public_address(&current) == HL_ERR_NO_ERROR &&
+        memcmp(current.addr, default_nvds_mac, sizeof(default_nvds_mac)) == 0)
+        migrated_default_mac = true;
+
+    uint8_t uid[16];
+    bool has_uid = HAL_EFUSE_Read(0, uid, sizeof(uid)) == sizeof(uid) &&
+                   !((uid[0] == 0 || uid[0] == 0xff) &&
+                     memcmp(uid, uid + 1, sizeof(uid) - 1) == 0);
+    if (has_uid)
+    {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (unsigned i = 0; i < sizeof(uid); ++i)
+        {
+            h ^= uid[i];
+            h *= 0x100000001b3ULL;
+        }
+        for (unsigned i = 0; i < sizeof(addr->addr); ++i)
+            addr->addr[i] = (uint8_t)(h >> (i * 8));
+    }
+    else
+    {
+        uint32_t words[2];
+        if (!fill_random_words(words, 2))
+            return BLE_UPDATE_NO_UPDATE;
+        memcpy(addr->addr, words, sizeof(addr->addr));
+    }
+    /* Unicast (bit 0 = 0), locally administered (bit 1 = 1), static-compatible MSB (bits 7:6 = 11). */
+    addr->addr[5] = (uint8_t)((addr->addr[5] & 0xfe) | 0xc2);
+    return BLE_UPDATE_ONCE;
+}
+
 static bool load_uuid(void)
 {
     uint32_t words[4];
@@ -130,18 +190,7 @@ static bool load_uuid(void)
     sifli_nvds_read_tag_t read = {.tag = UUID_TAG, .length = sizeof(words)};
     if (sifli_nvds_read_tag_value(&read, uuid) != NVDS_OK)
     {
-        RNG_HandleTypeDef rng = {.Instance = TRNG};
-        if (HAL_RNG_Init(&rng) != HAL_OK)
-            return false;
-        bool valid = true;
-        for (unsigned i = 0; valid && i < 4; ++i)
-        {
-            uint32_t seed;
-            valid = HAL_RNG_Generate(&rng, &seed, 1) == HAL_OK &&
-                    HAL_RNG_Generate(&rng, &words[i], 0) == HAL_OK;
-        }
-        HAL_RNG_DeInit(&rng);
-        if (!valid)
+        if (!fill_random_words(words, 4))
             return false;
         uuid[6] = (uuid[6] & 0x0f) | 0x40;
         uuid[8] = (uuid[8] & 0x3f) | 0x80;
@@ -627,8 +676,11 @@ void voice_ble_poll(void)
             return;
         sibles_register_cbk(service, gatt_read, gatt_write);
         stack_ready = true;
-        if (!has_owner)
+        if (!has_owner || migrated_default_mac)
+        {
+            migrated_default_mac = false;
             voice_ble_pair();
+        }
     }
     if (!stack_ready)
         return;
