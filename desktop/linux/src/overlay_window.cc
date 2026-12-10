@@ -22,16 +22,22 @@ namespace voicestick {
 
 namespace {
 
+double EaseOutCubic(double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    const double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
 std::string ThemeCssRgba(OverlayThemeColor color) {
     switch (color) {
-    case OverlayThemeColor::kPink: return "rgba(255, 214, 230, 0.92)";
-    case OverlayThemeColor::kGreen: return "rgba(214, 242, 214, 0.92)";
-    case OverlayThemeColor::kYellow: return "rgba(255, 240, 184, 0.92)";
-    case OverlayThemeColor::kBlue: return "rgba(209, 232, 255, 0.92)";
-    case OverlayThemeColor::kPurple: return "rgba(230, 214, 255, 0.92)";
+    case OverlayThemeColor::kPink: return "rgba(255, 214, 230, 0.94)";
+    case OverlayThemeColor::kGreen: return "rgba(214, 242, 214, 0.94)";
+    case OverlayThemeColor::kYellow: return "rgba(255, 240, 184, 0.94)";
+    case OverlayThemeColor::kBlue: return "rgba(209, 232, 255, 0.94)";
+    case OverlayThemeColor::kPurple: return "rgba(230, 214, 255, 0.94)";
     case OverlayThemeColor::kWhite:
     default:
-        return "rgba(255, 255, 255, 0.92)";
+        return "rgba(255, 255, 255, 0.94)";
     }
 }
 
@@ -103,7 +109,8 @@ void MeasurePangoText(const std::string& value, int wrap_width, int& out_w, int&
     } else {
         pango_layout_set_width(layout, -1);
     }
-    auto* font = pango_font_description_from_string("Sans 18");
+    auto* font = pango_font_description_from_string("Sans");
+    pango_font_description_set_absolute_size(font, 30 * PANGO_SCALE);
     pango_layout_set_font_description(layout, font);
     pango_font_description_free(font);
     const std::string sample = value.empty() ? " " : value;
@@ -148,18 +155,21 @@ struct OverlayWindow::Impl {
     static constexpr int kMaxLogicalW = 720;
     static constexpr int kMiddleLogicalW = (kMinLogicalW + kMaxLogicalW) / 2;
     static constexpr int kMinBodyH = 112;
-    static constexpr int kMaxBodyH = 280;
+    static constexpr int kDefaultMaxBodyH = 560;
     static constexpr int kIndicatorSize = 34;
     static constexpr int kHorizontalPad = 28;
     static constexpr int kContentGap = 16;
     static constexpr int kConfirmFooterH = 54;
     static constexpr int kConfirmFailureFooterH = 78;
+    static constexpr gint64 kFadeDurationUs = 120'000;
+    static constexpr gint64 kResizeDurationUs = 180'000;
 
     GtkApplication* application = nullptr;
     GtkWidget* window = nullptr;
     GtkWidget* canvas_scroller = nullptr;
     GtkWidget* canvas_box = nullptr;
     GtkWidget* card = nullptr;
+    GtkWidget* body_overlay = nullptr;
     GtkWidget* header_box = nullptr;
     GtkWidget* device_status_box = nullptr;
     GtkWidget* device_status_label = nullptr;
@@ -196,7 +206,8 @@ struct OverlayWindow::Impl {
     gint64 listening_since_us = 0;
 
     int canvas_w = kMaxLogicalW;
-    int canvas_h = kMaxBodyH + kConfirmFailureFooterH;
+    int max_body_h = kDefaultMaxBodyH;
+    int canvas_h = kDefaultMaxBodyH + kConfirmFailureFooterH;
     int card_w = kMinLogicalW;
     int body_h = kMinBodyH;
     int total_h = kMinBodyH;
@@ -214,6 +225,27 @@ struct OverlayWindow::Impl {
     gint64 countdown_duration_us = 0;
     guint anim_tick_id = 0;
     gint64 anim_start_us = 0;
+    guint fade_tick_id = 0;
+    gint64 fade_start_us = 0;
+    double fade_from = 0.0;
+    double fade_to = 1.0;
+    double card_opacity = 0.0;
+    bool is_fading_out = false;
+    guint resize_tick_id = 0;
+    gint64 resize_start_us = 0;
+    double cur_x = 0.0;
+    double cur_y = 0.0;
+    double cur_w = 0.0;
+    double cur_h = 0.0;
+    bool have_cur_rect = false;
+    double resize_from_x = 0.0;
+    double resize_from_y = 0.0;
+    double resize_from_w = 0.0;
+    double resize_from_h = 0.0;
+    double resize_to_x = 0.0;
+    double resize_to_y = 0.0;
+    double resize_to_w = 0.0;
+    double resize_to_h = 0.0;
     guint partial_source = 0;
     guint reposition_idle = 0;
     std::string pending_partial;
@@ -247,15 +279,15 @@ struct OverlayWindow::Impl {
             scope + " .voicestick-overlay-preview-scroller, " + scope + " .voicestick-overlay-preview-scroller viewport { "
             "background: transparent; background-color: transparent; border: none; box-shadow: none; }\n" +
             scope + " .voicestick-overlay-card { background-color: " + bg + "; "
-            "border-radius: 18px; border: 1px solid rgba(0,0,0,0.12); "
-            "padding: 10px 24px 12px 24px; }\n" +
+            "border-radius: 24px; border: 1px solid rgba(0,0,0,0.08); "
+            "padding: 0px; }\n" +
             scope + " .voicestick-overlay-meta { font-size: 11px; color: rgba(0,0,0,0.40); }\n" +
-            scope + " .voicestick-overlay-text { font-size: 22px; color: rgba(0,0,0,0.78); }\n" +
-            scope + " .voicestick-overlay-hint { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.44); }\n" +
-            scope + " textview.voicestick-overlay-editor { font-size: 22px; color: rgba(0,0,0,0.82); "
-            "caret-color: rgba(0,0,0,0.82); background-color: transparent; border: none; padding: 4px 2px; }\n" +
-            scope + " textview.voicestick-overlay-editor text { background-color: transparent; color: rgba(0,0,0,0.82); }\n" +
-            scope + " .voicestick-overlay-failure { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.72); }\n" +
+            scope + " .voicestick-overlay-text { font-size: 30px; color: rgba(0,0,0,0.68); }\n" +
+            scope + " .voicestick-overlay-hint { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.42); }\n" +
+            scope + " textview.voicestick-overlay-editor { font-size: 30px; color: rgba(0,0,0,0.68); "
+            "caret-color: rgba(0,0,0,0.68); background-color: transparent; border: none; padding: 4px 2px; }\n" +
+            scope + " textview.voicestick-overlay-editor text { background-color: transparent; color: rgba(0,0,0,0.68); }\n" +
+            scope + " .voicestick-overlay-failure { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.68); }\n" +
             scope + " button.voicestick-overlay-cancel { "
             "background-color: rgba(255,255,255,0.84); background-image: none; color: rgba(0,0,0,0.84); "
             "border: 1px solid rgba(0,0,0,0.16); border-radius: 9px; min-height: 36px; min-width: 96px; "
@@ -518,14 +550,27 @@ struct OverlayWindow::Impl {
         }
         UpdateThemeCss();
 
-        card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_add_css_class(card, "voicestick-overlay-card");
         gtk_widget_set_halign(card, GTK_ALIGN_FILL);
         gtk_widget_set_valign(card, GTK_ALIGN_FILL);
         gtk_widget_set_hexpand(card, TRUE);
         gtk_widget_set_vexpand(card, TRUE);
 
+        body_overlay = gtk_overlay_new();
+        gtk_widget_set_halign(body_overlay, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(body_overlay, GTK_ALIGN_FILL);
+        gtk_widget_set_hexpand(body_overlay, TRUE);
+        gtk_widget_set_vexpand(body_overlay, TRUE);
+
         header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_set_halign(header_box, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(header_box, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(header_box, 8);
+        gtk_widget_set_margin_start(header_box, 14);
+        gtk_widget_set_margin_end(header_box, 14);
+        gtk_widget_set_can_target(header_box, FALSE);
+
         device_status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
         gtk_widget_set_hexpand(device_status_box, TRUE);
         gtk_widget_set_halign(device_status_box, GTK_ALIGN_START);
@@ -558,11 +603,14 @@ struct OverlayWindow::Impl {
 
         gtk_box_append(GTK_BOX(header_box), device_status_box);
         gtk_box_append(GTK_BOX(header_box), output_mode_label);
-        gtk_box_append(GTK_BOX(card), header_box);
 
         body_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, kContentGap);
         gtk_widget_set_valign(body_box, GTK_ALIGN_CENTER);
         gtk_widget_set_vexpand(body_box, TRUE);
+        gtk_widget_set_margin_top(body_box, 22);
+        gtk_widget_set_margin_bottom(body_box, 22);
+        gtk_widget_set_margin_start(body_box, 24);
+        gtk_widget_set_margin_end(body_box, 24);
 
         indicator = gtk_drawing_area_new();
         gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(indicator), kIndicatorSize);
@@ -584,7 +632,7 @@ struct OverlayWindow::Impl {
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(preview_scroller), GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
         gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(preview_scroller), TRUE);
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(preview_scroller), 0);
-        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(preview_scroller), kMaxBodyH - 48);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(preview_scroller), max_body_h - 48);
         gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
         gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
         gtk_widget_set_can_focus(preview_scroller, FALSE);
@@ -609,10 +657,11 @@ struct OverlayWindow::Impl {
 
         draft_scroller = gtk_scrolled_window_new();
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(draft_scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 44);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 0);
         gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 200);
         gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(draft_scroller), TRUE);
         gtk_widget_set_hexpand(draft_scroller, TRUE);
+        gtk_widget_set_valign(draft_scroller, GTK_ALIGN_CENTER);
         gtk_widget_set_visible(draft_scroller, FALSE);
 
         draft_editor = gtk_text_view_new();
@@ -626,9 +675,14 @@ struct OverlayWindow::Impl {
         gtk_box_append(GTK_BOX(text_box), hint_label);
         gtk_box_append(GTK_BOX(text_box), draft_scroller);
         gtk_box_append(GTK_BOX(body_box), text_box);
-        gtk_box_append(GTK_BOX(card), body_box);
+        gtk_overlay_set_child(GTK_OVERLAY(body_overlay), body_box);
+        gtk_overlay_add_overlay(GTK_OVERLAY(body_overlay), header_box);
+        gtk_box_append(GTK_BOX(card), body_overlay);
 
         confirm_footer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_set_margin_start(confirm_footer, 24);
+        gtk_widget_set_margin_end(confirm_footer, 24);
+        gtk_widget_set_margin_bottom(confirm_footer, 12);
         gtk_widget_set_visible(confirm_footer, FALSE);
 
         confirm_failure_label = gtk_label_new("Click an input field, then Paste Here.");
@@ -726,24 +780,128 @@ struct OverlayWindow::Impl {
     }
 
     void ResetGeometry() {
+        StopResizeAnimation();
         floor_card_w = 0;
         floor_body_h = 0;
         have_canvas_anchor = false;
         have_card_anchor = false;
+        have_cur_rect = false;
+    }
+
+    void SetCardRectMargins(int x, int y, int w, int h) {
+        if (!card) return;
+        gtk_widget_set_margin_start(card, std::max(0, x));
+        gtk_widget_set_margin_end(card, std::max(0, canvas_w - x - w));
+        gtk_widget_set_margin_top(card, std::max(0, y));
+        gtk_widget_set_margin_bottom(card, std::max(0, canvas_h - y - h));
+    }
+
+    void MeasureLabelText(const std::string& value, int wrap_width, int& out_w, int& out_h) const {
+        if (text_label) {
+            const std::string sample = value.empty() ? " " : value;
+            PangoLayout* layout = gtk_widget_create_pango_layout(text_label, sample.c_str());
+            if (wrap_width > 0) {
+                pango_layout_set_width(layout, wrap_width * PANGO_SCALE);
+                pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+            } else {
+                pango_layout_set_width(layout, -1);
+            }
+            pango_layout_get_pixel_size(layout, &out_w, &out_h);
+            g_object_unref(layout);
+            return;
+        }
+        MeasurePangoText(value, wrap_width, out_w, out_h);
+    }
+
+    void StopResizeAnimation() {
+        if (resize_tick_id) {
+            if (card) gtk_widget_remove_tick_callback(card, resize_tick_id);
+            resize_tick_id = 0;
+        }
+    }
+
+    void StopFadeAnimation() {
+        if (fade_tick_id) {
+            if (card) gtk_widget_remove_tick_callback(card, fade_tick_id);
+            fade_tick_id = 0;
+        }
+        is_fading_out = false;
+    }
+
+    void StartFade(double target_opacity, bool hide_on_finish) {
+        if (!card) return;
+        StopFadeAnimation();
+        fade_from = card_opacity;
+        fade_to = target_opacity;
+        is_fading_out = hide_on_finish;
+        fade_start_us = g_get_monotonic_time();
+        if (std::abs(fade_to - fade_from) < 0.005) {
+            card_opacity = fade_to;
+            gtk_widget_set_opacity(card, card_opacity);
+            if (hide_on_finish) {
+                CompleteHideNow();
+            }
+            return;
+        }
+        fade_tick_id = gtk_widget_add_tick_callback(
+            card,
+            [](GtkWidget* widget, GdkFrameClock*, gpointer data) -> gboolean {
+                auto* self = static_cast<Impl*>(data);
+                const gint64 elapsed = std::max<gint64>(0, g_get_monotonic_time() - self->fade_start_us);
+                const double t = std::min(1.0, static_cast<double>(elapsed) / static_cast<double>(kFadeDurationUs));
+                const double e = EaseOutCubic(t);
+                self->card_opacity = self->fade_from + (self->fade_to - self->fade_from) * e;
+                gtk_widget_set_opacity(widget, self->card_opacity);
+                if (t >= 1.0) {
+                    self->fade_tick_id = 0;
+                    self->card_opacity = self->fade_to;
+                    gtk_widget_set_opacity(widget, self->card_opacity);
+                    if (self->is_fading_out) {
+                        self->is_fading_out = false;
+                        self->CompleteHideNow();
+                    }
+                    return G_SOURCE_REMOVE;
+                }
+                return G_SOURCE_CONTINUE;
+            },
+            this, nullptr);
+    }
+
+    void CompleteHideNow() {
+        StopResizeAnimation();
+        StopFadeAnimation();
+        ResetGeometry();
+        phase = Phase::kPreview;
+        use_current_field = false;
+        card_opacity = 0.0;
+        if (card) gtk_widget_set_opacity(card, 0.0);
+        if (window) {
+            suppress_close_cancel = true;
+            gtk_widget_set_visible(window, FALSE);
+            suppress_close_cancel = false;
+        }
     }
 
     void ApplyCanvasSize(bool force) {
         GdkRectangle mon{};
         GetPrimaryMonitorGeometry(mon);
         const int next_w = std::min(kMaxLogicalW, std::max(kMinConfirmW, mon.width - 48));
-        const int next_h = std::min(kMaxBodyH + kConfirmFailureFooterH,
-                                    std::max(kMinBodyH + kConfirmFailureFooterH, mon.height - 96));
-        const bool changed = force || (next_w != canvas_w || next_h != canvas_h);
+        constexpr int kScreenMargin = 28;
+        const int next_max_body_h = std::max(
+            kMinBodyH,
+            mon.height - std::max(120, kScreenMargin * 2 + kConfirmFailureFooterH));
+        const int next_h = std::min(mon.height - kScreenMargin * 2, next_max_body_h + kConfirmFailureFooterH);
+        const bool changed = force || (next_w != canvas_w || next_h != canvas_h || next_max_body_h != max_body_h);
         canvas_w = next_w;
+        max_body_h = next_max_body_h;
         canvas_h = next_h;
         if (!changed) return;
 
         have_canvas_anchor = false;
+        if (preview_scroller) {
+            gtk_scrolled_window_set_max_content_height(
+                GTK_SCROLLED_WINDOW(preview_scroller), std::max(48, max_body_h - 48));
+        }
         if (canvas_scroller) {
             gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(canvas_scroller), -1);
             gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_w);
@@ -760,7 +918,7 @@ struct OverlayWindow::Impl {
 
     void ApplyCardMargins() {
         if (!card) return;
-        const int max_body_band = std::min(kMaxBodyH, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+        const int max_body_band = std::min(max_body_h, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
         int local_x = 0;
         int local_y = 0;
         switch (position) {
@@ -794,10 +952,94 @@ struct OverlayWindow::Impl {
         card_local_y = local_y;
         have_card_anchor = true;
 
-        gtk_widget_set_margin_start(card, card_local_x);
-        gtk_widget_set_margin_end(card, std::max(0, canvas_w - card_local_x - card_w));
-        gtk_widget_set_margin_top(card, card_local_y);
-        gtk_widget_set_margin_bottom(card, std::max(0, canvas_h - card_local_y - total_h));
+        const bool can_animate =
+            have_cur_rect && window && gtk_widget_get_visible(window) && !is_fading_out &&
+            phase != Phase::kConfirmation;
+        if (!can_animate) {
+            StopResizeAnimation();
+            cur_x = static_cast<double>(card_local_x);
+            cur_y = static_cast<double>(card_local_y);
+            cur_w = static_cast<double>(card_w);
+            cur_h = static_cast<double>(total_h);
+            have_cur_rect = true;
+            SetCardRectMargins(card_local_x, card_local_y, card_w, total_h);
+            return;
+        }
+
+        // Snap width/x immediately so GtkLabel wraps directly at the target
+        // width without temporarily overflowing into extra lines mid-animation,
+        // and smoothly animate height/y transitions.
+        cur_x = static_cast<double>(card_local_x);
+        cur_w = static_cast<double>(card_w);
+
+        if (resize_tick_id != 0 &&
+            std::abs(resize_to_y - card_local_y) < 0.5 &&
+            std::abs(resize_to_h - total_h) < 0.5) {
+            resize_from_x = cur_x;
+            resize_to_x = cur_x;
+            resize_from_w = cur_w;
+            resize_to_w = cur_w;
+            SetCardRectMargins(
+                card_local_x,
+                static_cast<int>(std::lround(cur_y)),
+                card_w,
+                static_cast<int>(std::lround(cur_h)));
+            return;
+        }
+
+        const bool changed =
+            std::abs(cur_y - card_local_y) >= 0.5 ||
+            std::abs(cur_h - total_h) >= 0.5;
+        if (!changed) {
+            StopResizeAnimation();
+            cur_y = static_cast<double>(card_local_y);
+            cur_h = static_cast<double>(total_h);
+            SetCardRectMargins(card_local_x, card_local_y, card_w, total_h);
+            return;
+        }
+
+        StopResizeAnimation();
+        resize_from_x = cur_x;
+        resize_from_y = cur_y;
+        resize_from_w = cur_w;
+        resize_from_h = cur_h;
+        resize_to_x = static_cast<double>(card_local_x);
+        resize_to_y = static_cast<double>(card_local_y);
+        resize_to_w = static_cast<double>(card_w);
+        resize_to_h = static_cast<double>(total_h);
+        SetCardRectMargins(
+            card_local_x,
+            static_cast<int>(std::lround(cur_y)),
+            card_w,
+            static_cast<int>(std::lround(cur_h)));
+        resize_start_us = g_get_monotonic_time();
+        resize_tick_id = gtk_widget_add_tick_callback(
+            card,
+            [](GtkWidget*, GdkFrameClock*, gpointer data) -> gboolean {
+                auto* self = static_cast<Impl*>(data);
+                const gint64 elapsed = std::max<gint64>(0, g_get_monotonic_time() - self->resize_start_us);
+                const double t = std::min(1.0, static_cast<double>(elapsed) / static_cast<double>(kResizeDurationUs));
+                const double e = EaseOutCubic(t);
+                self->cur_x = self->resize_from_x + (self->resize_to_x - self->resize_from_x) * e;
+                self->cur_y = self->resize_from_y + (self->resize_to_y - self->resize_from_y) * e;
+                self->cur_w = self->resize_from_w + (self->resize_to_w - self->resize_from_w) * e;
+                self->cur_h = self->resize_from_h + (self->resize_to_h - self->resize_from_h) * e;
+                self->SetCardRectMargins(
+                    static_cast<int>(std::lround(self->cur_x)),
+                    static_cast<int>(std::lround(self->cur_y)),
+                    static_cast<int>(std::lround(self->cur_w)),
+                    static_cast<int>(std::lround(self->cur_h)));
+                if (t >= 1.0) {
+                    self->resize_tick_id = 0;
+                    self->cur_x = self->resize_to_x;
+                    self->cur_y = self->resize_to_y;
+                    self->cur_w = self->resize_to_w;
+                    self->cur_h = self->resize_to_h;
+                    return G_SOURCE_REMOVE;
+                }
+                return G_SOURCE_CONTINUE;
+            },
+            this, nullptr);
     }
 
     bool ComputeDimensions(const std::string& value, bool keep_existing_body) {
@@ -811,7 +1053,7 @@ struct OverlayWindow::Impl {
 
         if (!keep_existing_body) {
             int single_w = 0, single_h = 0;
-            MeasurePangoText(value, 0, single_w, single_h);
+            MeasureLabelText(value, 0, single_w, single_h);
 
             // Snap to 3 discrete width tiers so streaming partials stay calm
             // inside the fixed-size transparent canvas.
@@ -826,35 +1068,35 @@ struct OverlayWindow::Impl {
             } else if (needed_w <= tier2) {
                 w = tier2;
             }
+            if (floor_card_w > 0) {
+                w = std::max(w, floor_card_w);
+            }
+            w = std::min(w, canvas_w);
 
             const int wrap_w = std::max(120, w - side_chrome);
             int text_w = single_w, text_h = single_h;
             if (single_w > wrap_w || value.find('\n') != std::string::npos) {
-                MeasurePangoText(value, wrap_w, text_w, text_h);
+                MeasureLabelText(value, wrap_w, text_w, text_h);
             }
             const int hint_h = hint.empty() ? 0 : 22;
-            const int header_h = (!FormatDeviceStatusText(device_id).empty() ||
-                                  !active_output_mode_text.empty())
-                                     ? 18
-                                     : 0;
-            const int raw_h = std::clamp(text_h + hint_h + header_h + 44, kMinBodyH, kMaxBodyH);
-            int h = kMinBodyH;
-            if (raw_h > kMinBodyH) {
-                const int extra = raw_h - kMinBodyH;
-                const int steps = (extra + 35) / 36;
-                h = std::min(kMaxBodyH, kMinBodyH + steps * 36);
-            }
-            if (floor_card_w > 0) {
-                w = std::max(w, floor_card_w);
+            int h = std::clamp(text_h + hint_h + 60, kMinBodyH, max_body_h);
+            if (floor_body_h > 0) {
                 h = std::max(h, floor_body_h);
             }
-            card_w = std::min(w, canvas_w);
+            card_w = w;
             body_h = std::min(h, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
             floor_card_w = card_w;
             floor_body_h = body_h;
         } else {
             if (phase == Phase::kConfirmation) {
                 card_w = std::min(canvas_w, std::max(card_w, kMinConfirmW));
+                const int wrap_w = std::max(120, card_w - side_chrome);
+                int text_w = 0, text_h = 0;
+                MeasureLabelText(value, wrap_w, text_w, text_h);
+                const int min_confirm_body_h = std::clamp(text_h + 60, kMinBodyH, max_body_h);
+                body_h = std::min(std::max(body_h, min_confirm_body_h),
+                                  std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+                floor_body_h = std::max(floor_body_h, body_h);
             }
         }
 
@@ -864,10 +1106,14 @@ struct OverlayWindow::Impl {
         total_h = std::min(canvas_h, body_h + footer_h);
 
         if (draft_scroller && phase == Phase::kConfirmation) {
-            const int editor_h = std::clamp(body_h - 46, 44, 200);
+            const int wrap_w = std::max(120, card_w - side_chrome);
+            int draft_w = 0, draft_h = 0;
+            MeasureLabelText(value, wrap_w, draft_w, draft_h);
+            const int max_editor_h = std::clamp(body_h - 44, 48, max_body_h - 44);
+            const int min_editor_h = std::clamp(draft_h + 16, 48, max_editor_h);
             gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), -1);
-            gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), editor_h);
-            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), editor_h);
+            gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), min_editor_h);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), max_editor_h);
         }
         ApplyCardMargins();
         return (card_w != prev_w || total_h != prev_total_h || card_local_x != prev_x || card_local_y != prev_y);
@@ -878,7 +1124,7 @@ struct OverlayWindow::Impl {
         GetPrimaryMonitorGeometry(mon);
         constexpr int margin_x = 24;
         constexpr int margin_y = 48;
-        const int max_body_band = std::min(kMaxBodyH, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
+        const int max_body_band = std::min(max_body_h, std::max(kMinBodyH, canvas_h - kConfirmFailureFooterH));
 
         int x = mon.x + (mon.width - canvas_w) / 2;
         int y = mon.y + (mon.height - max_body_band) / 2;
@@ -1052,7 +1298,11 @@ struct OverlayWindow::Impl {
                             bool show_output_mode) {
         EnsureWindow();
         const bool was_visible = gtk_widget_get_visible(window);
+        const bool was_fading_out = is_fading_out;
         const bool was_confirmation = (phase == Phase::kConfirmation);
+        if (was_fading_out) {
+            StopFadeAnimation();
+        }
         phase = (mode == IndicatorMode::kCountdown) ? Phase::kCountdown : Phase::kPreview;
         indicator_mode = mode;
         text = value.empty() ? "Listening…" : value;
@@ -1085,11 +1335,19 @@ struct OverlayWindow::Impl {
         if (!was_visible || !have_canvas_anchor) {
             ApplyWindowHintsAndPosition();
             if (!was_visible) {
+                card_opacity = 0.0;
+                if (card) gtk_widget_set_opacity(card, 0.0);
                 gtk_widget_set_visible(window, TRUE);
             }
+            StartFade(1.0, false);
             ScheduleRepositionIdle();
-        } else if (was_confirmation) {
-            UpdateInputMaskAndFocus();
+        } else {
+            if (was_fading_out || card_opacity < 0.995) {
+                StartFade(1.0, false);
+            }
+            if (was_confirmation) {
+                UpdateInputMaskAndFocus();
+            }
         }
     }
 
@@ -1101,7 +1359,11 @@ struct OverlayWindow::Impl {
         CancelTimers();
         EnsureWindow();
         const bool was_visible = gtk_widget_get_visible(window);
-        const bool keep_body = (phase == Phase::kCountdown && was_visible);
+        const bool was_fading_out = is_fading_out;
+        if (was_fading_out) {
+            StopFadeAnimation();
+        }
+        const bool keep_body = (phase == Phase::kCountdown && was_visible && !was_fading_out);
         if (phase != Phase::kCountdown) {
             countdown_progress = 1.0;
         }
@@ -1141,10 +1403,16 @@ struct OverlayWindow::Impl {
         if (!was_visible || !have_canvas_anchor) {
             ApplyWindowHintsAndPosition();
             if (!was_visible) {
+                card_opacity = 0.0;
+                if (card) gtk_widget_set_opacity(card, 0.0);
                 gtk_widget_set_visible(window, TRUE);
             }
+            StartFade(1.0, false);
             ScheduleRepositionIdle();
         } else {
+            if (was_fading_out || card_opacity < 0.995) {
+                StartFade(1.0, false);
+            }
             UpdateInputMaskAndFocus();
         }
     }
@@ -1152,14 +1420,17 @@ struct OverlayWindow::Impl {
     void HideWindow() {
         CancelTimers();
         StopListeningAnimation();
-        ResetGeometry();
-        phase = Phase::kPreview;
-        use_current_field = false;
-        if (window) {
-            suppress_close_cancel = true;
-            gtk_widget_set_visible(window, FALSE);
-            suppress_close_cancel = false;
+        if (!window || !gtk_widget_get_visible(window)) {
+            CompleteHideNow();
+            return;
         }
+        // Release focus immediately when leaving interactive confirmation so
+        // pasting returns to the previously focused app without delay.
+        if (phase == Phase::kConfirmation) {
+            CompleteHideNow();
+            return;
+        }
+        StartFade(0.0, true);
     }
 
     void CancelTimers() {
@@ -1189,6 +1460,8 @@ struct OverlayWindow::Impl {
     void Shutdown() {
         CancelTimers();
         StopListeningAnimation();
+        StopResizeAnimation();
+        StopFadeAnimation();
         if (window) {
             suppress_close_cancel = true;
             gtk_window_destroy(GTK_WINDOW(window));
@@ -1196,8 +1469,11 @@ struct OverlayWindow::Impl {
             canvas_scroller = nullptr;
             canvas_box = nullptr;
             card = nullptr;
+            body_overlay = nullptr;
             header_box = nullptr;
+            device_status_box = nullptr;
             device_status_label = nullptr;
+            battery_indicator = nullptr;
             output_mode_label = nullptr;
             body_box = nullptr;
             indicator = nullptr;
