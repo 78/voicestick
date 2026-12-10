@@ -13,6 +13,7 @@
 #include <richedit.h>
 #include <utility>
 #include <wincodec.h>
+#include <windowsx.h>
 #include <wrl/client.h>
 
 #pragma comment(lib, "D2d1.lib")
@@ -392,14 +393,7 @@ void OverlayWindow::ShowPausedFinal(const std::string& text, bool supports_shake
         // WM_SETFONT can restore RichEdit's automatic black text, which is the
         // layered window's transparent color.
         SetDraftTextColor(draft_edit_, SCF_ALL);
-        SendMessageW(draft_edit_, EM_SETSEL, 0, -1);
-        PARAFORMAT2 paragraph{};
-        paragraph.cbSize = sizeof(paragraph);
-        paragraph.dwMask = PFM_ALIGNMENT | PFM_LINESPACING;
-        paragraph.wAlignment = PFA_CENTER;
-        paragraph.bLineSpacingRule = 5;
-        paragraph.dyLineSpacing = kDraftLineSpacing;
-        SendMessageW(draft_edit_, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph));
+        SetDraftParagraphFormat();
         SendMessageW(draft_edit_, EM_SETSEL, 0, 0);
         SendMessageW(draft_edit_, EM_EMPTYUNDOBUFFER, 0, 0);
     }
@@ -411,9 +405,10 @@ void OverlayWindow::ShowPausedFinal(const std::string& text, bool supports_shake
     mode_ = Mode::kPaused;
     text_ = text_wide;
     output_mode_.clear();
+    InvalidateStaticLayer();
     SetConfirmationMode(true);
 
-    for (HWND control : {draft_edit_, cancel_button_, send_button_}) {
+    for (HWND control : {cancel_button_, send_button_}) {
         ShowWindow(control, SW_SHOWNA);
     }
     if (keep_body) LayoutConfirmationControls();
@@ -473,6 +468,11 @@ bool OverlayWindow::HandleDialogMessage(MSG* message) {
         if (on_cancel_confirmation) on_cancel_confirmation();
         return true;
     }
+    if (!editing_draft_ && message->message == WM_KEYDOWN && message->wParam == VK_TAB &&
+        (message->hwnd == hwnd_ || IsChild(hwnd_, message->hwnd))) {
+        BeginDraftEditing();
+        return true;
+    }
     return IsDialogMessageW(hwnd_, message);
 }
 
@@ -513,10 +513,20 @@ bool OverlayWindow::CreateConfirmationControls() {
     return false;
 }
 
+void OverlayWindow::BeginDraftEditing() {
+    if (!confirmation_active_ || editing_draft_) return;
+    editing_draft_ = true;
+    ShowWindow(draft_edit_, SW_SHOWNA);
+    LayoutConfirmationControls();
+    SetFocus(draft_edit_);
+}
+
 void OverlayWindow::SetConfirmationMode(bool active) {
     if (confirmation_active_ == active) return;
     confirmation_active_ = active;
     if (!active) {
+        editing_draft_ = false;
+        draft_area_ = {};
         retrying_paste_ = false;
         for (HWND control : {draft_edit_, confirmation_status_, cancel_button_, send_button_}) {
             ShowWindow(control, SW_HIDE);
@@ -543,9 +553,27 @@ void OverlayWindow::SetConfirmationFonts() {
         font = new_font;
     };
     set_font(draft_font_, kTextFontSize, FW_NORMAL, ANTIALIASED_QUALITY, draft_edit_);
-    if (draft_edit_) SetDraftTextColor(draft_edit_, SCF_ALL);
+    if (draft_edit_) {
+        SetDraftTextColor(draft_edit_, SCF_ALL);
+        SetDraftParagraphFormat();
+    }
     set_font(action_font_, 20, FW_MEDIUM, CLEARTYPE_QUALITY, cancel_button_, send_button_);
     set_font(status_font_, 14, FW_MEDIUM, CLEARTYPE_QUALITY, confirmation_status_);
+}
+
+void OverlayWindow::SetDraftParagraphFormat() {
+    CHARRANGE selection{};
+    SendMessageW(draft_edit_, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    SendMessageW(draft_edit_, EM_SETSEL, 0, -1);
+    PARAFORMAT2 paragraph{};
+    paragraph.cbSize = sizeof(paragraph);
+    paragraph.dwMask = PFM_ALIGNMENT | PFM_LINESPACING;
+    paragraph.wAlignment = PFA_CENTER;
+    paragraph.bLineSpacingRule = 4;  // Exact line spacing in twips.
+    const auto line_height = std::lround(DpF(kTextFontSize) * kTextLineHeightMultiplier + DpF(kMultilineGap));
+    paragraph.dyLineSpacing = MulDiv(line_height, 1440, dpi_);
+    SendMessageW(draft_edit_, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph));
+    SendMessageW(draft_edit_, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
 }
 
 int OverlayWindow::ConfirmationButtonWidth(std::wstring_view title) {
@@ -590,16 +618,16 @@ void OverlayWindow::LayoutConfirmationControls() {
     const int width = std::max(body_width, margin * 2 + send_width + gap + cancel_width);
     const int right = width - margin;
     const int text_width = std::max(1, width - text_left - Dp(kHorizontalPadding));
-    const int editor_extra = Dp(12);
-    const int editor_width = text_width + editor_extra * 2;
-
-    // Measure RichEdit at its final width with enough height to hide an unnecessary scrollbar.
-    const int max_editor_height = std::max(1, max_content_height_ - vertical_padding * 2);
-    SetWindowPos(draft_edit_, nullptr, 0, 0, editor_width, max_editor_height,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-    draft_requested_height_ = 0;
-    SendMessageW(draft_edit_, EM_REQUESTRESIZE, 0, 0);
-    const int draft_height = draft_requested_height_ > 0 ? draft_requested_height_ : body_text_height_;
+    int draft_height = body_text_height_;
+    if (editing_draft_) {
+        // Measure RichEdit at its final width with enough height to hide an unnecessary scrollbar.
+        const int max_editor_height = std::max(1, max_content_height_ - vertical_padding * 2);
+        SetWindowPos(draft_edit_, nullptr, 0, 0, text_width, max_editor_height,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        draft_requested_height_ = 0;
+        SendMessageW(draft_edit_, EM_REQUESTRESIZE, 0, 0);
+        if (draft_requested_height_ > 0) draft_height = draft_requested_height_;
+    }
     const int body_height = std::min(max_content_height_,
         std::max(preview_height, draft_height + vertical_padding * 2));
     const int control_top = std::max(vertical_padding, (body_height - draft_height) / 2);
@@ -610,8 +638,9 @@ void OverlayWindow::LayoutConfirmationControls() {
     const int y = std::max(static_cast<int>(work_area.top) + Dp(kPositionMargin),
         std::min(target_window_y_ + shadow, static_cast<int>(work_area.bottom) - Dp(kPositionMargin) - height));
     SetSurfaceBounds(x, y, width, height);
-    MoveWindow(draft_edit_, text_left - editor_extra, control_top, editor_width,
-               body_height - control_top - vertical_padding, TRUE);
+    draft_area_ = {text_left, vertical_padding, text_left + text_width, body_height - vertical_padding};
+    MoveWindow(draft_edit_, text_left, control_top, text_width,
+               std::max(1, body_height - control_top - vertical_padding), TRUE);
     MoveWindow(confirmation_status_, Dp(24), body_height, width - Dp(48), Dp(19), TRUE);
     MoveWindow(cancel_button_, right - send_width - gap - cancel_width, button_top,
                cancel_width, button_height, TRUE);
@@ -748,6 +777,7 @@ void OverlayWindow::SetThemeColor(OverlayThemeColor color) {
 void OverlayWindow::SetPosition(OverlayPosition position) {
     if (position_ == position) return;
     position_ = position;
+    preview_top_anchor_.reset();
     if (mode_ != Mode::kHidden) Reposition();
 }
 
@@ -783,6 +813,7 @@ void OverlayWindow::Hide(std::function<void()> on_hidden) {
     target_window_height_ = 0;
     target_window_x_ = 0;
     target_window_y_ = 0;
+    preview_top_anchor_.reset();
     resize_animation_.reset();
     ReleaseFrameBitmap();
     auto callback = std::exchange(pending_callback_, {});
@@ -809,20 +840,23 @@ void OverlayWindow::OnTimer(UINT_PTR timer_id) {
 void OverlayWindow::OnPaint() {
     PAINTSTRUCT ps{};
     const auto dc = BeginPaint(hwnd_, &ps);
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    int body_height = client.bottom;
     if (confirmation_active_) {
         SetDCBrushColor(dc, BackgroundColor());
         FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        body_height -= Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
+    }
+    if (!editing_draft_) {
+        PaintBody(dc, client.right, body_height);
+    } else {
         Gdiplus::Graphics graphics(dc);
         graphics.SetPageUnit(Gdiplus::UnitPixel);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         const int indicator = Dp(kIndicatorSize);
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const int body_height = client.bottom - Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
         PaintStatusHeader(graphics, client.right);
         PaintIndicator(graphics, Dp(kHorizontalPadding), (body_height - indicator) / 2, indicator);
-    } else {
-        PaintPreview(dc);
     }
     EndPaint(hwnd_, &ps);
 }
@@ -830,7 +864,9 @@ void OverlayWindow::OnPaint() {
 void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& output_mode,
                          bool animate_resize) {
     const bool was_animating = mode_ == Mode::kListening || mode_ == Mode::kCountdown;
-    const bool continue_listening = mode_ == Mode::kListening && mode == Mode::kListening;
+    const bool updating_preview = animate_resize && mode_ == Mode::kListening && mode == Mode::kListening;
+    const bool ending_preview = mode_ == Mode::kListening && mode == Mode::kCountdown;
+    if (!updating_preview && !ending_preview) preview_top_anchor_.reset();
     KillTimer(hwnd_, kAutoHideTimerId);
     SetConfirmationMode(false);
     pending_callback_ = {};
@@ -838,7 +874,7 @@ void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& 
     text_ = Utf16FromUtf8(text);
     output_mode_ = Utf16FromUtf8(output_mode);
     InvalidateStaticLayer();
-    Reposition(animate_resize && continue_listening);
+    Reposition(updating_preview);
 
     if (mode == Mode::kListening || mode == Mode::kCountdown) {
         if (!was_animating) SetTimer(hwnd_, kAnimationTimerId, kAnimationStepMs, nullptr);
@@ -850,6 +886,7 @@ void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& 
 void OverlayWindow::Reposition(bool animate_resize) {
     const UINT previous_dpi = dpi_;
     RefreshDpi();
+    if (dpi_ != previous_dpi) preview_top_anchor_.reset();
     animate_resize = animate_resize && dpi_ == previous_dpi && IsWindowVisible(hwnd_);
 
     RECT work_area = GetWorkAreaForWindow(parent_ ? parent_ : hwnd_);
@@ -890,15 +927,15 @@ void OverlayWindow::Reposition(bool animate_resize) {
                         text_.find(L'\n') != std::wstring::npos;
     const auto laid_out_text = should_wrap_text_
         ? MeasureText(text_, text_font_size, static_cast<float>(text_width), true,
-                      text_line_height + DpF(kMultilineGap), text_baseline + DpF(kMultilineGap) / 2)
+                      text_line_height + DpF(kMultilineGap), text_baseline)
         : single_line_text;
     const float text_height = laid_out_text.height;
     body_text_height_ = static_cast<int>(std::ceil(text_height));
     const int footer = can_confirm ? Dp(kPasteFailureFooterHeight) : 0;
     max_content_height_ = std::max(min_content_height,
         screen_h - std::max(Dp(120), Dp(kPositionMargin * 2) + footer) - shadow_padding * 2);
-    const int desired_content_height = static_cast<int>(std::ceil(
-        vertical_padding * 2 + std::max(text_height, static_cast<float>(indicator_size))));
+    const int desired_content_height = std::max(vertical_padding * 2 + indicator_size,
+        static_cast<int>(std::ceil(TextTop() + text_height + vertical_padding)));
 
     // Keep the body height stable through partial results and confirmation.
     const int previous_height = largest_visible_height_;
@@ -909,9 +946,10 @@ void OverlayWindow::Reposition(bool animate_resize) {
     target_window_height_ = largest_visible_height_ + shadow_padding * 2;
     const POINT origin = TargetWindowOrigin(work_area, target_window_width_, target_window_height_);
     target_window_x_ = origin.x;
-    target_window_y_ = std::max(static_cast<int>(work_area.top) + Dp(kPositionMargin),
-        std::min(static_cast<int>(origin.y),
-                 static_cast<int>(work_area.bottom) - Dp(kPositionMargin) - target_window_height_ - footer));
+    const int top_limit = work_area.top + Dp(kPositionMargin);
+    if (!preview_top_anchor_) preview_top_anchor_ = std::max(top_limit, static_cast<int>(origin.y));
+    const int bottom_limit = work_area.bottom - Dp(kPositionMargin) - target_window_height_ - footer;
+    target_window_y_ = std::max(top_limit, std::min(*preview_top_anchor_, bottom_limit));
 
     if (!animate_resize) resize_animation_.reset();
     if (confirmation_active_) {
@@ -940,13 +978,10 @@ void OverlayWindow::ApplyPreviewSize(int width, int height) {
     const int shadow_padding = Dp(kShadowPadding);
     const int target_width = target_window_width_ - shadow_padding * 2;
     const int x = target_window_x_ + shadow_padding + VisualOffsetX(target_width, width);
-    int y = target_window_y_ + shadow_padding;
-    const int height_difference = largest_visible_height_ - height;
-    if (position_ == OverlayPosition::kCenter) {
-        y += height_difference / 2;
-    } else if (position_ == OverlayPosition::kBottomLeft || position_ == OverlayPosition::kBottomRight) {
-        y += height_difference;
-    }
+    // Keep the original top edge until the growing overlay runs out of room below it.
+    const int offset_from_anchor = preview_top_anchor_.value_or(target_window_y_) - target_window_y_;
+    const int y = target_window_y_ + shadow_padding +
+        std::clamp(offset_from_anchor, 0, std::max(0, largest_visible_height_ - height));
     SetSurfaceBounds(x, y, width, height);
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
@@ -1019,6 +1054,11 @@ float OverlayWindow::DpF(int px) const {
     return ScaleF(px, dpi_);
 }
 
+float OverlayWindow::TextTop() const {
+    const float single_line_height = std::ceil(DpF(kTextFontSize) * kTextLineHeightMultiplier);
+    return std::max(DpF(kVerticalPadding), (DpF(kMinContentHeight) - single_line_height) / 2.0f);
+}
+
 void OverlayWindow::SetSurfaceBounds(int x, int y, int width, int height) {
     RECT current{};
     GetWindowRect(hwnd_, &current);
@@ -1035,13 +1075,10 @@ void OverlayWindow::SetSurfaceBounds(int x, int y, int width, int height) {
     }
 }
 
-void OverlayWindow::PaintPreview(HDC dc) {
-    RECT rect{};
-    GetClientRect(hwnd_, &rect);
-    const int width = rect.right;
-    const int height = rect.bottom;
+void OverlayWindow::PaintBody(HDC dc, int width, int height) {
     if (width <= 0 || height <= 0) return;
     if (!EnsureFrameBitmap(width, height)) {
+        const RECT rect{0, 0, width, height};
         SetDCBrushColor(dc, BackgroundColor());
         FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         return;
@@ -1184,35 +1221,27 @@ void OverlayWindow::PaintText(void* bits, int width, int height) {
     const float text_font_size = DpF(kTextFontSize);
     const float extra_gap = should_wrap_text_ ? DpF(kMultilineGap) : 0;
     const float text_line_height = text_font_size * kTextLineHeightMultiplier + extra_gap;
-    const float text_baseline = text_font_size * kTextBaselineMultiplier + extra_gap / 2;
+    const float text_baseline = text_font_size * kTextBaselineMultiplier;
     auto text_format = CreateTextFormat(text_font_size);
     auto text_layout = CreateTextLayout(text_, text_format.Get(), layout_width,
                                         should_wrap_text_, text_line_height,
                                         text_baseline);
-    TextLayoutSize text_metrics;
-    if (text_layout) {
+    if (text_layout && resize_animation_ && !should_wrap_text_) {
         DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(text_layout->GetMetrics(&metrics))) {
-            text_metrics.width =
-                std::ceil(std::max(metrics.width, metrics.widthIncludingTrailingWhitespace));
-            text_metrics.height = std::ceil(metrics.height);
-            text_metrics.line_count = std::max<UINT32>(1, metrics.lineCount);
-            if (resize_animation_ && !should_wrap_text_ && text_metrics.width > text_width) {
-                text_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            }
+        if (SUCCEEDED(text_layout->GetMetrics(&metrics)) && metrics.widthIncludingTrailingWhitespace > text_width) {
+            text_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }
 
-    const float top = device_label_.empty() && output_mode_.empty() ? 0.0f : DpF(kVerticalPadding);
-    const float block_y = std::max(top, (static_cast<float>(height) - text_metrics.height) / 2.0f);
+    const float text_top = TextTop();
     auto render_target = CreateBitmapRenderTarget(bits, width, height);
     if (!render_target.target || !render_target.bitmap) return;
     const D2D1_RECT_F text_clip = resize_animation_
-        ? D2D1::RectF(text_x, top, text_x + std::max(0.0f, text_width), static_cast<float>(height))
+        ? D2D1::RectF(text_x, text_top, text_x + std::max(0.0f, text_width), static_cast<float>(height))
         : D2D1::RectF(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
     render_target.target->BeginDraw();
     render_target.target->PushAxisAlignedClip(text_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    DrawTextLayout(render_target.target.Get(), text_layout.Get(), text_x, block_y,
+    DrawTextLayout(render_target.target.Get(), text_layout.Get(), text_x, text_top,
                    kTextAlpha, kInkRgb);
     render_target.target->PopAxisAlignedClip();
     if (SUCCEEDED(render_target.target->EndDraw())) {
@@ -1332,6 +1361,7 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
 
 void OverlayWindow::OnDpiChanged(UINT new_dpi, const RECT* suggested_rect) {
     dpi_ = new_dpi != 0 ? new_dpi : 96;
+    preview_top_anchor_.reset();
     ReleaseFrameBitmap();
     if (mode_ != Mode::kHidden) {
         largest_visible_height_ = 0;
@@ -1360,14 +1390,26 @@ LRESULT CALLBACK OverlayWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(hwnd, &point);
-            return ChildWindowFromPoint(hwnd, point) == self->draft_edit_ ? MA_ACTIVATE : MA_NOACTIVATE;
+            const bool edit_hit = self->editing_draft_ ? ChildWindowFromPoint(hwnd, point) == self->draft_edit_
+                                                       : PtInRect(&self->draft_area_, point) != FALSE;
+            return edit_hit ? MA_ACTIVATE : MA_NOACTIVATE;
         }
         return MA_NOACTIVATE;
     case WM_ACTIVATE:
-        if (self->confirmation_active_ && LOWORD(wp) != WA_INACTIVE) {
+        if (self->editing_draft_ && LOWORD(wp) != WA_INACTIVE) {
             SetFocus(self->draft_edit_);
         }
         break;
+    case WM_LBUTTONDOWN: {
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (self->confirmation_active_ && !self->editing_draft_ && PtInRect(&self->draft_area_, point)) {
+            self->BeginDraftEditing();
+            MapWindowPoints(hwnd, self->draft_edit_, &point, 1);
+            SendMessageW(self->draft_edit_, msg, wp, MAKELPARAM(point.x, point.y));
+            return 0;
+        }
+        break;
+    }
     case WM_COMMAND:
         if (!self->confirmation_active_) break;
         if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == self->draft_edit_) {

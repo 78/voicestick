@@ -60,7 +60,7 @@ private:
     POINT TargetWindowOrigin(const RECT& work_area, int width, int height) const;
     int VisualOffsetX(int width, int visual_width) const;
     void SetSurfaceBounds(int x, int y, int width, int height);
-    void PaintPreview(HDC dc);
+    void PaintBody(HDC dc, int width, int height);
     bool EnsureFrameBitmap(int width, int height);
     void ReleaseFrameBitmap();
     void InvalidateStaticLayer();
@@ -68,13 +68,16 @@ private:
     void RefreshDpi();
     int Dp(int px) const;
     float DpF(int px) const;
+    float TextTop() const;
     void PaintShadow(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds);
     void PaintText(void* bits, int width, int height);
     void PaintStatusHeader(Gdiplus::Graphics& graphics, int width) const;
     void PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size);
 
     bool CreateConfirmationControls();
+    void BeginDraftEditing();
     void SetConfirmationFonts();
+    void SetDraftParagraphFormat();
     int ConfirmationButtonWidth(std::wstring_view title);
     int MinimumConfirmationWidth();
     void SetConfirmationMode(bool active);
@@ -101,6 +104,8 @@ private:
     HFONT status_font_ = nullptr;
     UINT confirmation_font_dpi_ = 0;
     bool confirmation_active_ = false;
+    bool editing_draft_ = false;
+    RECT draft_area_{};
     bool retrying_paste_ = false;
     Mode mode_ = Mode::kHidden;
     std::wstring text_;
@@ -118,6 +123,7 @@ private:
     int target_window_height_ = 0;
     int target_window_x_ = 0;
     int target_window_y_ = 0;
+    std::optional<int> preview_top_anchor_;
     struct ResizeAnimation {
         SIZE from;
         std::chrono::steady_clock::time_point started_at;
@@ -143,9 +149,9 @@ private:
     static constexpr int kAnimationStepMs = 15;
     static constexpr int kResizeAnimationMs = 180;
     static constexpr int kCornerRadius = 24;
-    static constexpr int kMinContentWidth = 400;
+    static constexpr int kMinContentWidth = 360;
     static constexpr int kMinWidthLimit = 645;
-    static constexpr int kMaxWidthLimit = 960;
+    static constexpr int kMaxWidthLimit = 720;
     static constexpr int kMinContentHeight = 112;
     static constexpr int kHorizontalPadding = 32;
     static constexpr int kVerticalPadding = 24;
@@ -155,7 +161,6 @@ private:
     static constexpr float kTextLineHeightMultiplier = 1.2f;
     static constexpr float kTextBaselineMultiplier = 0.92f;
     static constexpr int kMultilineGap = 4;
-    static constexpr int kDraftLineSpacing = 22; // Twentieths of a line.
     static constexpr int kConfirmationFooterHeight = 50;
     static constexpr int kPasteFailureFooterHeight = 68;
     static constexpr BYTE kBackgroundAlpha = 242;

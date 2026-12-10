@@ -4,7 +4,7 @@ enum VoiceOverlayStyle {
     static let textFont = NSFont.systemFont(ofSize: 30)
     static let textColor = NSColor.black.withAlphaComponent(0.68)
     static let cornerRadius: CGFloat = 24
-    static let maxWidth: CGFloat = 645
+    static let maxWidth: CGFloat = 720
     static let screenMargin: CGFloat = 28
 
     static func frameOrigin(

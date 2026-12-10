@@ -33,7 +33,7 @@ final class OverlayController {
     private let verticalPadding: CGFloat = 24
     private let indicatorWidth: CGFloat = 34
     private let contentSpacing: CGFloat = 16
-    private let minWidth: CGFloat = 400
+    private let minWidth: CGFloat = 360
     private let minHeight: CGFloat = 112
     private let textLineHeightMultiple: CGFloat = 1.1
     private var themeColor: OverlayThemeColor = .white

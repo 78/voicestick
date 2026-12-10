@@ -143,9 +143,10 @@ struct OverlayWindow::Impl {
         kError,
     };
 
-    static constexpr int kMinLogicalW = 320;
+    static constexpr int kMinLogicalW = 360;
     static constexpr int kMinConfirmW = 400;
     static constexpr int kMaxLogicalW = 720;
+    static constexpr int kMiddleLogicalW = (kMinLogicalW + kMaxLogicalW) / 2;
     static constexpr int kMinBodyH = 112;
     static constexpr int kMaxBodyH = 280;
     static constexpr int kIndicatorSize = 34;
@@ -196,7 +197,7 @@ struct OverlayWindow::Impl {
 
     int canvas_w = kMaxLogicalW;
     int canvas_h = kMaxBodyH + kConfirmFailureFooterH;
-    int card_w = kMinConfirmW;
+    int card_w = kMinLogicalW;
     int body_h = kMinBodyH;
     int total_h = kMinBodyH;
     int card_local_x = 0;
@@ -814,8 +815,9 @@ struct OverlayWindow::Impl {
 
             // Snap to 3 discrete width tiers so streaming partials stay calm
             // inside the fixed-size transparent canvas.
-            const int tier1 = std::min(max_w, kMinConfirmW);
-            const int tier2 = std::min(max_w, 560);
+            const int minimum = phase == Phase::kConfirmation ? kMinConfirmW : kMinLogicalW;
+            const int tier1 = std::min(max_w, minimum);
+            const int tier2 = std::min(max_w, kMiddleLogicalW);
             const int tier3 = max_w;
             const int needed_w = single_w + side_chrome;
             int w = tier3;
