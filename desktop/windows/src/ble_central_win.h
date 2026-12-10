@@ -122,6 +122,7 @@ private:
     struct PendingConnection {
         std::string device_id;
         bool cancelled = false;
+        bool waiting_for_retry = false;
     };
 
     void StartScan();
@@ -138,8 +139,15 @@ private:
     winrt::fire_and_forget ConnectDeviceAsync(std::uint64_t bluetooth_address,
                                               BluetoothAddressKind address_kind,
                                               std::string local_name,
-                                              std::string device_id,
-                                              bool pairing);
+                                              std::shared_ptr<PendingConnection> pending,
+                                              bool pairing,
+                                              std::size_t retry_number = 0);
+    static winrt::fire_and_forget RetryConnectionAsync(std::weak_ptr<BleCentralWin> weak_self,
+                                                       std::uint64_t bluetooth_address,
+                                                       BluetoothAddressKind address_kind,
+                                                       std::string local_name,
+                                                       std::shared_ptr<PendingConnection> pending,
+                                                       std::size_t retry_number);
     void WriteDisplay(const std::string& device_id, std::shared_ptr<DeviceSession> session, const std::string& scene,
                       const std::string& text, std::uint64_t request, bool retry);
     void SendNopWindow(const std::string& device_id, std::shared_ptr<DeviceSession> session, bool active, bool retry = true);
@@ -191,7 +199,7 @@ private:
     std::set<std::string> paired_device_ids_;
     std::map<std::string, std::shared_ptr<DeviceSession>> sessions_by_device_id_;
     std::shared_ptr<FirmwareUpdateSession> firmware_update_session_;
-    std::map<std::uint64_t, PendingConnection> pending_connections_;
+    std::map<std::uint64_t, std::shared_ptr<PendingConnection>> pending_connections_;
     bool pairing_dialog_open_ = false;
     std::set<std::uint64_t> pairing_window_addresses_;
     BleAdvertisementScan scan_;

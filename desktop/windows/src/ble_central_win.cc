@@ -12,6 +12,7 @@
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <optional>
 #include <random>
@@ -46,6 +47,9 @@ constexpr std::chrono::milliseconds kServiceDiscoveryTimeout{8000};
 constexpr std::chrono::milliseconds kCharacteristicDiscoveryTimeout{8000};
 constexpr std::chrono::milliseconds kAuthorizationReadTimeout{10000};
 constexpr std::chrono::milliseconds kAuthorizationRetryDelay{500};
+constexpr std::array kReconnectDelays{
+    std::chrono::milliseconds{800}, std::chrono::milliseconds{1600}, std::chrono::milliseconds{3200},
+};
 constexpr std::chrono::milliseconds kDeviceReopenDelay{800};
 constexpr std::chrono::milliseconds kConnectionSettleDelay{300};
 constexpr std::chrono::milliseconds kPairAfterConnectDelay{300};
@@ -55,6 +59,8 @@ constexpr std::chrono::milliseconds kPairAfterConnectDelay{300};
 // remote refuses or rolled its keys. We special-case it to suggest unpairing.
 constexpr std::int32_t kErrorBadCommand = static_cast<std::int32_t>(0x80070016);
 constexpr std::int32_t kErrorTimeout = static_cast<std::int32_t>(0x800705B4);
+
+enum class ConnectionFailure { kOther, kAuthorizationUnavailable, kAuthorizationRejected };
 
 struct OtaConnectionPreference {
     BluetoothLEPreferredConnectionParametersRequest request{nullptr};
@@ -330,6 +336,9 @@ void BleCentralWin::Shutdown() {
 void BleCentralWin::SetPairingDialogOpen(bool open) {
     std::lock_guard lock(mutex_);
     pairing_dialog_open_ = open;
+    if (open) {
+        std::erase_if(pending_connections_, [](const auto& entry) { return entry.second->waiting_for_retry; });
+    }
 }
 
 void BleCentralWin::UpdatePairedDeviceIds(const std::vector<std::string>& ids) {
@@ -339,7 +348,7 @@ void BleCentralWin::UpdatePairedDeviceIds(const std::vector<std::string>& ids) {
         std::lock_guard lock(mutex_);
         paired_device_ids_ = std::set<std::string>(ids.begin(), ids.end());
         for (auto& [_, pending] : pending_connections_) {
-            if (!paired_device_ids_.contains(pending.device_id)) pending.cancelled = true;
+            if (!paired_device_ids_.contains(pending->device_id)) pending->cancelled = true;
         }
         for (auto it = sessions_by_device_id_.begin(); it != sessions_by_device_id_.end();) {
             if (paired_device_ids_.contains(it->first)) {
@@ -385,6 +394,7 @@ void BleCentralWin::StartDirectConnect(const std::string& device_id,
                                        BluetoothAddressKind address_kind,
                                        const std::string& name,
                                        bool pairing) {
+    std::shared_ptr<PendingConnection> pending;
     {
         std::lock_guard lock(mutex_);
         if (shutting_down_ || (!pairing && pairing_dialog_open_)) return;
@@ -398,13 +408,13 @@ void BleCentralWin::StartDirectConnect(const std::string& device_id,
                        " is already connecting");
             return;
         }
-        pending_connections_.emplace(bluetooth_address, PendingConnection{device_id});
+        pending = std::make_shared<PendingConnection>(PendingConnection{device_id});
+        pending_connections_.emplace(bluetooth_address, pending);
     }
     LogBleLine(std::string(pairing ? "pairing" : "direct") + " connect requested VS-" + device_id +
                " address=" + FormatBluetoothAddress(bluetooth_address) +
                " kind=" + AddressKindName(address_kind));
-    ConnectDeviceAsync(bluetooth_address, address_kind,
-                       name.empty() ? "VS-" + device_id : name, device_id, pairing);
+    ConnectDeviceAsync(bluetooth_address, address_kind, name, std::move(pending), pairing);
 }
 
 void BleCentralWin::SetVoiceWindow(const std::string& device_id, bool active) {
@@ -721,7 +731,7 @@ void BleCentralWin::CancelFirmwareUpdate() {
 void BleCentralWin::CancelPendingConnect(const std::string& device_id) {
     std::lock_guard lock(mutex_);
     for (auto& [_, pending] : pending_connections_) {
-        if (pending.device_id == device_id) pending.cancelled = true;
+        if (pending->device_id == device_id) pending->cancelled = true;
     }
     LogBleLine("cancel requested for VS-" + device_id);
 }
@@ -807,6 +817,7 @@ void BleCentralWin::HandleAdvertisement(const BluetoothLEAdvertisementWatcher&,
             // one-argument FromBluetoothAddressAsync path.
         }
     }
+    std::shared_ptr<PendingConnection> pending;
     {
         std::lock_guard lock(mutex_);
         if (shutting_down_ || pairing_dialog_open_ || !paired_device_ids_.contains(*device_id)) return;
@@ -814,13 +825,14 @@ void BleCentralWin::HandleAdvertisement(const BluetoothLEAdvertisementWatcher&,
         if (pending_connections_.contains(bluetooth_address)) return;
         // A device in its pairing window is waiting for the pairing dialog.
         if (pairing_window_addresses_.contains(bluetooth_address)) return;
-        pending_connections_.emplace(bluetooth_address, PendingConnection{*device_id});
+        pending = std::make_shared<PendingConnection>(PendingConnection{*device_id});
+        pending_connections_.emplace(bluetooth_address, pending);
     }
 
     LogBleLine("advertisement matched VS-" + *device_id + " address=" +
                FormatBluetoothAddress(bluetooth_address) +
                " kind=" + AddressKindName(address_kind));
-    ConnectDeviceAsync(bluetooth_address, address_kind, local_name, *device_id, false);
+    ConnectDeviceAsync(bluetooth_address, address_kind, local_name, std::move(pending), false);
 }
 
 namespace {
@@ -932,7 +944,7 @@ winrt::Windows::Foundation::IAsyncOperation<bool> TryPairAsync(BluetoothLEDevice
 }
 
 // The device only returns 0x01 after bonding and authorizing this host.
-winrt::Windows::Foundation::IAsyncOperation<bool> ReadAuthorized(
+winrt::Windows::Foundation::IAsyncOperation<GattCommunicationStatus> ReadAuthorized(
     GattCharacteristic characteristic, std::string device_id, bool pairing) {
     using winrt::Windows::Foundation::AsyncStatus;
     constexpr uint8_t kAttInsufficientAuthentication = 0x05;
@@ -952,14 +964,14 @@ winrt::Windows::Foundation::IAsyncOperation<bool> ReadAuthorized(
                 auto reader = DataReader::FromBuffer(result.Value());
                 const bool authorized = reader.UnconsumedBufferLength() == 1 && reader.ReadByte() == 1;
                 LogBleLine("authorized read VS-" + device_id + " value=" + (authorized ? "1" : "invalid"));
-                co_return authorized;
+                co_return authorized ? GattCommunicationStatus::Success : GattCommunicationStatus::AccessDenied;
             }
             const auto error = result.ProtocolError();
             LogBleLine("authorized read VS-" + device_id + " status=" + GattStatusName(result.Status()) +
                        (error ? " ATT error=" + std::to_string(error.Value()) : ""));
             if (!pairing || !error || (error.Value() != kAttInsufficientAuthentication &&
                                         error.Value() != kAttInsufficientEncryption)) {
-                co_return false;
+                co_return result.Status();
             }
             // The peripheral can start security after GATT is already available.
             co_await WaitMs(kAuthorizationRetryDelay);
@@ -967,17 +979,49 @@ winrt::Windows::Foundation::IAsyncOperation<bool> ReadAuthorized(
         LogBleLine("authorized read timed out VS-" + device_id);
     } catch (const winrt::hresult_error& error) {
         LogBleLine("authorized read VS-" + device_id + " hr=" + FormatHresult(error.code()));
+        if (error.code() != kErrorTimeout && error.code() != HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) &&
+            error.code() != RO_E_CLOSED) {
+            co_return GattCommunicationStatus::ProtocolError;
+        }
     }
-    co_return false;
+    co_return GattCommunicationStatus::Unreachable;
 }
 
 } // namespace
 
+winrt::fire_and_forget BleCentralWin::RetryConnectionAsync(std::weak_ptr<BleCentralWin> weak_self,
+                                                           std::uint64_t bluetooth_address,
+                                                           BluetoothAddressKind address_kind,
+                                                           std::string local_name,
+                                                           std::shared_ptr<PendingConnection> pending,
+                                                           std::size_t retry_number) {
+    co_await WaitMs(kReconnectDelays[retry_number - 1]);
+    const auto self = weak_self.lock();
+    if (!self) co_return;
+    {
+        std::lock_guard lock(self->mutex_);
+        const auto it = self->pending_connections_.find(bluetooth_address);
+        if (it == self->pending_connections_.end() || it->second != pending) co_return;
+        if (self->shutting_down_ || pending->cancelled || self->pairing_dialog_open_ ||
+            self->firmware_update_session_ || self->sessions_by_device_id_.contains(pending->device_id)) {
+            self->pending_connections_.erase(it);
+            co_return;
+        }
+        pending->waiting_for_retry = false;
+    }
+    LogBleLine("retrying connection VS-" + pending->device_id + " attempt=" + std::to_string(retry_number));
+    self->ConnectDeviceAsync(bluetooth_address, address_kind, std::move(local_name), std::move(pending),
+                             false, retry_number);
+}
+
 winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth_address,
                                                          BluetoothAddressKind address_kind,
                                                          std::string local_name,
-                                                         std::string device_id,
-                                                         bool pairing) {
+                                                         std::shared_ptr<PendingConnection> pending,
+                                                         bool pairing,
+                                                         std::size_t retry_number) {
+    const auto lifetime = weak_from_this().lock();
+    const auto device_id = pending->device_id;
     auto session = std::make_shared<DeviceSession>();
     session->device = ConnectedDevice{device_id, local_name.empty() ? "VS-" + device_id : local_name};
 
@@ -999,29 +1043,47 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         }
     };
 
-    auto fail = [this, bluetooth_address, device_id, session](std::string message) {
+    auto fail = [this, bluetooth_address, address_kind, local_name, device_id, session, pending, pairing, retry_number]
+        (std::string message, ConnectionFailure failure = ConnectionFailure::kOther) {
         CloseSession(session);
+        const auto weak_self = weak_from_this();
+        bool retry = false;
         {
             std::lock_guard lock(mutex_);
-            auto pending = pending_connections_.find(bluetooth_address);
-            if (pending != pending_connections_.end()) {
-                if (pending->second.cancelled) message = "cancelled";
-                pending_connections_.erase(pending);
-            }
+            const auto it = pending_connections_.find(bluetooth_address);
+            if (it == pending_connections_.end() || it->second != pending) return;
+            if (shutting_down_ || pending->cancelled || (!pairing && pairing_dialog_open_)) message = "cancelled";
+            const bool retryable = failure == ConnectionFailure::kAuthorizationUnavailable ||
+                                   (retry_number > 0 && failure == ConnectionFailure::kOther);
+            retry = !pairing && retryable && retry_number < kReconnectDelays.size() &&
+                    message != "cancelled" && !firmware_update_session_ && !weak_self.expired() &&
+                    !sessions_by_device_id_.contains(device_id);
+            if (retry) pending->waiting_for_retry = true;
+            else pending_connections_.erase(it);
         }
         LogBleLine("connect failed VS-" + device_id + " address=" +
                    FormatBluetoothAddress(bluetooth_address) + " reason=" + message);
+        if (retry) {
+            LogBleLine("scheduling reconnect VS-" + device_id + " attempt=" +
+                       std::to_string(retry_number + 1) + "/" + std::to_string(kReconnectDelays.size()) +
+                       " delay_ms=" + std::to_string(kReconnectDelays[retry_number].count()));
+            RetryConnectionAsync(weak_self, bluetooth_address, address_kind, local_name, pending, retry_number + 1);
+            return;
+        }
         if (message != "cancelled") {
+            if (retry_number == kReconnectDelays.size() && failure != ConnectionFailure::kAuthorizationRejected) {
+                message += " Automatic reconnect attempts exhausted.";
+            }
             DispatchToUiThread([this, device_id, message] {
                 if (on_connection_error) on_connection_error(device_id, message);
             });
         }
     };
 
-    const auto cancelled = [this, bluetooth_address, pairing] {
+    const auto cancelled = [this, bluetooth_address, pending, pairing] {
         std::lock_guard lock(mutex_);
-        const auto pending = pending_connections_.find(bluetooth_address);
-        return shutting_down_ || pending == pending_connections_.end() || pending->second.cancelled ||
+        const auto it = pending_connections_.find(bluetooth_address);
+        return shutting_down_ || it == pending_connections_.end() || it->second != pending || pending->cancelled ||
                (pairing_dialog_open_ && !pairing);
     };
 
@@ -1041,7 +1103,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                 LogBleLine("connection status VS-" + device_id + " = " +
                            (status == BluetoothConnectionStatus::Connected ? "connected" : "disconnected"));
                 if (status == BluetoothConnectionStatus::Disconnected) {
-                    HandleDeviceDisconnected(device_id, weak_session.lock());
+                    if (auto current = weak_session.lock()) HandleDeviceDisconnected(device_id, std::move(current));
                 }
             });
         // GattServicesChanged fires when Windows invalidates its system-wide
@@ -1140,14 +1202,15 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
         using winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceServicesResult;
         GattDeviceServicesResult service_result{nullptr};
         const winrt::guid wanted{BleProtocol::service_uuid};
+        const int service_attempts = retry_number == 0 ? kServiceDiscoveryAttempts : 1;
         int cached_pairing_attempt = 0;
-        for (int attempt = 1; attempt <= kServiceDiscoveryAttempts; ++attempt) {
+        for (int attempt = 1; attempt <= service_attempts; ++attempt) {
             if (cancelled()) {
                 fail("cancelled");
                 co_return;
             }
-            const bool use_cache = pairing ? attempt == cached_pairing_attempt || attempt == kServiceDiscoveryAttempts
-                                          : attempt == 1;
+            const bool use_cache = pairing ? attempt == cached_pairing_attempt || attempt == service_attempts
+                                          : retry_number == 0 && attempt == 1;
             const auto cache_mode = use_cache ? BluetoothCacheMode::Cached : BluetoothCacheMode::Uncached;
 
             std::int32_t throw_hresult = 0;
@@ -1182,7 +1245,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                            " attempt=" + std::to_string(attempt) +
                            " hr=" + FormatHresult(throw_hresult) +
                            " message=" + throw_message);
-                if (attempt < kServiceDiscoveryAttempts) {
+                if (attempt < service_attempts) {
                     if (pairing && cached_pairing_attempt == 0 && throw_hresult == kErrorBadCommand) {
                         // Windows may have discovered the service during pairing even when an uncached query fails.
                         cached_pairing_attempt = attempt + 1;
@@ -1257,7 +1320,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                 LogBleLine("VoiceStick service UUID not present in result for VS-" + device_id);
             }
 
-            if (attempt == kServiceDiscoveryAttempts) {
+            if (attempt == service_attempts) {
                 fail("VoiceStick service discovery failed after retries (status=" +
                      GattStatusName(status) + ", services=" + std::to_string(count) +
                      "). Toggle Bluetooth off and back on, then try pairing again.");
@@ -1303,7 +1366,7 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
             return op.GetResults();
         };
 
-        auto cache_mode = pairing ? BluetoothCacheMode::Uncached : BluetoothCacheMode::Cached;
+        auto cache_mode = pairing || retry_number > 0 ? BluetoothCacheMode::Uncached : BluetoothCacheMode::Cached;
         auto characteristics = read_characteristics(cache_mode);
         const auto find_characteristic = [&characteristics](const winrt::guid& wanted) -> GattCharacteristic {
             if (!characteristics || characteristics.Status() != GattCommunicationStatus::Success) return nullptr;
@@ -1355,17 +1418,19 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
 
         // Firmware without the characteristic predates the pairing window.
         if (auto authorized = find_characteristic(winrt::guid{BleProtocol::authorized_uuid})) {
-            const bool authorized_link = co_await ReadAuthorized(authorized, device_id, pairing);
+            const auto authorization = co_await ReadAuthorized(authorized, device_id, pairing);
             if (cancelled()) {
                 fail("cancelled");
                 co_return;
             }
-            if (!authorized_link) {
+            if (authorization != GattCommunicationStatus::Success) {
+                const auto failure = authorization == GattCommunicationStatus::Unreachable
+                    ? ConnectionFailure::kAuthorizationUnavailable : ConnectionFailure::kAuthorizationRejected;
                 fail(pairing
                          ? "VS-" + device_id + " did not authorize this PC. Press the main voice "
                            "button while the device is disconnected, then pair again."
-                         : "Could not verify Bluetooth authorization for VS-" + device_id +
-                           ". VoiceStick will retry the connection.");
+                         : "Could not verify Bluetooth authorization for VS-" + device_id + ".",
+                     failure);
                 co_return;
             }
         }
@@ -1525,16 +1590,16 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
             update_max_pdu_size(session->gatt_session, nullptr);
         }
 
-        DispatchToUiThread([this, session, device_id, bluetooth_address, pairing, fail] {
+        DispatchToUiThread([this, session, device_id, bluetooth_address, pending, pairing, fail] {
             bool registered = false;
             {
                 std::lock_guard lock(mutex_);
-                const auto pending = pending_connections_.find(bluetooth_address);
-                if (!shutting_down_ && pending != pending_connections_.end() && !pending->second.cancelled &&
+                const auto it = pending_connections_.find(bluetooth_address);
+                if (!shutting_down_ && it != pending_connections_.end() && it->second == pending && !pending->cancelled &&
                     (!pairing_dialog_open_ || pairing) && !sessions_by_device_id_.contains(device_id)) {
                     session->ready = true;
                     sessions_by_device_id_.emplace(device_id, session);
-                    pending_connections_.erase(pending);
+                    pending_connections_.erase(it);
                     registered = true;
                 }
             }
