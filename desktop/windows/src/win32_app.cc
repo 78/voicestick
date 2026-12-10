@@ -148,15 +148,24 @@ constexpr TranslationTarget kTranslationTargets[] = {
     {"th", L"Thai"},
 };
 
+constexpr TextTransform kTextOutputModes[] = {
+    TextTransform::kOriginal, TextTransform::kRefine, TextTransform::kTranslate,
+};
+static_assert(std::size(kTextOutputModes) + std::size(kTranslationTargets) <= kMenuTranslationsPerDevice);
+
+const TranslationTarget* FindTranslationTarget(std::string_view code) {
+    const auto* target = std::ranges::find_if(kTranslationTargets, [code](const auto& entry) {
+        return std::ranges::equal(code, std::string_view(entry.code),
+            [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+    });
+    return target == std::end(kTranslationTargets) ? nullptr : target;
+}
+
 std::string OverlayOutputMode(const OutputProfile& profile) {
     if (profile.transform == TextTransform::kRefine) return TextTransformDisplayName(profile.transform);
     if (profile.transform != TextTransform::kTranslate) return {};
-    const auto* target = std::ranges::find_if(kTranslationTargets, [&profile](const auto& entry) {
-        return std::ranges::equal(profile.translation_target, std::string_view(entry.code),
-            [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
-    });
-    const auto name = target == std::end(kTranslationTargets)
-        ? profile.translation_target : winrt::to_string(target->name);
+    const auto* target = FindTranslationTarget(profile.translation_target);
+    const auto name = target ? winrt::to_string(target->name) : profile.translation_target;
     return "\xE2\x86\x92 " + name;
 }
 
@@ -813,19 +822,14 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
             } else if (cmd >= kMenuTranslationBase && cmd <= kMenuTranslationEnd) {
                 const std::size_t offset = cmd - kMenuTranslationBase;
                 const std::size_t index = offset / kMenuTranslationsPerDevice;
-                const std::size_t translation_index = offset % kMenuTranslationsPerDevice;
-                if (index < paired_device_ids_.size()) {
+                const std::size_t option = offset % kMenuTranslationsPerDevice;
+                if (index < paired_device_ids_.size() &&
+                    option < std::size(kTextOutputModes) + std::size(kTranslationTargets)) {
                     auto profile = config_.OutputProfileForDevice(paired_device_ids_[index]);
-                    if (translation_index == 0) {
-                        profile.transform = TextTransform::kOriginal;
-                    } else if (translation_index == kMenuTranslationsPerDevice - 1) {
-                        profile.transform = TextTransform::kRefine;
+                    if (option < std::size(kTextOutputModes)) {
+                        profile.transform = kTextOutputModes[option];
                     } else {
-                        const std::size_t target_index = translation_index - 1;
-                        if (target_index < std::size(kTranslationTargets)) {
-                            profile.transform = TextTransform::kTranslate;
-                            profile.translation_target = kTranslationTargets[target_index].code;
-                        }
+                        profile.translation_target = kTranslationTargets[option - std::size(kTextOutputModes)].code;
                     }
                     SaveDeviceOutputProfile(paired_device_ids_[index], profile);
                 }
@@ -1022,30 +1026,24 @@ void Win32App::ShowTrayMenu() {
         }
         AppendMenuW(submenu, MF_POPUP, reinterpret_cast<UINT_PTR>(position_menu), L"Overlay Position");
 
-        HMENU translation_menu = CreatePopupMenu();
         const auto current_profile = config_.OutputProfileForDevice(id);
-        AppendMenuW(
-            translation_menu,
-            MF_STRING | (current_profile.transform == TextTransform::kOriginal ? MF_CHECKED : 0),
-            kMenuTranslationBase + static_cast<UINT>(i * kMenuTranslationsPerDevice),
-            L"Original");
-        AppendMenuW(translation_menu,
-                    MF_STRING | (current_profile.transform == TextTransform::kRefine ? MF_CHECKED : 0),
-                    kMenuTranslationBase + static_cast<UINT>((i + 1) * kMenuTranslationsPerDevice - 1),
-                    L"Refine");
-        AppendMenuW(translation_menu, MF_SEPARATOR, 0, nullptr);
+        const UINT output_base = kMenuTranslationBase + static_cast<UINT>(i * kMenuTranslationsPerDevice);
+        HMENU text_output_menu = CreatePopupMenu();
+        for (UINT mode_index = 0; mode_index < std::size(kTextOutputModes); ++mode_index) {
+            const auto mode = kTextOutputModes[mode_index];
+            AppendMenuW(text_output_menu, MF_STRING | (current_profile.transform == mode ? MF_CHECKED : 0),
+                        output_base + mode_index, Utf16(TextTransformDisplayName(mode)).c_str());
+        }
+        AppendMenuW(submenu, MF_POPUP, reinterpret_cast<UINT_PTR>(text_output_menu), L"Text Output");
+
+        HMENU language_menu = CreatePopupMenu();
+        const auto* selected_language = FindTranslationTarget(current_profile.translation_target);
         for (std::size_t target_index = 0; target_index < std::size(kTranslationTargets); ++target_index) {
             const auto& target = kTranslationTargets[target_index];
-            const auto checked = current_profile.transform == TextTransform::kTranslate &&
-                                 current_profile.translation_target == target.code;
-            auto title = std::wstring(L"Translate to ") + target.name;
-            AppendMenuW(
-                translation_menu,
-                MF_STRING | (checked ? MF_CHECKED : 0),
-                kMenuTranslationBase + static_cast<UINT>(i * kMenuTranslationsPerDevice + target_index + 1),
-                title.c_str());
+            AppendMenuW(language_menu, MF_STRING | (selected_language == &target ? MF_CHECKED : 0),
+                        output_base + static_cast<UINT>(std::size(kTextOutputModes) + target_index), target.name);
         }
-        AppendMenuW(submenu, MF_POPUP, reinterpret_cast<UINT_PTR>(translation_menu), L"Text Output");
+        AppendMenuW(submenu, MF_POPUP, reinterpret_cast<UINT_PTR>(language_menu), L"Translation Language");
 
         AppendMenuW(submenu, MF_SEPARATOR, 0, nullptr);
         const auto identity_text = FirmwareIdentityText(hardware, firmware_version);

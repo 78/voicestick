@@ -110,6 +110,7 @@ struct AppConfig {
                               const std::string& firmware_version);
     void RemovePairedDevice(const std::string& device_id);
     std::string ActiveApiKey() const;
+    // Update the current provider's draft. Call Save() to persist it.
     void SetActiveApiKey(std::string key);
     std::string ActiveWebsocketUrl() const;
     OutputProfile OutputProfileForDevice(const std::optional<std::string>& device_id) const;
