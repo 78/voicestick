@@ -445,7 +445,6 @@ void AppConfig::SavePairedDevice(const PairedDeviceEntry& entry) {
     if (std::find(paired_device_ids.begin(), paired_device_ids.end(), entry.device_id) == paired_device_ids.end()) {
         paired_device_ids.push_back(entry.device_id);
     }
-    Save();
 }
 
 void AppConfig::SavePairedDeviceInfo(const std::string& device_id,
