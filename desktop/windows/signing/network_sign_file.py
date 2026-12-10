@@ -46,7 +46,7 @@ def upload(source, config, timeout, pin, accept):
         result = subprocess.run(
             ['curl', '--disable', '--config', config, '--globoff', '--proto', '=http,https',
              '--noproxy', '127.0.0.1,localhost', '--no-location',
-             '--silent', '--show-error', '--no-verbose', '--fail',
+             '--silent', '--show-error', '--no-verbose', '--fail-with-body',
              '--retry', '0', '--connect-timeout', '10', '--max-time', str(timeout),
              '--max-filesize', str(PATCH_MAX), '--header', f'Accept: {accept}',
              '--header', '@-', '--header', 'Expect:', '--request', 'POST', '--upload-file', source,
@@ -225,6 +225,14 @@ if __name__ == '__main__':
     try:
         sign(args.input, output, args.config, args.timeout, args.pin_stdin, args.cafile)
     except subprocess.CalledProcessError as error:
+        response = (error.stdout or b'').strip()
+        if response in (
+            b'A supported SafeNet signing token is required',
+            b'Out of memory',
+            b'SafeNet signing could not be completed',
+            b'SafeNet rejected the PIN or the PIN is blocked',
+        ):
+            print(f'Signing service: {response.decode("ascii")}', file=sys.stderr)
         sys.exit(f'{Path(error.cmd[0]).name} 失败（退出码 {error.returncode}）。')
     except (OSError, ValueError) as error:
         sys.exit(str(error))
