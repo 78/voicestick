@@ -3,8 +3,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct rt_i2c_bus_device;
 enum board_revision { BOARD_PENDING, BOARD_A0, BOARD_A1 };
 enum board_revision board_revision(void);
+struct rt_i2c_bus_device *board_i2c2_bus(void);
 void board_probe(void);
 void board_imu_init_pending(void);
 bool board_imu_ready(void);

@@ -7,6 +7,7 @@
 #include "bf0_pm.h"
 #include "status_led.h"
 #include "board_a0.h"
+#include "board_haptic.h"
 #include "board_sensor.h"
 #include "board_power.h"
 #include "recorder.h"
@@ -145,6 +146,7 @@ void board_a0_init(void)
     rt_thread_mdelay(3);
     board_probe();
     board_power_init();
+    board_haptic_init();
     recorder_clock_idle();
     status_led_init(&led);
     if (!led.device)

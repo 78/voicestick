@@ -9,6 +9,7 @@
 #include "voice_ota.h"
 #include "board_sensor.h"
 #include "board_power.h"
+#include "board_haptic.h"
 #include "board_a0.h"
 
 #define MAX_JSON 1024
@@ -233,7 +234,8 @@ static void dispatch(const char *text)
     bool notification = id == NULL;
     const char *method = string_field(req, "method");
     const cJSON *params = cJSON_GetObjectItemCaseSensitive(req, "params");
-    if (notification && strcmp(method, "display.set") && strcmp(method, "stream.renew"))
+    if (notification && strcmp(method, "display.set") && strcmp(method, "stream.renew") &&
+        strcmp(method, "output.set"))
     {
         cJSON_Delete(req);
         return;
@@ -259,7 +261,7 @@ static void dispatch(const char *text)
                "\"buttons\":[\"primary\",\"secondary\"%s],"
                "\"streams\":{\"input\":{},\"audio_in\":{\"codecs\":[\"opus\"],\"sample_rates\":[16000],"
                "\"channels\":[1],\"frame_ms\":[60],\"triggers\":[\"button_hold\",\"button_toggle\",\"immediate\"]}%s},"
-               "\"display\":%s,\"battery\":%s}", voice_ble_uuid(),
+               "\"display\":%s,\"outputs\":{\"haptic\":{\"max_duration_ms\":2000,\"freq_hz\":[50,500]}},\"battery\":%s}", voice_ble_uuid(),
                board_button_count() == 4 ? ",\"prev\",\"next\"" : "",
                board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
@@ -269,17 +271,56 @@ static void dispatch(const char *text)
     }
     else if (strcmp(method, "output.set") == 0)
     {
-        const cJSON *rgb = cJSON_GetObjectItemCaseSensitive(params, "rgb");
-        const cJSON *hint = cJSON_GetObjectItemCaseSensitive(params, "low_battery_hint");
-        uint32_t period_ms;
-        if (!board_has_display() || strcmp(string_field(params, "kind"), "rgb"))
-            error = "unsupported";
-        else if (!cJSON_IsNumber(rgb) || rgb->valuedouble != rgb->valueint ||
-                 rgb->valueint < 0 || rgb->valueint > 0xffffff || (hint && !cJSON_IsBool(hint)) ||
-                 !rgb_effect_period(params, &period_ms))
-            error = "invalid_params";
+        const char *kind = string_field(params, "kind");
+        if (strcmp(kind, "haptic") == 0)
+        {
+            const cJSON *intensity = cJSON_GetObjectItemCaseSensitive(params, "intensity");
+            const cJSON *duty = cJSON_GetObjectItemCaseSensitive(params, "duty_pct");
+            const cJSON *dur = cJSON_GetObjectItemCaseSensitive(params, "duration_ms");
+            const cJSON *freq = cJSON_GetObjectItemCaseSensitive(params, "freq_hz");
+            const cJSON *brake = cJSON_GetObjectItemCaseSensitive(params, "brake");
+            double inten = cJSON_IsNumber(intensity) ? intensity->valuedouble : 0.85;
+            if (inten < 0.0)
+                inten = 0.0;
+            else if (inten > 1.0)
+                inten = 1.0;
+            uint16_t duty_pct = cJSON_IsNumber(duty)
+                ? (uint16_t)(duty->valueint < 0 ? 0 : (duty->valueint > 100 ? 100 : duty->valueint))
+                : (inten <= 0.0 ? 0 : (uint16_t)(45.0 + inten * 55.0 + 0.5));
+            uint16_t duration_ms = cJSON_IsNumber(dur)
+                ? (uint16_t)(dur->valueint < 1 ? 1 : (dur->valueint > 2000 ? 2000 : dur->valueint))
+                : 12;
+            uint16_t freq_hz = cJSON_IsNumber(freq)
+                ? (uint16_t)(freq->valueint < 50 ? 50 : (freq->valueint > 500 ? 500 : freq->valueint))
+                : 170;
+            /* Remap legacy host/game Z-axis (235 Hz) & VL120628H (190-215 Hz)
+             * presets to the 170 Hz X-axis LRA natural resonance. */
+            if (freq_hz >= 188 && freq_hz <= 245)
+                freq_hz = 170;
+            uint16_t brake_hc = cJSON_IsNumber(brake)
+                ? (uint16_t)(brake->valueint < 0 ? 0 : (brake->valueint > 10 ? 10 : brake->valueint))
+                : 1;
+            if (duration_ms == 35 && brake_hc == 3 && !cJSON_IsNumber(duty))
+            {
+                duration_ms = 12;
+                brake_hc = 1;
+            }
+            board_haptic_trigger(freq_hz, duty_pct, duration_ms, brake_hc);
+        }
         else
-            board_display_rgb(rgb->valueint, period_ms);
+        {
+            const cJSON *rgb = cJSON_GetObjectItemCaseSensitive(params, "rgb");
+            const cJSON *hint = cJSON_GetObjectItemCaseSensitive(params, "low_battery_hint");
+            uint32_t period_ms;
+            if (!board_has_display() || strcmp(kind, "rgb"))
+                error = "unsupported";
+            else if (!cJSON_IsNumber(rgb) || rgb->valuedouble != rgb->valueint ||
+                     rgb->valueint < 0 || rgb->valueint > 0xffffff || (hint && !cJSON_IsBool(hint)) ||
+                     !rgb_effect_period(params, &period_ms))
+                error = "invalid_params";
+            else
+                board_display_rgb(rgb->valueint, period_ms);
+        }
     }
     else if (strcmp(method, "display.set") == 0)
     {

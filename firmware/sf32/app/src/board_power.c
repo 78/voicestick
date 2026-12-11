@@ -61,11 +61,11 @@ bool board_usb_powered(void)
 
 /* VOUT2 supplies the probe, microphone, optional IMU and charger status pull-ups. */
 static bool peripheral_powered = true;
-static bool mic_needs_power, imu_needs_power;
+static bool mic_needs_power, imu_needs_power, haptic_needs_power;
 
 void board_refresh_peripheral_power(void)
 {
-    bool needed = mic_needs_power || imu_needs_power || board_usb_powered();
+    bool needed = mic_needs_power || imu_needs_power || haptic_needs_power || board_usb_powered();
     if (needed != peripheral_powered)
     {
         if (!needed)
@@ -84,6 +84,12 @@ void board_set_imu_power(bool active)
 void board_set_mic_power(bool active)
 {
     mic_needs_power = active;
+    board_refresh_peripheral_power();
+}
+
+void board_set_haptic_power(bool active)
+{
+    haptic_needs_power = active;
     board_refresh_peripheral_power();
 }
 

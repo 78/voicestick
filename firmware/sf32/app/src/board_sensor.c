@@ -19,6 +19,15 @@ enum board_revision board_revision(void)
     return revision;
 }
 
+struct rt_i2c_bus_device *board_i2c2_bus(void)
+{
+    if (revision != BOARD_A1 || !bus)
+        return NULL;
+    HAL_PIN_Set(PAD_PA41, I2C2_SCL, PIN_PULLUP, 1);
+    HAL_PIN_Set(PAD_PA42, I2C2_SDA, PIN_PULLUP, 1);
+    return bus;
+}
+
 /* During detection each pin is either grounded or released with a weak pull-up.
  * On A0 both wires can be connected directly to ground by the side buttons. */
 static void line(int pin, bool release)

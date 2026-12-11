@@ -459,6 +459,21 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
     }
 
+    func triggerHaptic(intensity: Double, durationMs: Int, freqHz: Int = 170, brake: Int = 1, to peripheralID: UUID? = nil) {
+        let targets: [UUID] = peripheralID.map { [$0] } ?? Array(sessions.keys)
+        let params: [String: Any] = [
+            "kind": "haptic",
+            "intensity": max(0.0, min(1.0, intensity)),
+            "duration_ms": max(1, min(2000, durationMs)),
+            "freq_hz": max(50, min(500, freqHz)),
+            "brake": max(0, min(10, brake))
+        ]
+        for id in targets {
+            guard let session = sessions[id], session.initialized else { continue }
+            sendNotification(method: "output.set", params: params, to: id)
+        }
+    }
+
     func startAudioIn(mode: InteractionMode, localDisplayFeedback: Bool = true, to peripheralID: UUID) {
         guard let session = sessions[peripheralID], session.initialized else { return }
         let feedback = localDisplayFeedback && session.info?.display?.output == nil

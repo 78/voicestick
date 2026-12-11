@@ -21,6 +21,7 @@
 #include "ota_image.h"
 #include "board_sensor.h"
 #include "board_a0.h"
+#include "board_haptic.h"
 #include "board_power.h"
 #include "bf0_pm.h"
 #include "dfu_app.h"
@@ -124,6 +125,8 @@ USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[1024];
 
 static volatile bool tx_busy;
 static volatile uint32_t verify_length;
+static volatile bool haptic_pending;
+static uint16_t haptic_req[4];
 enum reboot_target { NO_REBOOT, BOOT_APP, BOOT_DFU };
 static volatile enum reboot_target ack_pending;
 static volatile enum reboot_target reboot_requested;
@@ -132,7 +135,7 @@ static const char app_help[] = "{\"mode\":\"app\",\"protocol\":1,\"commands\":{"
     "\"APP?\":\"VSF1 + base,size,board LE u32\",\"IMG?\":\"append LE u32 length; VSC1 + CRC32,loader support LE u32\","
     "\"BLE?\":\"12 u8: format,ready,owner,pair_window,adv_state,adv_pairing,conn_id(255=none),session,mtu_low,pair_error,disconnect_reason,id_ready\",\"LNK?\":\"VSLP + 5 LE u16: interval(1.25ms),latency,timeout(10ms),profile|attempts<<8,result\","
     "\"SLP?\":\"VSW1 + 13 LE u32: fast,idle,wait_ms,button_flags,timeouts,events,errors,protocol,5 pin IRQ counts\",\"PWR?\":\"VSP1 + 5 LE u32: ticks,sleep_ticks,tick_hz,power_on_mode,wake_source\","
-    "\"LED?\":\"VSL1 + RGB LE u32\"}}\n";
+    "\"LED?\":\"VSL1 + RGB LE u32\",\"HAP!\":\"append 4 LE u16: freq_hz,duty_pct,duration_ms,brake_half_cycles\"}}\n";
 _Static_assert(sizeof(app_help) <= sizeof(cdc_write_buffer), "HELP reply too long");
 
 static void usb_reply(uint8_t busid, const void *data, size_t len)
@@ -275,6 +278,18 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
         if (usbd_ep_start_write(busid, CDC_IN_EP, cdc_write_buffer, 8) < 0)
             tx_busy = false;
     }
+    if (!tx_busy && nbytes == 12 && memcmp(cdc_read_buffer, "HAP!", 4) == 0)
+    {
+        if (haptic_pending)
+            usb_reply(busid, "BUSY", 4);
+        else
+        {
+            memcpy(haptic_req, cdc_read_buffer + 4, sizeof(haptic_req));
+            haptic_pending = true;
+            board_signal_work();
+            usb_reply(busid, "HOK!", 4);
+        }
+    }
     /* Re-arm for next reception */
     usbd_ep_start_read(busid, CDC_OUT_EP, cdc_read_buffer, CDC_MAX_MPS);
 }
@@ -414,6 +429,15 @@ void usb_dfu_poll(void)
                 tx_busy = false;
         }
         rt_hw_interrupt_enable(irq);
+    }
+    if (haptic_pending)
+    {
+        uint16_t req[4];
+        rt_base_t irq = rt_hw_interrupt_disable();
+        memcpy(req, haptic_req, sizeof(req));
+        haptic_pending = false;
+        rt_hw_interrupt_enable(irq);
+        board_haptic_trigger(req[0], req[1], req[2], req[3]);
     }
     if (reboot_requested)
     {

@@ -36,6 +36,7 @@ final class MotionWebBridge {
     private var activeRoles: [UUID: MotionRole] = [:]
     private var streaming = Set<UUID>()
     private var unavailable = Set<UUID>()
+    private var unavailableSince: [UUID: TimeInterval] = [:]
     private var voiceBusy: (() -> Bool)?
     var onDeviceReleased: ((UUID) -> Void)?
 
@@ -427,6 +428,24 @@ final class MotionWebBridge {
                     "hostUptime": ProcessInfo.processInfo.systemUptime
                 ])
                 return
+            case "haptic":
+                let intensity = max(0.0, min(1.0, (json["intensity"] as? Double) ?? 0.8))
+                let durationMs = max(1, min(2000, (json["durationMs"] as? Int) ?? (json["duration_ms"] as? Int) ?? 12))
+                let freqHz = max(50, min(500, (json["freqHz"] as? Int) ?? (json["freq_hz"] as? Int) ?? 170))
+                let brake = max(0, min(10, (json["brake"] as? Int) ?? 1))
+                let targets: [UUID]
+                if let rawId = json["deviceId"] as? String, let uuid = UUID(uuidString: rawId) {
+                    targets = [uuid]
+                } else if let rawRole = json["role"] as? String,
+                          let uuid = bindings.assignments[rawRole] {
+                    targets = [uuid]
+                } else {
+                    targets = Array(Set(bindings.assignments.values))
+                }
+                for id in targets {
+                    ble.triggerHaptic(intensity: intensity, durationMs: durationMs, freqHz: freqHz, brake: brake, to: id)
+                }
+                return
             case "release":
                 _ = bindings.apply(InputRequest(roles: bindings.roles.isEmpty ? [.racket] : bindings.roles, assignments: [:]),
                                    devices: ble.motionInputs)
@@ -471,6 +490,10 @@ final class MotionWebBridge {
         let connected = Set(devices.map(\.id))
         unavailable.formIntersection(connected)
         let now = ProcessInfo.processInfo.systemUptime
+        for (id, since) in unavailableSince where !connected.contains(id) || now - since >= 3.0 {
+            unavailable.remove(id)
+            unavailableSince.removeValue(forKey: id)
+        }
         let busy = voiceBusy?() != false
         join?.update(available: connected.intersection(ble.probeDevices), busy: busy, now: now)
         if let join, join.prompt.phase == .joined, bindings.assignments.isEmpty {
@@ -494,11 +517,13 @@ final class MotionWebBridge {
             ble.startImu(includeGyro: true, rateHz: 50, leaseMs: 3000, to: id)
         }
         for (id, seen) in lastFrame {
+            let stallLimit = streaming.contains(id) ? 2.4 : 6.0
             if !wanted.contains(id) || activeRoles[id] != bindings.role(for: id) {
                 releaseDevice(id)
-            } else if now - seen >= 2.4 {
+            } else if now - seen >= stallLimit {
                 releaseDevice(id)
                 unavailable.insert(id)
+                unavailableSince[id] = now
             } else if streaming.contains(id) {
                 ble.renewImu(for: id)
             } else if !busy {

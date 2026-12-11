@@ -33,21 +33,22 @@ dependencies.lock
 !/hardware/README.md
 !/hardware/README_ZH.md
 !/hardware/voicestick_*/
-/hardware/voicestick_*/kicad/.history/
-/hardware/voicestick_*/kicad/*-backups/
-/hardware/voicestick_*/kicad/*.kicad_prl
-/hardware/voicestick_*/kicad/*.lck
-/hardware/voicestick_*/kicad/*.net
-/hardware/voicestick_*/kicad/*.drc.json
+/hardware/voicestick_*/**/kicad/.history/
+/hardware/voicestick_*/**/kicad/*-backups/
+/hardware/voicestick_*/**/kicad/*.kicad_prl
+/hardware/voicestick_*/**/kicad/*.lck
+/hardware/voicestick_*/**/kicad/*.net
+/hardware/voicestick_*/**/kicad/*.drc.json
 /hardware/voicestick_*/fab/gerber/
+# Keep hardware 3D exports local, including enclosure and component models.
+/hardware/**/*.[sS][tT][eE][pP]
+/hardware/**/*.[sS][tT][pP]
+/hardware/**/*.[sS][tT][lL]
 # Hardware release attachments are generated or unpacked in the board directory.
-/hardware/voicestick_*/kicad/3dmodels/*.step
-/hardware/voicestick_*/kicad/*-schematic.pdf
+/hardware/voicestick_*/**/kicad/*-schematic.pdf
 /hardware/voicestick_*/bom.csv
 /hardware/voicestick_*/fab/*-bom.csv
 /hardware/voicestick_*/fab/*-cpl.csv
 /hardware/voicestick_*/fab/*-gerber.zip
-/hardware/voicestick_*/fab/*.step
 /hardware/voicestick_*/enclosure/out/stl/
 /hardware/voicestick_*/enclosure/out/step/
-/hardware/voicestick_*/enclosure/out/*-assembly.step
