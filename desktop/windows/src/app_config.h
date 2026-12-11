@@ -72,6 +72,8 @@ struct OutputProfile {
 };
 
 struct AppConfig {
+    static constexpr wchar_t games_url[] = L"https://78.github.io/voicestick-games/";
+    std::vector<std::string> authorized_motion_origins;
     static constexpr std::string_view minimum_compatible_firmware_version = "0.5.0";
 
     AsrProvider asr_provider = AsrProvider::kVoiceStickCloud;

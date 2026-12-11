@@ -25,6 +25,17 @@ Current scope:
 - C3 battery and charging status appear in the device menu and in the tray tooltip when a single device is connected.
 - The device menu offers **Check for Firmware Updates** or **Update to** when an eligible update is available. A connected device can prompt for a firmware update when voice input is idle. VoiceStick remembers each device and target version already shown, including updates seen through a manual check.
 
+## Games
+
+Open **Games** from the system tray to launch the lobby. Authorize the website
+in VoiceStick when prompted. Web games use the local WebSocket bridge at
+`ws://127.0.0.1:47892` for six-axis motion and buttons from supported devices.
+Browsing the lobby leaves voice input available. A game that claims a device
+pauses voice input on that device until it is released or the tab disconnects.
+Use **Settings → Games → Manage Website Access** to revoke site permissions.
+Games can also send haptic feedback to a claimed SF32 device with compatible
+firmware and a vibration motor.
+
 ## Build
 
 CMake downloads libopus for OpenAI Realtime and includes its license in the MSI.

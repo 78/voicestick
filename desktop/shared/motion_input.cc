@@ -2,12 +2,16 @@
 
 #include "cJSON.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <openssl/sha.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -99,11 +103,17 @@ MotionUuid MotionUuidForDevice(const std::string& device_id, const std::string& 
     if (!reported_uuid.empty()) {
         if (auto parsed = ParseMotionUuid(reported_uuid)) return *parsed;
     }
-    const std::string seed = "voicestick-motion-device:" + BleProtocol::NormalizeDeviceId(device_id);
-    unsigned char digest[SHA256_DIGEST_LENGTH] = {};
-    SHA256(reinterpret_cast<const unsigned char*>(seed.data()), seed.size(), digest);
+    std::string seed = "voicestick-motion-device:" + BleProtocol::NormalizeDeviceId(device_id);
+    std::array<std::uint8_t, 32> digest{};
+#ifdef _WIN32
+    BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+               reinterpret_cast<PUCHAR>(seed.data()),
+               static_cast<ULONG>(seed.size()), digest.data(), static_cast<ULONG>(digest.size()));
+#else
+    SHA256(reinterpret_cast<const unsigned char*>(seed.data()), seed.size(), digest.data());
+#endif
     MotionUuid uuid;
-    std::memcpy(uuid.bytes.data(), digest, 16);
+    std::copy_n(digest.begin(), uuid.bytes.size(), uuid.bytes.begin());
     uuid.bytes[6] = static_cast<std::uint8_t>((uuid.bytes[6] & 0x0F) | 0x50); // version 5
     uuid.bytes[8] = static_cast<std::uint8_t>((uuid.bytes[8] & 0x3F) | 0x80); // RFC 4122 variant
     uuid.text = FormatUuidUppercase(uuid.bytes);

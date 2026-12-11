@@ -51,6 +51,7 @@ add_library(voicestick_core
     src/llm_translation_client.cc
     third_party/cjson/cJSON.c
     src/log.cc
+    ../shared/motion_input.cc
     src/ogg_crc.cc
     src/ogg_opus_muxer.cc
     src/openai_realtime_protocol.cc
@@ -58,7 +59,7 @@ add_library(voicestick_core
 )
 
 target_include_directories(voicestick_core
-    PUBLIC src third_party/cjson third_party/tomlplusplus
+    PUBLIC src ../shared third_party/cjson third_party/tomlplusplus
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_compile_definitions(voicestick_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -78,6 +79,8 @@ add_executable(VoiceStickApp WIN32
     src/pair_device_dialog.cc
     src/onboarding_dialog.cc
     src/settings_dialog.cc
+    src/motion_web_bridge_win.cc
+    src/websocket_server_win.cc
     resources/VoiceStick.rc
 )
 
@@ -103,6 +106,8 @@ target_link_libraries(VoiceStickApp PRIVATE
     comctl32
     ole32
     advapi32
+    websocket
+    ws2_32
 )
 
 add_custom_command(TARGET VoiceStickApp POST_BUILD
@@ -113,9 +118,11 @@ add_custom_command(TARGET VoiceStickApp POST_BUILD
 
 add_executable(voicestick_windows_tests
     tests/core_tests.cc
+    src/motion_web_bridge_win.cc
+    src/websocket_server_win.cc
 )
 
-target_link_libraries(voicestick_windows_tests PRIVATE voicestick_core)
+target_link_libraries(voicestick_windows_tests PRIVATE voicestick_core websocket ws2_32 user32)
 
 enable_testing()
 add_test(NAME voicestick_windows_tests COMMAND voicestick_windows_tests)

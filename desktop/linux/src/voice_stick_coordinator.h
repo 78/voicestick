@@ -212,21 +212,6 @@ public:
     virtual bool Paste(const std::string& text, bool press_enter) = 0;
 };
 
-class MotionBridge {
-public:
-    virtual ~MotionBridge() = default;
-    virtual bool OwnsDevice(const std::string& device_id) const = 0;
-    virtual void ReceiveImuFrame(const std::string& device_id, const ImuStreamFrame& frame) = 0;
-    virtual bool HandleButton(const std::string& device_id,
-                              const std::string& button,
-                              bool is_down,
-                              std::uint32_t timestamp_ms) = 0;
-    virtual void Identify(const std::string& device_id) = 0;
-    virtual void NotifyDevicesChanged() = 0;
-
-    std::function<void(const std::string&)> on_device_released;
-};
-
 class VoiceStickCoordinator {
 public:
     VoiceStickCoordinator(AppConfig config,

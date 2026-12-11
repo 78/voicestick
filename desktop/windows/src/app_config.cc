@@ -342,6 +342,9 @@ AppConfig AppConfig::Load() {
             auto entry = ParsePairedDeviceEntry(value);
             if (!entry.device_id.empty()) config.paired_devices.push_back(entry);
         }
+        if (const auto* motion = table["motion"].as_table()) {
+            config.authorized_motion_origins = TomlStringArray(*motion, "authorized_origins");
+        }
         return config;
     } catch (const toml::parse_error&) {
         input.clear();
@@ -394,6 +397,13 @@ void AppConfig::Save() const {
         }
         output << "]\n";
     }
+    if (!authorized_motion_origins.empty()) {
+        output << "\n[motion]\nauthorized_origins = [\n";
+        for (const auto& origin : authorized_motion_origins) {
+            output << "  \"" << TomlEscape(origin) << "\",\n";
+        }
+        output << "]\n";
+    }
     output << "\n[output]\n";
     output << "target = \"" << OutputTargetName(default_output_profile.target) << "\"\n";
     output << "transform = \"" << TextTransformName(default_output_profile.transform) << "\"\n";
@@ -410,6 +420,8 @@ void AppConfig::Save() const {
         output << "transform = \"" << TextTransformName(profile.transform) << "\"\n";
         output << "translation_target = \"" << TomlEscape(profile.translation_target) << "\"\n";
     }
+    output.close();
+    if (!output) throw std::runtime_error("failed to write config");
 }
 
 std::string AppConfig::ActiveApiKey() const {

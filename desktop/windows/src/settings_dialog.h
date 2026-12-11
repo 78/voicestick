@@ -18,6 +18,7 @@ public:
     HWND hwnd() const { return hwnd_; }
 
     std::function<void(AppConfig)> on_config_changed;
+    std::function<void()> on_revoke_game_sites;
 
 private:
     static INT_PTR CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param);
@@ -31,6 +32,7 @@ private:
     void UpdateProviderVisibility();
     void ApplyTrialApiKey();
     void ChooseDebugDirectory();
+    void ManageGameSites();
     bool IsLabelControl(HWND control) const;
     int Dp(int px) const;
 
@@ -52,7 +54,7 @@ private:
     std::vector<HWND> label_controls_;
 
     static constexpr int kClientWidth = 640;
-    static constexpr int kClientHeight = 338;
+    static constexpr int kClientHeight = 372;
     static constexpr UINT kIdProviderCombo = 2001;
     static constexpr UINT kIdApiKeyEdit = 2002;
     static constexpr UINT kIdHotwordsEdit = 2004;
@@ -63,6 +65,7 @@ private:
     static constexpr UINT kIdCancel = 2012;
     static constexpr UINT kIdApplyTrialApiKey = 2013;
     static constexpr UINT kIdOpenConfigFolder = 2014;
+    static constexpr UINT kIdGameSites = 2015;
 };
 
 } // namespace voicestick

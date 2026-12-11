@@ -84,6 +84,7 @@ VoiceStickCoordinator::~VoiceStickCoordinator() {
 void VoiceStickCoordinator::Start() {
     ble_->on_connection_change = [this](std::vector<ConnectedDevice> devices) {
         if (is_shutdown_) return;
+        motion_roster_ = devices;
         const auto is_disconnected = [&devices](const std::string& id) {
             return std::none_of(devices.begin(), devices.end(), [&id](const ConnectedDevice& device) {
                 return device.id == id;
@@ -107,6 +108,7 @@ void VoiceStickCoordinator::Start() {
         }
         ui_->SetConnectedDevices(devices);
         HandleDisconnectedCaptures();
+        if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
         RefreshFirmwareAvailability();
         if (session_state_ == SessionState::kPausedConfirmation && active_device_id_) {
             if (ble_->IsConnected(*active_device_id_)) RefreshDeviceUiState(*active_device_id_);
@@ -329,6 +331,42 @@ bool VoiceStickCoordinator::IsIdleForFirmwareReminder() const {
            pending_paste_state_.IsIdle() && subtitle_cycles_.empty();
 }
 
+bool VoiceStickCoordinator::IsVoiceBusyForGames() const {
+    return !IsIdleForFirmwareReminder() || !active_capture_utterance_.empty();
+}
+
+void VoiceStickCoordinator::SetMotionBridge(MotionBridge* bridge) {
+    if (motion_bridge_) motion_bridge_->on_device_released = nullptr;
+    motion_bridge_ = bridge;
+    if (motion_bridge_) {
+        motion_bridge_->on_device_released = [this](const std::string& id) {
+            secondary_down_ms_.erase(id);
+            secondary_clicks_.RemoveDevice(id);
+            if (!is_shutdown_ && !active_capture_utterance_.contains(id) && ble_->IsConnected(id)) {
+                RestoreVoiceMode(id);
+            }
+        };
+    }
+}
+
+std::vector<MotionDevice> VoiceStickCoordinator::ConnectedMotionDevices() {
+    std::vector<MotionDevice> devices;
+    const auto ready = ble_->ConnectedReadyDeviceIds();
+    std::lock_guard lock(firmware_mutex_);
+    for (const auto& id : ready) {
+        const auto cap = device_imu_caps_.find(id);
+        const auto info = firmware_info_by_device_id_.find(id);
+        if (cap == device_imu_caps_.end() || !cap->second.has_gyro || cap->second.gyro_lsb_per_dps <= 0 ||
+            info == firmware_info_by_device_id_.end() || info->second.requires_input_firmware ||
+            !info->second.reported_on_connection) continue;
+        const auto device = std::ranges::find(motion_roster_, id, &ConnectedDevice::id);
+        const auto name = device == motion_roster_.end() || device->name.empty() ? "VS-" + id : device->name;
+        devices.push_back({id, MotionUuidForDevice(id, info->second.device_uuid),
+                           name, cap->second.gyro_lsb_per_dps, true});
+    }
+    return devices;
+}
+
 void VoiceStickCoordinator::UpdateFirmwareFromLatest(
     const std::string& device_id,
     std::function<void(FirmwareUpdateProgress)> progress,
@@ -538,9 +576,11 @@ void VoiceStickCoordinator::HandleLegacyDeviceInfo(const LegacyDeviceInfo& info,
 
 void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std::string& device_id) {
     RestoreVoiceMode(device_id);
+    if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
 void VoiceStickCoordinator::RestoreVoiceMode(const std::string& device_id) {
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) return;
     if ((session_state_ == SessionState::kPendingConfirmation ||
          session_state_ == SessionState::kPausedConfirmation) &&
         active_device_id_ == device_id) {
@@ -569,6 +609,7 @@ void VoiceStickCoordinator::SetUiTimerScheduler(SecondaryButtonClicks::Scheduler
 bool VoiceStickCoordinator::CanDoubleClickSecondary(const std::string& device_id) {
     return on_toggle_translation_mode && !is_shutdown_ && session_state_ == SessionState::kReady &&
            !active_session_id_ && pending_paste_state_.IsIdle() && subtitle_cycles_.empty() &&
+           (!motion_bridge_ || !motion_bridge_->OwnsDevice(device_id)) &&
            ble_->IsConnected(device_id) && CanUseDeviceInput(device_id);
 }
 
@@ -577,6 +618,18 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
                                               bool is_down,
                                               std::uint32_t timestamp_ms) {
     if (!CanUseDeviceInput(device_id)) return;
+    if (motion_bridge_ && motion_bridge_->HandleButton(device_id, button, is_down, timestamp_ms)) {
+        secondary_clicks_.RemoveDevice(device_id);
+        if (button == "secondary") {
+            if (is_down) {
+                secondary_down_ms_[device_id] = timestamp_ms;
+            } else if (const auto press = secondary_down_ms_.extract(device_id);
+                       !press.empty() && timestamp_ms - press.mapped() < 3000) {
+                motion_bridge_->Identify(device_id);
+            }
+        }
+        return;
+    }
     if (button == "primary") {
         if (is_down) {
             secondary_clicks_.CancelAll();
@@ -606,6 +659,7 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
 }
 
 void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device_id) {
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) return;
     if (const auto active = active_subtitle_sessions_.find(device_id); active != active_subtitle_sessions_.end()) {
         CancelSubtitleCycle(device_id, active->second, "secondary_cancel");
         return;
@@ -675,6 +729,7 @@ void VoiceStickCoordinator::HandleCaptureStop(std::uint32_t session_id, const st
 
 void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id) {
     if (!CanUseDeviceInput(device_id)) return;
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) return;
     const auto t0 = std::chrono::steady_clock::now();
 
     if (frame.IsStart()) {
@@ -682,6 +737,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
         std::uint32_t utterance_id = next_utterance_id_++;
         if (next_utterance_id_ == 0) next_utterance_id_ = 1;
         active_capture_utterance_[device_id] = utterance_id;
+        if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
         HandlePrimaryButtonDown(utterance_id, device_id, frame.timestamp_ms);
         if (frame.payload.empty() && !frame.IsEnd()) return;
     }
@@ -745,6 +801,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
 }
 
 void VoiceStickCoordinator::HandleImuFrame(const ImuStreamFrame& frame, const std::string& device_id) {
+    if (motion_bridge_) motion_bridge_->ReceiveImuFrame(device_id, frame);
     if (pending_paste_state_.kind != PendingPasteKind::kPaused || shake_device_id_ != device_id) return;
     const auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || it->second.accel_lsb_per_g == 0) return;
@@ -772,6 +829,7 @@ void VoiceStickCoordinator::HandleStreamClosed(const std::string& device_id,
 }
 
 void VoiceStickCoordinator::StartShakeConfirmation(const std::string& device_id) {
+    if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) return;
     const auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || it->second.accel_lsb_per_g == 0) return;
     if (shake_device_id_ == device_id) return;
@@ -1421,6 +1479,7 @@ bool VoiceStickCoordinator::RestoreLastInputConfirmation(std::optional<std::stri
         return false;
     }
     active_device_id_ = std::move(device_id);
+    if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
     input_injector_->RestoreTarget();
     EnterPausedConfirmation(*last_recoverable_text_, "restore_last_input");
     return true;
@@ -1744,6 +1803,7 @@ void VoiceStickCoordinator::RefreshDeviceUiState(const std::string& device_id) {
 void VoiceStickCoordinator::SendDisplayState(const std::string& state,
                                              const std::string& text,
                                              const std::optional<std::string>& device_id) {
+    if (device_id && motion_bridge_ && motion_bridge_->OwnsDevice(*device_id)) return;
     if (state == "ready") {
         ble_->SetDisplay("idle", "", device_id);
     } else if (state == "recording") {

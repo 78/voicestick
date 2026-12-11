@@ -58,6 +58,15 @@ struct DeviceImuCapabilities {
     bool has_gyro = false;
 };
 
+struct HapticPulse {
+    double intensity = 0.8;
+    int duration_ms = 12;
+    int frequency_hz = 170;
+    int brake = 1;
+
+    bool operator==(const HapticPulse&) const = default;
+};
+
 struct DeviceInfoResult {
     std::vector<std::uint32_t> protocol_versions;
     std::string hardware;
@@ -69,6 +78,7 @@ struct DeviceInfoResult {
     std::string output_kind;
     bool supports_breathe = false;
     bool supports_voice_nop = false;
+    bool supports_haptic = false;
 
     std::string DisplayFormat() const {
         if (output_kind.empty() && (hardware == "stick_s3" || hardware == "m5stack_stick_s3" || hardware == "magiclick_2p5"))
@@ -193,6 +203,7 @@ public:
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);
     static std::string RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
+    static std::string HapticNotification(const HapticPulse& pulse);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();
 

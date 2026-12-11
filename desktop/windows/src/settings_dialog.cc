@@ -198,6 +198,9 @@ INT_PTR SettingsDialog::HandleMessage(UINT message, WPARAM w_param, LPARAM l_par
         case kIdApplyTrialApiKey:
             ApplyTrialApiKey();
             return TRUE;
+        case kIdGameSites:
+            ManageGameSites();
+            return TRUE;
         case kIdProviderCombo:
             if (HIWORD(w_param) == CBN_SELCHANGE) {
                 config_.SetActiveApiKey(Utf8(GetWindowText(api_key_edit_)));
@@ -367,6 +370,11 @@ void SettingsDialog::BuildControls() {
                                           Dp(24), kIdDebugDirEdit, instance_, ES_READONLY));
     remember(CreateButton(hwnd_, L"Browse...", ctrl_x + ctrl_w - Dp(75), y,
                           Dp(75), Dp(24), kIdChooseDir, instance_));
+    y += row_h + Dp(10);
+
+    remember_label(CreateLabel(hwnd_, L"Games:", Dp(10), y + Dp(3), label_w, Dp(20), instance_));
+    remember(CreateButton(hwnd_, L"Manage Website Access...", ctrl_x, y, Dp(190), Dp(24),
+                          kIdGameSites, instance_));
     y += row_h + Dp(20);
 
     const int btn_w = Dp(80);
@@ -417,6 +425,24 @@ void SettingsDialog::SaveSettings() {
     config_ = std::move(updated);
     EndDialog(hwnd_, IDOK);
     if (on_config_changed) on_config_changed(config_);
+}
+
+void SettingsDialog::ManageGameSites() {
+    const auto sites = AppConfig::Load().authorized_motion_origins;
+    std::wstring text;
+    if (sites.empty()) {
+        text = L"No websites have permanent access.";
+    } else {
+        text = L"Websites with permanent access:\n";
+        for (const auto& site : sites) text += L"\n" + Utf16(site);
+    }
+    text += L"\n\nRevoke all website authorizations, including those for this session?";
+    if (MessageBoxW(hwnd_, text.c_str(), L"VoiceStick Games", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    try {
+        if (on_revoke_game_sites) on_revoke_game_sites();
+    } catch (const std::exception& error) {
+        MessageBoxW(hwnd_, Utf16(error.what()).c_str(), L"Could Not Revoke Access", MB_ICONERROR | MB_OK);
+    }
 }
 
 void SettingsDialog::UpdateProviderVisibility() {

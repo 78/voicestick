@@ -6,6 +6,7 @@
 #include "cJSON.h"
 #include "firmware_manifest.h"
 #include "llm_translation_client.h"
+#include "motion_web_bridge_win.h"
 #include "ogg_opus_muxer.h"
 #include "openai_realtime_protocol.h"
 #include "voice_stick_coordinator.h"
@@ -20,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -79,6 +81,9 @@ public:
                     const std::optional<std::string>& device_id) override {
         sent_displays.push_back(SentDisplay{scene, text, device_id});
     }
+    void TriggerHaptic(const std::string& device_id, const HapticPulse& pulse) override {
+        haptics.emplace_back(device_id, pulse);
+    }
     std::vector<std::string> confirmation_presses;
     void ConsumeConfirmationPress(const std::string& device_id) override {
         confirmation_presses.push_back(device_id);
@@ -117,6 +122,7 @@ public:
     std::set<std::string> connected_device_ids;
     std::set<std::string> ready_device_ids;
     std::vector<SentDisplay> sent_displays;
+    std::vector<std::pair<std::string, HapticPulse>> haptics;
     std::vector<std::pair<std::string, InteractionMode>> started_audio_in;
     std::vector<std::string> stopped_audio_in;
     std::vector<std::string> started_imu;
@@ -1410,6 +1416,32 @@ void TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError() {
     assert(ui.paused_finals.back() == "already recognized");
 }
 
+void TestHapticControl() {
+    const auto supported = BleProtocol::ParseControlMessage(
+        R"({"id":1,"result":{"protocol_version":2,"outputs":{"haptic":{"max_duration_ms":2000,"freq_hz":[50,500]}}}})");
+    assert(supported && supported->rpc_response.device_info && supported->rpc_response.device_info->supports_haptic);
+    const auto legacy = BleProtocol::ParseControlMessage(R"({"id":1,"result":{"protocol_version":2}})");
+    assert(legacy && legacy->rpc_response.device_info && !legacy->rpc_response.device_info->supports_haptic);
+    assert(BleProtocol::HapticNotification({0.75, 25, 230, 3}) ==
+           R"({"method":"output.set","params":{"kind":"haptic","intensity":0.75,"duration_ms":25,"freq_hz":230,"brake":3}})");
+
+    ControlWriteQueue queue;
+    queue.Enqueue({{1}, {2}}, ControlUpdate::kHaptic);
+    const auto first = queue.TakeFrame();
+    assert(first && first->payload == ByteVector{1} && first->state_rpc_id == 0);
+    queue.Enqueue({{3}}, ControlUpdate::kHaptic);
+    queue.Enqueue({{4}}, ControlUpdate::kDisplay, 1);
+    queue.Enqueue({{5}}, ControlUpdate::kHaptic);
+    const auto remainder = queue.TakeFrame();
+    assert(remainder && remainder->payload == ByteVector{2} && remainder->state_rpc_id == 0);
+    const auto display = queue.TakeFrame();
+    assert(display && display->payload == ByteVector{4} && display->state_rpc_id == 1);
+    const auto newest = queue.TakeFrame();
+    assert(newest && newest->payload == ByteVector{5} && newest->state_rpc_id == 0);
+    assert(queue.FinishStateRpc(1));
+    assert(!queue.TakeFrame());
+}
+
 void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
     auto ble = std::make_unique<FakeBleCentral>();
     auto* ble_ptr = ble.get();
@@ -1432,12 +1464,187 @@ void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
     assert(!ui.cloud_upgrades.empty());
 }
 
+void RequireGamesTest(bool passed, const char* step) {
+    if (!passed) throw std::runtime_error(std::string("Games bridge test failed: ") + step);
+}
+
+void TestGamesWebSocket() {
+    constexpr UINT socket_message = WM_APP + 1;
+    constexpr auto origin = L"Origin: https://games.example\r\n";
+    const auto module = GetModuleHandleW(nullptr);
+    WNDCLASSW window_class{};
+    window_class.hInstance = module;
+    window_class.lpszClassName = L"VoiceStickGamesTest";
+    window_class.lpfnWndProc = [](HWND window, UINT message, WPARAM w, LPARAM l) -> LRESULT {
+        if (message == socket_message) {
+            auto* bridge = reinterpret_cast<MotionWebBridgeWin*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            if (bridge) bridge->HandleSocketMessage(w, l);
+            return 0;
+        }
+        return DefWindowProcW(window, message, w, l);
+    };
+    RequireGamesTest(RegisterClassW(&window_class) != 0, "register window class");
+    const auto window = CreateWindowW(window_class.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                      HWND_MESSAGE, nullptr, module, nullptr);
+    RequireGamesTest(window != nullptr, "create message window");
+
+    auto config = AppConfig::Defaults();
+    FakeBleCentral ble;
+    const auto uuid = ParseMotionUuid("00112233-4455-6677-8899-AABBCCDDEEFF").value();
+    const std::vector devices{MotionDevice{"5A74", uuid, "Test VoiceStick", 16.384, true}};
+    MotionWebBridgeWin bridge(ble, config, [&] { return devices; }, [] { return false; });
+    bridge.on_device_released = [&](const auto& id) { ble.StartAudioIn(id, config.interaction_mode); };
+    int prompts = 0;
+    bridge.on_request_authorization = [&](auto id, const auto&) {
+        RequireGamesTest(ble.started_imu.empty(), "no device claimed during authorization");
+        bridge.CompleteAuthorization(id, ++prompts == 1 ? MotionWebBridgeWin::Authorization::kDeny
+                                                        : MotionWebBridgeWin::Authorization::kAllowOnce);
+    };
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&bridge));
+    std::string error;
+    RequireGamesTest(bridge.Start(window, socket_message, error, 0), "start ephemeral loopback listener");
+    const auto port = bridge.Port();
+
+    auto client = std::async(std::launch::async, [port, origin] {
+        using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+        HttpHandle session(WinHttpOpen(L"VoiceStick Games test", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
+        RequireGamesTest(session && WinHttpSetTimeouts(session.get(), 2000, 2000, 2000, 2000), "open client");
+        HttpHandle connection(WinHttpConnect(session.get(), L"127.0.0.1", port, 0), WinHttpCloseHandle);
+        RequireGamesTest(connection != nullptr, "connect client");
+        const auto open = [&](const wchar_t* header) {
+            HttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+                                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0), WinHttpCloseHandle);
+            RequireGamesTest(request && WinHttpSetOption(request.get(), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+                                                        nullptr, 0), "request WebSocket upgrade");
+            RequireGamesTest(WinHttpSendRequest(request.get(), header, static_cast<DWORD>(-1L),
+                                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                             WinHttpReceiveResponse(request.get(), nullptr), "receive WebSocket handshake");
+            HttpHandle socket(WinHttpWebSocketCompleteUpgrade(request.get(), 0), WinHttpCloseHandle);
+            RequireGamesTest(socket != nullptr, "complete WebSocket upgrade");
+            return socket;
+        };
+        const auto read_until = [](HINTERNET socket, std::string_view type, std::string_view content = {}) {
+            for (int i = 0; i < 15; ++i) {
+                char data[4096]{};
+                DWORD length = 0;
+                WINHTTP_WEB_SOCKET_BUFFER_TYPE kind{};
+                RequireGamesTest(WinHttpWebSocketReceive(socket, data, sizeof(data), &length, &kind) == NO_ERROR,
+                                 "receive WebSocket message");
+                const std::string message(data, length);
+                if ((type.empty() && kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) ||
+                    (type == "close" && kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) ||
+                    (kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE &&
+                     message.find("\"type\":\"" + std::string(type) + "\"") != std::string::npos &&
+                     message.find(content) != std::string::npos)) return message;
+            }
+            throw std::runtime_error("Expected WebSocket message " + std::string(type));
+        };
+        const auto send_text = [](HINTERNET socket, std::string_view json) {
+            RequireGamesTest(WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                                 const_cast<char*>(json.data()), static_cast<DWORD>(json.size())) ==
+                                                 NO_ERROR, "send game command");
+        };
+        auto malformed = open(L"Origin: https://games.example/unexpected-path\r\n");
+        read_until(malformed.get(), "close");
+        auto denied = open(origin);
+        read_until(denied.get(), "auth_required");
+        read_until(denied.get(), "auth_denied");
+        read_until(denied.get(), "close");
+        auto socket = open(origin);
+        read_until(socket.get(), "auth_required");
+        read_until(socket.get(), "welcome");
+        RequireGamesTest(read_until(socket.get(), "roster").find("Test VoiceStick") != std::string::npos,
+                         "publish motion roster");
+        send_text(socket.get(), R"({"action":"haptic","deviceId":"00112233-4455-6677-8899-AABBCCDDEEFF"})");
+        send_text(socket.get(), R"({"action":"ping","clientTime":42})");
+        RequireGamesTest(read_until(socket.get(), "pong").find("\"clientTime\":42") != std::string::npos,
+                         "respond to game ping");
+        send_text(socket.get(), R"({"roles":["racket"],"assignments":{"racket":"00112233-4455-6677-8899-AABBCCDDEEFF"}})");
+        RequireGamesTest(read_until(socket.get(), "").size() == 36, "stream 36-byte motion sample");
+        RequireGamesTest(read_until(socket.get(), "button").find("\"button\":\"secondary\"") != std::string::npos,
+                         "forward secondary button");
+        read_until(socket.get(), "identify");
+        send_text(socket.get(), R"({"action":"haptic","role":"racket","intensity":4,"durationMs":5000,"freqHz":20,"brake":-3})");
+        send_text(socket.get(), R"({"action":"haptic","deviceId":"00112233-4455-6677-8899-aabbccddeeff","duration_ms":6,"freq_hz":440})");
+        send_text(socket.get(), R"({"action":"haptic"})");
+        send_text(socket.get(), R"({"action":"haptic","role":"leftHand"})");
+        send_text(socket.get(), R"({"action":"haptic","deviceId":"not-a-uuid"})");
+        send_text(socket.get(), R"({"action":"release"})");
+        read_until(socket.get(), "roster");
+        send_text(socket.get(), R"({"action":"haptic"})");
+        send_text(socket.get(), R"({"action":"ping","clientTime":43})");
+        read_until(socket.get(), "pong", "\"clientTime\":43");
+        auto next_game = open(origin);
+        read_until(next_game.get(), "welcome");
+        read_until(next_game.get(), "roster");
+        send_text(next_game.get(), R"({"roles":["racket"],"swingToJoin":true})");
+        read_until(next_game.get(), "roster", "\"racket\":\"00112233-4455-6677-8899-AABBCCDDEEFF\"");
+        next_game.reset(); // A tab can disconnect without explicitly releasing its claim.
+    });
+
+    bool sent_sample = false;
+    bool swung = false;
+    const auto pump = [&] {
+        MSG message{};
+        while (PeekMessageW(&message, window, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        bridge.Tick();
+        if (!swung && !ble.started_imu.empty() && ble.started_imu.back() == "5A74:6axis:50:3000") {
+            swung = true;
+            ImuStreamFrame frame{};
+            frame.gy = frame.gz = 0;
+            for (std::uint32_t ms = 20; ms <= 220; ms += 20) {
+                frame.timestamp_ms = ms;
+                frame.gx = ms < 160 ? 0 : 3000;
+                bridge.ReceiveImuFrame("5A74", frame);
+            }
+        }
+        if (!sent_sample && bridge.OwnsDevice("5A74")) {
+            sent_sample = true;
+            ImuStreamFrame frame{};
+            frame.gx = 100;
+            frame.gy = 200;
+            frame.gz = 300;
+            bridge.ReceiveImuFrame("5A74", frame);
+            bridge.HandleButton("5A74", "secondary", false, 150);
+            bridge.Identify("5A74");
+        }
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline &&
+           (client.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready ||
+            bridge.OwnsDevice("5A74"))) {
+        pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    pump();
+    if (client.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        bridge.Stop();
+        throw std::runtime_error("Games WebSocket test timed out");
+    }
+    client.get();
+    RequireGamesTest(prompts == 2, "remember Allow Once for the desktop session");
+    const std::vector<std::string> expected_streams{
+        "5A74:6axis:100:3000", "5A74:6axis:50:3000", "5A74:6axis:100:3000"};
+    RequireGamesTest(ble.started_imu == expected_streams, "claim directly and by swinging");
+    RequireGamesTest(ble.stopped_imu == std::vector<std::string>(2, "5A74"), "stop streaming after release and close");
+    RequireGamesTest(ble.stopped_audio_in.size() == 2 && ble.started_audio_in.size() == 2,
+                     "restore voice input after each game");
+    const std::vector<std::pair<std::string, HapticPulse>> expected_haptics{
+        {"5A74", {1.0, 2000, 50, 0}}, {"5A74", {0.8, 6, 440, 1}}, {"5A74", {}},
+    };
+    RequireGamesTest(ble.haptics == expected_haptics, "send bounded feedback only to claimed devices");
+    bridge.Stop();
+    DestroyWindow(window);
+}
+
 } // namespace
 
 int main() {
     _set_error_mode(_OUT_TO_STDERR);
     TestDeviceIds();
     TestBatteryAndControlEventsV2();
+    TestHapticControl();
     TestStreamFramesAndShakeDetector();
     TestOggMuxer();
     TestAsrProtocol();
@@ -1467,5 +1674,11 @@ int main() {
     TestCoordinatorShowsDetailedAsrStartError();
     TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError();
     TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError();
+    try {
+        TestGamesWebSocket();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
     return 0;
 }

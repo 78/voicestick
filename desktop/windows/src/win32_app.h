@@ -3,6 +3,7 @@
 #include "app_config.h"
 #include "firmware_update_dialog.h"
 #include "input_injector_win.h"
+#include "motion_web_bridge_win.h"
 #include "onboarding_dialog.h"
 #include "overlay_window.h"
 #include "pair_device_dialog.h"
@@ -69,6 +70,10 @@ private:
     bool ShowOnboarding();
     void ShowPairDeviceDialog();
     void ShowSettings();
+    bool StartGamesBridge(std::string& error);
+    void StopGamesBridge();
+    void OpenGames();
+    void PromptGamesAuthorization(MotionWebBridgeWin::ClientId id, const std::string& origin);
     void SaveInputOptions();
     void SaveDeviceThemeColor(const std::string& device_id, OverlayThemeColor color);
     void SaveDeviceOverlayPosition(const std::string& device_id, OverlayPosition position);
@@ -101,6 +106,7 @@ private:
     AppConfig config_;
     InputInjectorWin input_injector_;
     std::unique_ptr<VoiceStickCoordinator> coordinator_;
+    std::unique_ptr<MotionWebBridgeWin> motion_bridge_;
     std::shared_ptr<PairDeviceDialog> pair_device_dialog_;
     std::unique_ptr<SettingsDialog> settings_dialog_;
     std::unique_ptr<FirmwareUpdateDialog> firmware_update_dialog_;
@@ -121,6 +127,7 @@ private:
     std::optional<PairedDeviceEntry> pending_pairing_entry_;
     bool has_recoverable_input_ = false;
     bool is_shutting_down_ = false;
+    bool firmware_update_in_progress_ = false;
     bool is_tray_menu_open_ = false;
     bool is_showing_firmware_prompt_ = false;
 };

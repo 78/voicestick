@@ -420,9 +420,13 @@ Pure presentation command for boards advertising `"display"`. Firmware does not 
 
 ### Output peripherals
 
-The App addresses each output through `output.set` and selects the peripheral with `kind`. LCDs, RGB LEDs, and future haptic actuators belong to this interface. A board may have several output kinds at once. A command targets one kind, so a game can update the score on the LCD and trigger a vibration independently.
+The App addresses each output through `output.set` and selects the peripheral with `kind`. A board may have several output kinds at once. A command targets one kind, so a game can update the score on the LCD and trigger a vibration independently.
 
-Current boards advertise one visual output through `display.output` and implement `lcd` or `rgb`. For future boards with multiple outputs, the proposed discovery field is a top-level `outputs` object in `device.get_info`, keyed by supported kind. A linear motor would advertise `haptic` there. Its driver would generate a bounded vibration pulse from the duration and intensity requested by the App and report the supported limits. Current firmware does not advertise or implement haptics. The existing `display.set` remains available for legacy visual scenes.
+Boards advertise their visual output through `display.output` as `lcd` or `rgb`. SF32 firmware with haptic support advertises `outputs.haptic` in `device.get_info`, with `max_duration_ms` and the `freq_hz` range. A haptic pulse can be sent as a best-effort notification on `control_rx`.
+
+```json
+{"method":"output.set","params":{"kind":"haptic","intensity":0.8,"duration_ms":12,"freq_hz":170,"brake":1}}
+```
 
 #### Direct LCD and RGB output
 
@@ -771,7 +775,7 @@ The desktop app owns all BLE connections and exposes an open loopback-only WebSo
   - No URL token is required; the host validates the browser-supplied HTTP `Origin` header (`scheme://host[:port]`).
   - Loopback origins (`127.0.0.1`, `localhost`) are trusted automatically for local development.
   - First-time external origins receive `{"type":"auth_required","origin":"..."}` while the desktop app shows a single modal prompt (**Allow Always** / **Allow Once** / **Deny**). While a prompt is open, concurrent unauthorized requests are rejected without stacking duplicate prompts. Users can revoke authorized origins anytime in Settings.
-  - Only 6-axis `imu` samples, `button` edges, and `identify` events are exposed; microphone audio, OTA, and pairing/settings are never exposed over WebSocket.
+  - The bridge forwards 6-axis `imu` samples, `button` edges, and `identify` events, and accepts bounded haptic commands. Microphone audio, OTA, and pairing/settings are never exposed over WebSocket.
 - **Passive observation vs. game claim**:
   - Upon authorization, the host sends `{"type":"welcome","protocol":1,"sampleRateHz":100,...}` followed by periodic `{"type":"roster","roster":{...}}` updates listing connected 6-axis-capable devices (gated by `device.get_info` capabilities).
   - Merely connecting to the bridge (for example, while browsing the Games lobby) **does not claim any device**; all devices remain active for voice dictation until a game requests roles.
@@ -784,3 +788,4 @@ The desktop app owns all BLE connections and exposes an open loopback-only WebSo
   - **Binary IMU sample (36 bytes)**: 20-byte normalized 6-axis motion sample (`01 11`, `uint16 seq`, `uint32 timestamp_ms`, 6 × `int16` accel/gyro) followed by the source device's 16-byte RFC UUID.
   - **Button events (JSON text)**: `{"type":"button","deviceId":"...","button":"primary"|"secondary","action":"down"|"up","timestamp_ms":...}` forwarded for bound devices so games can support full remote menu navigation and in-game controls.
   - **Identify event (JSON text)**: `{"type":"identify","deviceId":"..."}` emitted on short `secondary` clicks (`< 3000 ms`) while a game is bound.
+- **Haptic feedback (JSON command)**: Send `{"action":"haptic","role":"racket","intensity":0.8,"durationMs":12,"freqHz":170,"brake":1}` from an authorized game. Set `deviceId` to target a device UUID, or omit both selectors to target the game's assigned devices. The host accepts `duration_ms` and `freq_hz` as aliases and bounds the pulse to intensity 0–1, duration 1–2000 ms, frequency 50–500 Hz, and brake 0–10. Windows forwards pulses to devices currently claimed by the game that advertise haptic support.

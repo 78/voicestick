@@ -7,6 +7,7 @@
 #include "version.h"
 
 #include <Shellapi.h>
+#include <commctrl.h>
 #include <winsparkle.h>
 #include <winrt/base.h>
 
@@ -18,15 +19,19 @@
 #include <iterator>
 #include <optional>
 
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
 namespace voicestick {
 
 namespace {
 
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
 constexpr UINT kUiDispatchMessage = WM_APP + 2;
+constexpr UINT kGamesSocketMessage = WM_APP + 3;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT_PTR kFirmwareReminderTimer = 1;
 constexpr UINT_PTR kFirmwareCheckTimer = 2;
+constexpr UINT_PTR kGamesTimer = 3;
 constexpr UINT kMenuRestore = 1001;
 constexpr UINT kMenuSettings = 1002;
 constexpr UINT kMenuQuit = 1005;
@@ -38,6 +43,7 @@ constexpr UINT kMenuAutoEnter = 1011;
 constexpr UINT kMenuOutputFocusedApp = 1012;
 constexpr UINT kMenuOutputSubtitle = 1013;
 constexpr UINT kMenuConfirmationBase = 1014;
+constexpr UINT kMenuGames = 1030;
 constexpr UINT kMenuForgetBase = 2100;
 constexpr UINT kMenuForgetEnd = 2199;
 constexpr UINT kMenuUpdateFirmwareBase = 2200;
@@ -263,6 +269,8 @@ int Win32App::Run() {
             RemoveTrayIcon();
             return 0;
         }
+        std::string games_error;
+        if (!StartGamesBridge(games_error)) LogLine("Games bridge: " + games_error);
         SetTimer(hwnd_, kFirmwareReminderTimer, 1000, nullptr);
         SetTimer(hwnd_, kFirmwareCheckTimer, 60 * 60 * 1000, nullptr);
         LogLine("Startup complete; entering message loop");
@@ -284,6 +292,7 @@ int Win32App::Run() {
     } catch (...) {
         LogLine("Fatal unknown exception");
     }
+    StopGamesBridge();
     RemoveTrayIcon();
     return 1;
 }
@@ -690,6 +699,10 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
         if (ble_central_) ble_central_->ProcessDispatchedCallbacks();
         return 0;
     }
+    if (message == kGamesSocketMessage) {
+        if (motion_bridge_) motion_bridge_->HandleSocketMessage(w_param, l_param);
+        return 0;
+    }
     if (message == taskbar_created_message_) {
         AddTrayIcon();
         return 0;
@@ -704,6 +717,10 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
     }
     switch (message) {
     case WM_TIMER:
+        if (w_param == kGamesTimer) {
+            if (motion_bridge_) motion_bridge_->Tick();
+            return 0;
+        }
         if (w_param == kFirmwareReminderTimer) {
             CheckFirmwareReminders();
             return 0;
@@ -720,6 +737,9 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
         break;
     case WM_COMMAND:
         switch (LOWORD(w_param)) {
+        case kMenuGames:
+            OpenGames();
+            return 0;
         case kMenuRestore:
             if (coordinator_) coordinator_->RestoreLastInputConfirmation();
             return 0;
@@ -841,6 +861,7 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
         ShutdownAndQuit();
         return 0;
     case WM_DESTROY:
+        StopGamesBridge();
         KillTimer(hwnd_, kFirmwareReminderTimer);
         KillTimer(hwnd_, kFirmwareCheckTimer);
         for (const auto& [timer_id, _] : ui_timer_callbacks_) KillTimer(hwnd_, timer_id);
@@ -862,6 +883,7 @@ void Win32App::ShutdownAndQuit() {
     is_shutting_down_ = true;
     if (pair_device_dialog_) pair_device_dialog_->Close();
     pair_device_dialog_.reset();
+    StopGamesBridge();
     if (coordinator_) coordinator_->Shutdown();
     DestroyWindow(hwnd_);
 }
@@ -1119,6 +1141,7 @@ void Win32App::ShowTrayMenu() {
                 L"Press Return After Paste");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuSettings, L"Settings...");
+    AppendMenuW(menu, MF_STRING, kMenuGames, L"Games");
     AppendMenuW(menu, MF_STRING, kMenuCheckAppUpdates, L"Check for App Updates...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuQuit, L"Quit");
@@ -1302,8 +1325,88 @@ void Win32App::ShowSettings() {
             if (coordinator_) coordinator_->UpdateConfig(config_);
             LogLine("Settings saved");
         };
+        settings_dialog_->on_revoke_game_sites = [this] {
+            if (motion_bridge_) {
+                motion_bridge_->RevokeAuthorizations();
+            } else {
+                auto latest = AppConfig::Load();
+                latest.authorized_motion_origins.clear();
+                latest.Save();
+                config_.authorized_motion_origins.clear();
+            }
+        };
     }
     settings_dialog_->Show();
+}
+
+bool Win32App::StartGamesBridge(std::string& error) {
+    if (!coordinator_ || !ble_central_) return false;
+    if (!motion_bridge_) {
+        motion_bridge_ = std::make_unique<MotionWebBridgeWin>(
+            *ble_central_, config_, [this] { return coordinator_->ConnectedMotionDevices(); },
+            [this] { return firmware_update_in_progress_ || coordinator_->IsVoiceBusyForGames(); });
+        motion_bridge_->on_request_authorization = [this](auto id, std::string origin) {
+            PostToUi([this, id, origin = std::move(origin)] { PromptGamesAuthorization(id, origin); });
+        };
+        coordinator_->SetMotionBridge(motion_bridge_.get());
+    }
+    if (!motion_bridge_->Start(hwnd_, kGamesSocketMessage, error)) return false;
+    if (SetTimer(hwnd_, kGamesTimer, 100, nullptr)) return true;
+    error = "Could not start the Games bridge timer.";
+    motion_bridge_->Stop();
+    return false;
+}
+
+void Win32App::StopGamesBridge() {
+    if (!motion_bridge_) return;
+    KillTimer(hwnd_, kGamesTimer);
+    motion_bridge_->Stop();
+    if (coordinator_) coordinator_->SetMotionBridge(nullptr);
+    motion_bridge_.reset();
+}
+
+void Win32App::OpenGames() {
+    std::string error;
+    if (!StartGamesBridge(error)) {
+        MessageBoxW(hwnd_, Utf16(error).c_str(), L"Unable to Start Games", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", AppConfig::games_url,
+                                                nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        MessageBoxW(hwnd_, L"Could not open the Games lobby in your browser.",
+                    L"Unable to Open Games", MB_OK | MB_ICONERROR);
+    }
+}
+
+void Win32App::PromptGamesAuthorization(MotionWebBridgeWin::ClientId id, const std::string& origin) {
+    if (!motion_bridge_) return;
+    using Authorization = MotionWebBridgeWin::Authorization;
+    auto decision = Authorization::kDeny;
+    if (motion_bridge_->IsAwaitingAuthorization(id)) {
+        constexpr int kAllowOnce = 101;
+        constexpr int kAllowAlways = 102;
+        const TASKDIALOG_BUTTON buttons[] = {
+            {kAllowAlways, L"Allow Always"}, {kAllowOnce, L"Allow Once"}, {IDCANCEL, L"Deny"},
+        };
+        const auto heading = L"Allow " + Utf16(origin) + L" to use VoiceStick?";
+        TASKDIALOGCONFIG dialog{};
+        dialog.cbSize = sizeof(dialog);
+        dialog.hwndParent = settings_dialog_ && IsWindowVisible(settings_dialog_->hwnd())
+                                ? settings_dialog_->hwnd() : hwnd_;
+        dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+        dialog.pszWindowTitle = L"VoiceStick Games";
+        dialog.pszMainInstruction = heading.c_str();
+        dialog.pszContent = L"This website wants to use your VoiceStick's motion and buttons for games.";
+        dialog.cButtons = static_cast<UINT>(std::size(buttons));
+        dialog.pButtons = buttons;
+        dialog.nDefaultButton = IDCANCEL;
+        int picked = IDCANCEL;
+        if (SUCCEEDED(TaskDialogIndirect(&dialog, &picked, nullptr, nullptr))) {
+            if (picked == kAllowOnce) decision = Authorization::kAllowOnce;
+            if (picked == kAllowAlways) decision = Authorization::kAllowAlways;
+        }
+    }
+    if (motion_bridge_) motion_bridge_->CompleteAuthorization(id, decision);
 }
 
 void Win32App::CheckDeviceFirmwareUpdates(std::string device_id) {
@@ -1377,6 +1480,8 @@ void Win32App::StartFirmwareUpdate(const std::string& device_id, std::string_vie
         }
     };
     firmware_update_dialog_->Show();
+    firmware_update_in_progress_ = true;
+    if (motion_bridge_) motion_bridge_->ReleaseDevices();
     coordinator_->UpdateFirmwareFromLatest(
         device_id,
         [this](FirmwareUpdateProgress progress) {
@@ -1386,6 +1491,7 @@ void Win32App::StartFirmwareUpdate(const std::string& device_id, std::string_vie
         },
         [this](bool success, std::string message) {
             DispatchToUi([this, success, message] {
+                firmware_update_in_progress_ = false;
                 if (firmware_update_dialog_) firmware_update_dialog_->Finish(success, message);
                 if (success) {
                     ShowNotification("VoiceStick firmware updated",

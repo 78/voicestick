@@ -1,5 +1,7 @@
 #include "ble_protocol.h"
 
+#include <format>
+
 #include "../../shared/ble_json.h"
 
 #include <algorithm>
@@ -143,6 +145,7 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
         info.supports_voice_nop = min && max && lease && *min <= 300 && *max >= 300 && *lease >= 5000;
     }
     info.has_display = ble_json::ChildObject(result, "display") != nullptr;
+    info.supports_haptic = ble_json::ChildObject(ble_json::ChildObject(result, "outputs"), "haptic") != nullptr;
     if (const auto* battery = ble_json::ChildObject(result, "battery")) {
         info.battery = ParseBatteryObject(battery);
     }
@@ -491,6 +494,12 @@ std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene,
 ByteVector BleProtocol::LegacyGetDeviceInfoPayload() {
     const std::string_view json = R"({"event":"get_device_info"})";
     return ByteVector(json.begin(), json.end());
+}
+
+std::string BleProtocol::HapticNotification(const HapticPulse& pulse) {
+    return std::format(
+        R"({{"method":"output.set","params":{{"kind":"haptic","intensity":{},"duration_ms":{},"freq_hz":{},"brake":{}}}}})",
+        pulse.intensity, pulse.duration_ms, pulse.frequency_hz, pulse.brake);
 }
 
 ByteVector BleProtocol::LegacyUiStateReadyPayload() {

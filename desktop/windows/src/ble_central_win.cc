@@ -495,6 +495,24 @@ void BleCentralWin::WriteDisplay(const std::string& device_id, std::shared_ptr<D
     }, std::chrono::milliseconds(3000), ControlUpdate::kDisplay);
 }
 
+void BleCentralWin::TriggerHaptic(const std::string& device_id, const HapticPulse& pulse) {
+    std::shared_ptr<DeviceSession> session;
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = sessions_by_device_id_.find(device_id);
+        if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized ||
+            !it->second->info || !it->second->info->supports_haptic || !it->second->control_rx_characteristic ||
+            (firmware_update_session_ && firmware_update_session_->device_id == device_id)) return;
+        session = it->second;
+        const auto pdu_size = session->max_pdu_size.load();
+        const auto max_write = pdu_size > 3 ? pdu_size - 3 : 20;
+        auto frames = BleProtocol::EncodeControlFrames(BleProtocol::HapticNotification(pulse),
+                                                       max_write, session->next_control_msg_id);
+        session->control_writes.Enqueue(std::move(frames), ControlUpdate::kHaptic);
+    }
+    PumpControlWrites(std::move(session));
+}
+
 void BleCentralWin::ConsumeConfirmationPress(const std::string& id) {
     SetAudioInput(id, std::nullopt, true);
 }
@@ -578,36 +596,61 @@ void BleCentralWin::StartImu(const std::string& device_id,
                              int rate_hz,
                              int lease_ms) {
     std::shared_ptr<DeviceSession> session;
-    std::uint16_t previous_stream_id = 0;
     {
         std::lock_guard lock(mutex_);
         auto it = sessions_by_device_id_.find(device_id);
         if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
         session = it->second;
-        previous_stream_id = session->imu_stream_id;
-        session->imu_stream_id = 0;
+        session->requested_imu = ImuRequest{axes, rate_hz, lease_ms};
     }
-    auto start_new = [this, device_id, session, axes, rate_hz, lease_ms] {
-        SendRpc(device_id, session, [axes, rate_hz, lease_ms](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms);
-        }, [this, device_id, session](std::optional<ControlRpcResponse> resp) {
-            if (!resp || resp->is_error || !resp->stream_id) {
-                LogBleLine("stream.start(imu) failed VS-" + device_id +
-                           (resp && resp->is_error ? " code=" + resp->error_code : " timeout"));
-                return;
+    UpdateImuStream(device_id, std::move(session));
+}
+
+void BleCentralWin::UpdateImuStream(const std::string& device_id, std::shared_ptr<DeviceSession> session) {
+    std::optional<ImuRequest> request;
+    std::uint16_t old_stream = 0;
+    {
+        std::lock_guard lock(mutex_);
+        if (!session->ready || !session->initialized || session->imu_rpc_pending ||
+            session->requested_imu == session->running_imu) return;
+        if (!session->imu_stream_id && !session->requested_imu) return;
+        session->imu_rpc_pending = true;
+        old_stream = std::exchange(session->imu_stream_id, 0);
+        session->running_imu.reset();
+        request = session->requested_imu;
+    }
+    if (old_stream) {
+        SendRpc(device_id, session, [old_stream](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStop(rpc_id, old_stream);
+        }, [this, device_id, session](std::optional<ControlRpcResponse>) {
+            {
+                std::lock_guard lock(mutex_);
+                session->imu_rpc_pending = false;
             }
-            std::lock_guard lock(mutex_);
-            session->imu_stream_id = *resp->stream_id;
-        });
-    };
-    if (previous_stream_id != 0) {
-        SendRpc(device_id, session, [previous_stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, previous_stream_id);
-        }, [start_new = std::move(start_new)](std::optional<ControlRpcResponse>) {
-            start_new();
+            UpdateImuStream(device_id, session);
         });
     } else {
-        start_new();
+        SendRpc(device_id, session, [request](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartImu(rpc_id, request->axes, request->rate_hz, request->lease_ms);
+        }, [this, device_id, session, request](std::optional<ControlRpcResponse> response) {
+            const bool started = response && !response->is_error && response->stream_id.has_value();
+            bool changed;
+            {
+                std::lock_guard lock(mutex_);
+                session->imu_rpc_pending = false;
+                changed = session->requested_imu != request;
+                if (started) {
+                    session->running_imu = request;
+                    session->imu_stream_id = *response->stream_id;
+                }
+            }
+            if (!started) {
+                LogBleLine("stream.start(imu) failed VS-" + device_id +
+                           (response && response->is_error ? " code=" + response->error_code : " timeout"));
+            }
+            // A claim may change or be released while a BLE start is still in flight.
+            if (changed) UpdateImuStream(device_id, session);
+        });
     }
 }
 
@@ -619,31 +662,27 @@ void BleCentralWin::RenewImu(const std::string& device_id, int lease_ms) {
         auto it = sessions_by_device_id_.find(device_id);
         if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
         session = it->second;
-        stream_id = session->imu_stream_id;
+        if (session->requested_imu == session->running_imu) stream_id = session->imu_stream_id;
     }
     if (stream_id != 0) {
         SendRpc(device_id, session, [stream_id, lease_ms](std::uint32_t rpc_id) {
             return BleProtocol::RpcStreamRenew(rpc_id, stream_id, lease_ms);
         });
+    } else {
+        UpdateImuStream(device_id, session);
     }
 }
 
 void BleCentralWin::StopImu(const std::string& device_id) {
     std::shared_ptr<DeviceSession> session;
-    std::uint16_t stream_id = 0;
     {
         std::lock_guard lock(mutex_);
         auto it = sessions_by_device_id_.find(device_id);
         if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
         session = it->second;
-        stream_id = session->imu_stream_id;
-        session->imu_stream_id = 0;
+        session->requested_imu.reset();
     }
-    if (stream_id != 0) {
-        SendRpc(device_id, session, [stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, stream_id);
-        });
-    }
+    UpdateImuStream(device_id, std::move(session));
 }
 
 std::vector<std::string> BleCentralWin::ConnectedReadyDeviceIds() const {
@@ -1466,7 +1505,8 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                         if (!current) return;
                         {
                             std::lock_guard lock(mutex_);
-                            if (current->imu_stream_id != 0 && current->imu_stream_id != f.stream_id) {
+                            if (current->imu_stream_id == 0 || current->imu_stream_id != f.stream_id ||
+                                current->requested_imu != current->running_imu) {
                                 return;
                             }
                         }
@@ -1712,7 +1752,8 @@ void BleCentralWin::StartV2Handshake(const std::string& device_id, std::shared_p
                     session->initialized = true;
                 }
                 LogBleLine("v2 handshake ready VS-" + device_id +
-                           " input_stream=" + std::to_string(*input_resp->stream_id));
+                           " input_stream=" + std::to_string(*input_resp->stream_id) +
+                           " supports_haptic=" + (info.supports_haptic ? "yes" : "no"));
                 if (on_device_ready) on_device_ready(device_id, info);
             });
         });
@@ -1861,7 +1902,10 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
         {
             std::lock_guard lock(mutex_);
             session->audio_input.Closed(*ev.stream_id);
-            if (session->imu_stream_id == *ev.stream_id) session->imu_stream_id = 0;
+            if (session->imu_stream_id == *ev.stream_id) {
+                session->imu_stream_id = 0;
+                session->running_imu.reset();
+            }
             if (session->input_stream_id == *ev.stream_id) session->input_stream_id = 0;
         }
         if (on_stream_closed) on_stream_closed(device_id, *ev.stream_id, ev.reason);

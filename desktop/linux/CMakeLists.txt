@@ -34,7 +34,7 @@ add_library(voicestick_core
     src/firmware_manifest.cc
     src/http_client_linux.cc
     src/llm_translation_client.cc
-    src/motion_input.cc
+    ../shared/motion_input.cc
     third_party/cjson/cJSON.c
     src/log.cc
     src/ogg_crc.cc
@@ -44,7 +44,7 @@ add_library(voicestick_core
 )
 
 target_include_directories(voicestick_core
-    PUBLIC src third_party/cjson third_party/tomlplusplus
+    PUBLIC src ../shared third_party/cjson third_party/tomlplusplus
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_link_libraries(voicestick_core PUBLIC PkgConfig::GIO PkgConfig::SOUP OpenSSL::Crypto EXPAT::EXPAT)

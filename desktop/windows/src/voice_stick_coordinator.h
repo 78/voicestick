@@ -5,6 +5,7 @@
 #include "ble_protocol.h"
 #include "debug_audio_recorder.h"
 #include "firmware_manifest.h"
+#include "motion_input.h"
 #include "llm_translation_client.h"
 #include "ogg_opus_muxer.h"
 #include "../../shared/secondary_button_clicks.h"
@@ -64,6 +65,7 @@ public:
     virtual void SetDisplay(const std::string& scene,
                             const std::string& text,
                             const std::optional<std::string>& device_id) = 0;
+    virtual void TriggerHaptic(const std::string& device_id, const HapticPulse& pulse) = 0;
     virtual void ConsumeConfirmationPress(const std::string& device_id) = 0;
     virtual void StartAudioIn(const std::string& device_id, InteractionMode mode) = 0;
     virtual void StopAudioIn(const std::string& device_id) = 0;
@@ -195,6 +197,9 @@ public:
                                   std::function<void(bool, std::string)> completion);
     void CancelFirmwareUpdate();
     void SetUiTimerScheduler(SecondaryButtonClicks::Scheduler scheduler);
+    void SetMotionBridge(MotionBridge* bridge);
+    std::vector<MotionDevice> ConnectedMotionDevices();
+    bool IsVoiceBusyForGames() const;
 
     std::function<void(const std::string&)> on_toggle_translation_mode;
 
@@ -387,6 +392,8 @@ private:
     std::map<std::string, std::uint32_t> active_capture_utterance_;
     std::uint32_t next_utterance_id_ = 1;
     std::map<std::string, DeviceImuCapabilities> device_imu_caps_;
+    std::vector<ConnectedDevice> motion_roster_;
+    MotionBridge* motion_bridge_ = nullptr;
     std::optional<std::string> shake_device_id_;
     ShakeDetector shake_detector_;
     std::atomic_uint64_t shake_renew_generation_{0};

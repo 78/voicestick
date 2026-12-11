@@ -12,7 +12,7 @@
 
 namespace voicestick {
 
-enum class ControlUpdate { kOrdered, kDisplay, kWindowStart, kWindowStop };
+enum class ControlUpdate { kOrdered, kDisplay, kWindowStart, kWindowStop, kHaptic };
 
 class ControlWriteQueue {
 public:
@@ -29,10 +29,11 @@ public:
         Message message{std::move(frames), update, rpc_id, timeout_ms};
         std::uint32_t replaced = 0;
         if (update != ControlUpdate::kOrdered) {
-            const bool display = update == ControlUpdate::kDisplay;
-            auto old = std::find_if(messages_.begin(), messages_.end(), [display](const Message& item) {
-                return item.next == 0 && item.update != ControlUpdate::kOrdered &&
-                       (item.update == ControlUpdate::kDisplay) == display;
+            const auto group = [](ControlUpdate update) {
+                return update == ControlUpdate::kWindowStop ? ControlUpdate::kWindowStart : update;
+            };
+            auto old = std::find_if(messages_.begin(), messages_.end(), [&](const Message& item) {
+                return item.next == 0 && group(item.update) == group(update);
             });
             if (old != messages_.end()) {
                 replaced = old->rpc_id;
@@ -55,7 +56,7 @@ public:
         if (messages_.empty()) return std::nullopt;
         auto& message = messages_.front();
         Frame frame;
-        if (message.next == 0 && message.update != ControlUpdate::kOrdered) {
+        if (message.next == 0 && message.update != ControlUpdate::kOrdered && message.update != ControlUpdate::kHaptic) {
             if (awaiting_reply_ != 0) return std::nullopt;
             awaiting_reply_ = frame.state_rpc_id = message.rpc_id;
             frame.timeout_ms = message.timeout_ms;

@@ -44,6 +44,7 @@ public:
     void SetDisplay(const std::string& scene,
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
+    void TriggerHaptic(const std::string& device_id, const HapticPulse& pulse) override;
     void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;
@@ -65,6 +66,13 @@ public:
 
 private:
     using RpcCallback = std::function<void(std::optional<ControlRpcResponse>)>;
+
+    struct ImuRequest {
+        std::string axes;
+        int rate_hz;
+        int lease_ms;
+        bool operator==(const ImuRequest&) const = default;
+    };
 
     struct DeviceSession {
         ConnectedDevice device;
@@ -97,6 +105,9 @@ private:
         std::uint16_t input_stream_id = 0;
         AudioInputStream audio_input;
         std::uint16_t imu_stream_id = 0;
+        std::optional<ImuRequest> requested_imu;
+        std::optional<ImuRequest> running_imu;
+        bool imu_rpc_pending = false;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
         ControlWriteQueue control_writes;
@@ -171,6 +182,7 @@ private:
     void HandleInputFrame(const std::string& device_id,
                           std::shared_ptr<DeviceSession> session,
                           const InputStreamFrame& frame);
+    void UpdateImuStream(const std::string& device_id, std::shared_ptr<DeviceSession> session);
     winrt::fire_and_forget UpdateFirmwareAsync(std::shared_ptr<DeviceSession> session,
                                                std::shared_ptr<FirmwareUpdateSession> update_session);
     void HandleFirmwareOtaStateEvent(const std::string& device_id, const FirmwareOtaStateEvent& event);
