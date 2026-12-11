@@ -204,6 +204,7 @@ public:
     static std::string RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
     static std::string RpcDisplaySetPower(std::uint32_t id, bool enabled);
+    static std::string RpcOutputSetHapticNotification(double intensity, int duration_ms, int freq_hz = 170, int brake = 1);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();
 

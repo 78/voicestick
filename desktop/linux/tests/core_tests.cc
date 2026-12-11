@@ -1556,6 +1556,20 @@ void TestDisplayPowerControlAndScreenOffConfig() {
     const auto set_on = BleProtocol::RpcDisplaySetPower(8, true);
     assert(set_on == R"({"id":8,"method":"display.set_power","params":{"enabled":true}})");
 
+    const auto haptic = BleProtocol::RpcOutputSetHapticNotification(0.8, 12, 170, 1);
+    assert(haptic.find("\"id\"") == std::string::npos);
+    assert(haptic.find("\"method\":\"output.set\"") != std::string::npos);
+    assert(haptic.find("\"kind\":\"haptic\"") != std::string::npos);
+    assert(haptic.find("\"duration_ms\":12") != std::string::npos);
+    assert(haptic.find("\"freq_hz\":170") != std::string::npos);
+    assert(haptic.find("\"brake\":1") != std::string::npos);
+
+    const auto haptic_clamped = BleProtocol::RpcOutputSetHapticNotification(2.5, 5000, 10, 99);
+    assert(haptic_clamped.find("\"intensity\":1") != std::string::npos);
+    assert(haptic_clamped.find("\"duration_ms\":2000") != std::string::npos);
+    assert(haptic_clamped.find("\"freq_hz\":50") != std::string::npos);
+    assert(haptic_clamped.find("\"brake\":10") != std::string::npos);
+
     // AppConfig persistence and forget cleanup
     AppConfig cfg = AppConfig::Defaults();
     cfg.paired_device_ids = {"5A74", "6B85"};

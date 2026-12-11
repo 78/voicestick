@@ -500,6 +500,27 @@ std::string BleProtocol::RpcDisplaySetPower(std::uint32_t id, bool enabled) {
            std::string(enabled ? "true" : "false") + "}}";
 }
 
+std::string BleProtocol::RpcOutputSetHapticNotification(double intensity, int duration_ms, int freq_hz, int brake) {
+    const double clamped_intensity = std::clamp(intensity, 0.0, 1.0);
+    const int clamped_duration = std::clamp(duration_ms, 1, 2000);
+    const int clamped_freq = std::clamp(freq_hz, 50, 500);
+    const int clamped_brake = std::clamp(brake, 0, 10);
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "method", "output.set");
+    cJSON* params = cJSON_AddObjectToObject(root, "params");
+    cJSON_AddStringToObject(params, "kind", "haptic");
+    cJSON_AddNumberToObject(params, "intensity", clamped_intensity);
+    cJSON_AddNumberToObject(params, "duration_ms", clamped_duration);
+    cJSON_AddNumberToObject(params, "freq_hz", clamped_freq);
+    cJSON_AddNumberToObject(params, "brake", clamped_brake);
+    char* printed = cJSON_PrintUnformatted(root);
+    std::string json = printed ? printed : "";
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(root);
+    return json;
+}
+
 ByteVector BleProtocol::LegacyGetDeviceInfoPayload() {
     const std::string_view json = R"({"event":"get_device_info"})";
     return ByteVector(json.begin(), json.end());

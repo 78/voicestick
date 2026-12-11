@@ -62,6 +62,17 @@ public:
         (void)enabled;
         (void)device_id;
     }
+    virtual void TriggerHaptic(double intensity,
+                               int duration_ms,
+                               int freq_hz,
+                               int brake,
+                               const std::optional<std::string>& device_id) {
+        (void)intensity;
+        (void)duration_ms;
+        (void)freq_hz;
+        (void)brake;
+        (void)device_id;
+    }
     virtual void ConsumeConfirmationPress(const std::string& device_id) = 0;
     virtual void StartAudioIn(const std::string& device_id, InteractionMode mode) = 0;
     virtual void StopAudioIn(const std::string& device_id) = 0;

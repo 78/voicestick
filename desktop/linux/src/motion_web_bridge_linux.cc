@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 
@@ -328,6 +329,62 @@ void MotionWebBridgeLinux::HandleClientTextMessage(std::string_view text) {
                 SendText(SerializeMotionPong(client_time, MonotonicSeconds()));
                 return;
             }
+            if (act == "haptic") {
+                double intensity = 0.8;
+                if (const auto* v = cJSON_GetObjectItemCaseSensitive(root, "intensity"); cJSON_IsNumber(v)) {
+                    intensity = v->valuedouble;
+                }
+                intensity = std::clamp(intensity, 0.0, 1.0);
+
+                int duration_ms = 12;
+                if (const auto* v = cJSON_GetObjectItemCaseSensitive(root, "durationMs"); cJSON_IsNumber(v)) {
+                    duration_ms = static_cast<int>(std::lround(v->valuedouble));
+                } else if (const auto* v2 = cJSON_GetObjectItemCaseSensitive(root, "duration_ms"); cJSON_IsNumber(v2)) {
+                    duration_ms = static_cast<int>(std::lround(v2->valuedouble));
+                }
+                duration_ms = std::clamp(duration_ms, 1, 2000);
+
+                int freq_hz = 170;
+                if (const auto* v = cJSON_GetObjectItemCaseSensitive(root, "freqHz"); cJSON_IsNumber(v)) {
+                    freq_hz = static_cast<int>(std::lround(v->valuedouble));
+                } else if (const auto* v2 = cJSON_GetObjectItemCaseSensitive(root, "freq_hz"); cJSON_IsNumber(v2)) {
+                    freq_hz = static_cast<int>(std::lround(v2->valuedouble));
+                }
+                freq_hz = std::clamp(freq_hz, 50, 500);
+
+                int brake = 1;
+                if (const auto* v = cJSON_GetObjectItemCaseSensitive(root, "brake"); cJSON_IsNumber(v)) {
+                    brake = static_cast<int>(std::lround(v->valuedouble));
+                }
+                brake = std::clamp(brake, 0, 10);
+
+                std::set<std::string> target_uuids;
+                if (const auto* raw_id = cJSON_GetObjectItemCaseSensitive(root, "deviceId");
+                    cJSON_IsString(raw_id) && raw_id->valuestring) {
+                    if (auto parsed = ParseMotionUuid(raw_id->valuestring)) {
+                        target_uuids.insert(parsed->text);
+                    }
+                } else if (const auto* raw_role = cJSON_GetObjectItemCaseSensitive(root, "role");
+                           cJSON_IsString(raw_role) && raw_role->valuestring) {
+                    const auto& assignments = bindings_.Assignments();
+                    if (auto it = assignments.find(raw_role->valuestring); it != assignments.end()) {
+                        target_uuids.insert(it->second);
+                    }
+                } else {
+                    for (const auto& [_, uuid] : bindings_.Assignments()) {
+                        target_uuids.insert(uuid);
+                    }
+                }
+
+                if (ble_) {
+                    for (const auto& uuid : target_uuids) {
+                        if (auto dev_id = DeviceIdForUuid(uuid)) {
+                            ble_->TriggerHaptic(intensity, duration_ms, freq_hz, brake, *dev_id);
+                        }
+                    }
+                }
+                return;
+            }
             if (act == "release") {
                 MotionInputRequest release_req;
                 release_req.roles = bindings_.Roles().empty()
@@ -338,6 +395,7 @@ void MotionWebBridgeLinux::HandleClientTextMessage(std::string_view text) {
                 bindings_.Apply(release_req, devices);
                 join_.reset();
                 unavailable_uuids_.clear();
+                unavailable_since_by_uuid_.clear();
                 UpdateSession();
                 return;
             }
@@ -349,9 +407,11 @@ void MotionWebBridgeLinux::HandleClientTextMessage(std::string_view text) {
         if (req->swing_to_join.value_or(false)) {
             join_.emplace(req->roles);
             unavailable_uuids_.clear();
+            unavailable_since_by_uuid_.clear();
         } else if (req->assignments.has_value()) {
             join_.reset();
             unavailable_uuids_.clear();
+            unavailable_since_by_uuid_.clear();
         }
         UpdateSession();
     } else {
@@ -416,6 +476,14 @@ void MotionWebBridgeLinux::UpdateSession() {
     std::erase_if(unavailable_uuids_, [&](const std::string& u) { return !connected_uuids.contains(u); });
 
     const double now = MonotonicSeconds();
+    for (auto it = unavailable_since_by_uuid_.begin(); it != unavailable_since_by_uuid_.end();) {
+        if (!connected_uuids.contains(it->first) || now - it->second >= 3.0) {
+            unavailable_uuids_.erase(it->first);
+            it = unavailable_since_by_uuid_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     const bool busy = !is_voice_busy_ || is_voice_busy_();
     if (join_.has_value()) {
         join_->Update(probe_capable_uuids, busy, now);
@@ -469,11 +537,13 @@ void MotionWebBridgeLinux::UpdateSession() {
     for (const auto& uuid : active_uuids) {
         const double seen = last_frame_by_uuid_[uuid];
         const auto current_role = bindings_.RoleForUuid(uuid);
+        const double stall_limit = streaming_uuids_.contains(uuid) ? 2.4 : 6.0;
         if (!wanted_uuids.contains(uuid) || active_roles_by_uuid_[uuid] != current_role) {
             ReleaseDeviceByUuid(uuid);
-        } else if (now - seen >= 2.4) {
+        } else if (now - seen >= stall_limit) {
             ReleaseDeviceByUuid(uuid);
             unavailable_uuids_.insert(uuid);
+            unavailable_since_by_uuid_[uuid] = now;
         } else if (streaming_uuids_.contains(uuid)) {
             if (auto dev_id = DeviceIdForUuid(uuid); dev_id && ble_) {
                 ble_->RenewImu(*dev_id);
@@ -547,6 +617,7 @@ void MotionWebBridgeLinux::DisconnectClient(bool notify_superseded) {
     join_.reset();
     bindings_ = MotionBindings{};
     unavailable_uuids_.clear();
+    unavailable_since_by_uuid_.clear();
 
     SoupWebsocketConnection* old = active_client_;
     active_client_ = nullptr;

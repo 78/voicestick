@@ -50,6 +50,11 @@ public:
                     const std::string& text,
                     const std::optional<std::string>& device_id) override;
     void SetDisplayPower(bool enabled, const std::optional<std::string>& device_id) override;
+    void TriggerHaptic(double intensity,
+                       int duration_ms,
+                       int freq_hz,
+                       int brake,
+                       const std::optional<std::string>& device_id) override;
     void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;

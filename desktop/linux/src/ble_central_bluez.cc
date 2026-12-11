@@ -1806,6 +1806,34 @@ void BleCentralBluez::SetDisplayPower(bool enabled, const std::optional<std::str
     }
 }
 
+void BleCentralBluez::TriggerHaptic(double intensity,
+                                    int duration_ms,
+                                    int freq_hz,
+                                    int brake,
+                                    const std::optional<std::string>& device_id) {
+    std::vector<std::string> targets;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (device_id) {
+            auto it = impl_->proto_states.find(*device_id);
+            if (it != impl_->proto_states.end() && it->second.initialized) {
+                targets.push_back(*device_id);
+            }
+        } else {
+            for (const auto& [id, state] : impl_->proto_states) {
+                if (state.initialized) {
+                    targets.push_back(id);
+                }
+            }
+        }
+    }
+    if (targets.empty()) return;
+    const auto payload = BleProtocol::RpcOutputSetHapticNotification(intensity, duration_ms, freq_hz, brake);
+    for (const auto& id : targets) {
+        impl_->SendControlNotification(id, payload);
+    }
+}
+
 void BleCentralBluez::ConsumeConfirmationPress(const std::string& id) {
     impl_->SetAudioInput(id, std::nullopt, true);
 }

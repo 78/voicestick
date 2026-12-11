@@ -103,6 +103,7 @@ private:
     std::map<std::string, std::optional<MotionRole>> active_roles_by_uuid_;
     std::set<std::string> streaming_uuids_;
     std::set<std::string> unavailable_uuids_;
+    std::map<std::string, double> unavailable_since_by_uuid_;
     std::shared_ptr<std::atomic_bool> alive_token_{std::make_shared<std::atomic_bool>(true)};
 };
 
