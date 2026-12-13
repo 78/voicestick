@@ -20,8 +20,7 @@ connection interval and peripheral latency, and the central decides those.
   45-60 ms, latency 30, 6 s supervision timeout. A peripheral with queued data
   transmits at the next connection event, so recording does not need a faster
   interval.
-- OTA asks for 15-30 ms, latency 0, 4 s timeout. A 100 Hz IMU stream asks for
-  15 ms, latency 0, 4 s timeout.
+- OTA and a 100 Hz IMU stream both ask for 15 ms, latency 0, 4 s timeout (retried if initially rejected during central cooldown).
 - These values follow Apple's accessory rules. macOS rejects a request whose
   minimum equals the maximum, unless both are 15 ms.
 - All requests use the L2CAP Connection Parameter Update procedure

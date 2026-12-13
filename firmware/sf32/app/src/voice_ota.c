@@ -11,7 +11,7 @@
 #include "voice_rpc.h"
 #include "board_power.h"
 
-enum { BEGIN = 0x20, DATA, END, ABORT, SECTOR = 4096 };
+enum { BEGIN = 0x20, DATA, END, ABORT, SECTOR = VOICE_OTA_WINDOW_BYTES };
 enum ota_phase { IDLE, RECEIVING, COMMITTED };
 
 struct write_request
@@ -116,7 +116,7 @@ static void begin(uint32_t id, uint32_t size)
         return;
     }
     received = written = checksum = 0;
-    next_progress = 32768;
+    next_progress = SECTOR;
     transfer = id;
     total = size;
     phase = RECEIVING;
@@ -159,7 +159,7 @@ static void append(const uint8_t *data, unsigned length)
         snprintf(json, sizeof(json), "{\"event\":\"progress\",\"transfer_id\":%lu,\"written\":%lu,\"size\":%lu}",
                  (unsigned long)transfer, (unsigned long)written, (unsigned long)total);
         state(json);
-        next_progress = written + 32768;
+        next_progress = written + SECTOR;
     }
 }
 
@@ -263,7 +263,7 @@ void voice_ota_poll(uint32_t session)
     if (phase == RECEIVING && rt_tick_get() - last_write >= 30 * RT_TICK_PER_SECOND)
         fail("timeout");
     struct write_request req;
-    for (unsigned i = 0; i < 16; ++i)
+    for (unsigned i = 0; i < 32; ++i)
     {
         if (report_size)
         {

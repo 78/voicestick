@@ -129,6 +129,16 @@ struct DisplayCapabilities: Decodable, Equatable {
     }
 }
 
+struct OtaCapabilities: Decodable, Equatable {
+    let maxChunkBytes: Int?
+    let windowBytes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case maxChunkBytes = "max_chunk_bytes"
+        case windowBytes = "window_bytes"
+    }
+}
+
 struct DeviceInfoResult: Decodable, Equatable {
     let protocolVersion: Int
     let hardware: String
@@ -140,6 +150,7 @@ struct DeviceInfoResult: Decodable, Equatable {
     let display: DisplayCapabilities?
     let battery: DeviceBatteryStatus?
     var nopWindow: [String: Int]?
+    var ota: OtaCapabilities?
 
     var supportsVoiceWindow: Bool {
         guard let caps = nopWindow, let min = caps["min_interval_ms"], let max = caps["max_interval_ms"],
@@ -157,6 +168,7 @@ struct DeviceInfoResult: Decodable, Equatable {
         case firmwareVersion = "firmware_version"
         case deviceUUID = "device_uuid"
         case nopWindow = "nop_window"
+        case ota
         case maxMessageBytes = "max_message_bytes"
         case buttons
         case streams
@@ -586,10 +598,10 @@ enum BleProtocol {
         return data
     }
 
-    static func otaChunkSize(maximumWriteLength: Int) -> Int? {
+    static func otaChunkSize(maximumWriteLength: Int, maxChunkBytes: Int = 244) -> Int? {
         let headerLength = Int(otaDataHeaderLength)
-        guard maximumWriteLength > headerLength else { return nil }
-        return min(maximumWriteLength - headerLength, 244)
+        guard maximumWriteLength > headerLength, maxChunkBytes > 0 else { return nil }
+        return min(maximumWriteLength - headerLength, min(maxChunkBytes, 244))
     }
 
     static func otaEndPayload(transferID: UInt32, imageSize: UInt32) -> Data {

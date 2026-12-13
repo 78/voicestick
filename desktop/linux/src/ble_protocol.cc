@@ -146,6 +146,13 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
         const auto lease = ble_json::Unsigned<unsigned>(window, "max_lease_ms");
         info.supports_voice_nop = min && max && lease && *min <= 300 && *max >= 300 && *lease >= 5000;
     }
+    if (const auto* ota = ble_json::ChildObject(result, "ota")) {
+        DeviceOtaCapabilities ota_caps;
+        ota_caps.max_chunk_bytes = std::clamp<std::uint32_t>(
+            ble_json::Unsigned<std::uint32_t>(ota, "max_chunk_bytes").value_or(244), 1, 244);
+        ota_caps.window_bytes = ble_json::Unsigned<std::uint32_t>(ota, "window_bytes").value_or(0);
+        info.ota = ota_caps;
+    }
     info.has_display = ble_json::ChildObject(result, "display") != nullptr;
     if (const auto* battery = ble_json::ChildObject(result, "battery")) {
         info.battery = ParseBatteryObject(battery);

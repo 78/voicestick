@@ -99,6 +99,7 @@ static struct ble_npl_event s_open_pairing_event;
 static struct ble_npl_callout s_pairing_timeout;
 static struct ble_npl_callout s_adv_retry_callout;
 static struct ble_npl_callout s_mtu_fallback;
+static struct ble_npl_callout s_itvl_retry_callout;
 
 typedef enum {
     CONN_ITVL_NONE,
@@ -110,6 +111,7 @@ typedef enum {
 static conn_itvl_target_t s_itvl_target;
 static bool s_itvl_update_pending;
 static bool s_itvl_update_in_flight;
+static unsigned s_itvl_fast_retries;
 
 typedef struct {
     bool active;
@@ -992,9 +994,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_link_handle = BLE_HS_CONN_HANDLE_NONE;
         ble_npl_callout_stop(&s_mtu_fallback);
+        ble_npl_callout_stop(&s_itvl_retry_callout);
         s_itvl_target = CONN_ITVL_NONE;
         s_itvl_update_pending = false;
         s_itvl_update_in_flight = false;
+        s_itvl_fast_retries = 0;
         reset_rx_reasm();
         if (s_control_tx_lock) {
             xSemaphoreTake(s_control_tx_lock, portMAX_DELAY);
@@ -1250,6 +1254,8 @@ esp_err_t voice_ble_init(bool primary_wake)
     ESP_RETURN_ON_FALSE(rc == 0, ESP_FAIL, TAG, "add gatt failed rc=%d", rc);
 
     ble_npl_callout_init(&s_mtu_fallback, nimble_port_get_dflt_eventq(), mtu_fallback_cb, NULL);
+    ble_npl_callout_init(&s_itvl_retry_callout, nimble_port_get_dflt_eventq(),
+                         itvl_retry_callout_cb, NULL);
     ble_npl_callout_init(&s_adv_retry_callout, nimble_port_get_dflt_eventq(),
                          adv_retry_callout_cb, NULL);
     ble_npl_event_init(&s_open_pairing_event, open_pairing_event_cb, NULL);
@@ -1625,6 +1631,29 @@ uint32_t voice_ble_last_tx_ms(void)
     return atomic_load(&s_last_tx_ms);
 }
 
+static void itvl_retry_callout_cb(struct ble_npl_event *event)
+{
+    (void)event;
+    if (!s_connected || s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_itvl_update_in_flight) {
+        return;
+    }
+    const conn_itvl_target_t target = s_itvl_target;
+    if (target != CONN_ITVL_FAST && target != CONN_ITVL_GAME) {
+        return;
+    }
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(s_conn_handle, &desc) == 0 &&
+        desc.conn_itvl <= 16 && desc.conn_latency == 0) {
+        return;
+    }
+    s_itvl_target = CONN_ITVL_NONE;
+    if (target == CONN_ITVL_FAST) {
+        (void)voice_ble_request_fast_interval();
+    } else {
+        (void)voice_ble_request_game_interval();
+    }
+}
+
 static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
 {
     (void)arg;
@@ -1634,6 +1663,12 @@ static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
     s_itvl_update_in_flight = false;
     if (status != 0) {
         ESP_LOGW(TAG, "conn params request not accepted status=%d", status);
+        if (!s_itvl_update_pending &&
+            (s_itvl_target == CONN_ITVL_FAST || s_itvl_target == CONN_ITVL_GAME) &&
+            s_itvl_fast_retries < 6) {
+            ++s_itvl_fast_retries;
+            ble_npl_callout_reset(&s_itvl_retry_callout, pdMS_TO_TICKS(5000));
+        }
     } else {
         ESP_LOGI(TAG, "L2CAP request accepted");
     }
@@ -1661,6 +1696,10 @@ static esp_err_t request_conn_params(conn_itvl_target_t target,
     if (s_itvl_target == target) {
         return ESP_OK;
     }
+    ble_npl_callout_stop(&s_itvl_retry_callout);
+    if (target != s_itvl_target && s_itvl_fast_retries > 0 && target == CONN_ITVL_SLOW) {
+        s_itvl_fast_retries = 0;
+    }
     s_itvl_target = target;
     if (s_itvl_update_in_flight) {
         s_itvl_update_pending = true;
@@ -1684,7 +1723,7 @@ esp_err_t voice_ble_request_fast_interval(void)
 {
     struct ble_l2cap_sig_update_params params = {
         .itvl_min = 12,   /* 15 ms */
-        .itvl_max = 24,   /* 30 ms */
+        .itvl_max = 12,   /* 15 ms */
         .slave_latency = 0,
         .timeout_multiplier = 400,  /* 4 s */
     };

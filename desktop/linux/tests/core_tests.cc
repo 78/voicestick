@@ -1243,10 +1243,12 @@ void TestBleProtocolOtaChunkSizeAndImuCapabilities() {
     const auto rpc = BleProtocol::ParseControlMessage(
         R"({"id":1,"result":{"protocol_version":2,"hardware":"magiclick_2p5","firmware_version":"0.5.1",)"
         R"("buttons":["primary"],)"
+        R"("ota":{"max_chunk_bytes":244,"window_bytes":4096},)"
         R"("streams":{"imu":{"channels":["accel","gyro"],"rates_hz":[50,100],"accel_lsb_per_g":4096,"gyro_lsb_per_dps":16.4,"max_lease_ms":5000}},)"
         R"("battery":{"percent":82,"charging":true,"usb_powered":true}}})");
     assert(rpc && rpc->rpc_response.device_info);
     const auto& info = *rpc->rpc_response.device_info;
+    assert(info.ota && info.ota->max_chunk_bytes == 244 && info.ota->window_bytes == 4096);
     assert(info.imu && info.imu->has_accel && info.imu->has_gyro);
     assert((info.imu->rates_hz == std::vector<std::uint32_t>{50, 100}));
     assert(info.imu->max_lease_ms == 5000);

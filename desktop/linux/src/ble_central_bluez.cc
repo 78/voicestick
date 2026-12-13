@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -292,12 +294,35 @@ GVariant* WriteValueArgs(const ByteVector& payload, const char* type = "request"
     return g_variant_new("(@aya{sv})", g_variant_builder_end(&bytes), &opts);
 }
 
-bool WriteCharacteristic(GDBusConnection* connection, const std::string& path, const ByteVector& payload) {
+bool WriteCharacteristicProxy(GDBusProxy* proxy, const ByteVector& payload, const char* type = "request") {
+    if (!proxy) return false;
+    return Call(proxy, "WriteValue", WriteValueArgs(payload, type));
+}
+
+bool WriteCharacteristic(GDBusConnection* connection, const std::string& path, const ByteVector& payload,
+                         const char* type = "request") {
     auto* proxy = MakeProxy(connection, path.c_str(), kGattCharIface);
     if (!proxy) return false;
-    const bool ok = Call(proxy, "WriteValue", WriteValueArgs(payload));
+    const bool ok = WriteCharacteristicProxy(proxy, payload, type);
     g_object_unref(proxy);
     return ok;
+}
+
+bool HasCharacteristicFlag(GVariant* props, std::string_view wanted) {
+    GVariant* flags = g_variant_lookup_value(props, "Flags", G_VARIANT_TYPE("as"));
+    if (!flags) return false;
+    GVariantIter iter;
+    g_variant_iter_init(&iter, flags);
+    const gchar* flag = nullptr;
+    bool found = false;
+    while (g_variant_iter_next(&iter, "&s", &flag)) {
+        if (flag && std::string_view(flag) == wanted) {
+            found = true;
+            break;
+        }
+    }
+    g_variant_unref(flags);
+    return found;
 }
 
 } // namespace
@@ -308,6 +333,7 @@ struct BleCentralBluez::Impl {
     struct DeviceProtocolState {
         std::size_t max_write_len = 20;
         std::size_t ota_max_write_len = 20;
+        bool ota_write_without_response = false;
         ControlReassembler control_reassembler;
         std::uint8_t next_control_msg_id = 1;
         std::map<std::uint32_t, RpcCallback> pending_rpcs;
@@ -451,6 +477,7 @@ struct BleCentralBluez::Impl {
             ota_transfer_id = 0;
             ota_total_bytes = 0;
         }
+        ota_cv.notify_all();
         if (done) {
             RunOnUiThread([done = std::move(done), message]() mutable {
                 done(false, message);
@@ -1160,6 +1187,7 @@ struct BleCentralBluez::Impl {
         std::string authorized_char;
         std::size_t control_mtu = 20;
         std::size_t ota_mtu = 0;
+        bool ota_write_without_rsp = false;
         while (g_variant_iter_next(&iter, "{&o@a{sa{sv}}}", &path, &ifaces)) {
             if (std::string(path).rfind(device_path, 0) != 0) {
                 g_variant_unref(ifaces);
@@ -1184,6 +1212,7 @@ struct BleCentralBluez::Impl {
                         if (g_variant_lookup(props, "MTU", "q", &mtu) && mtu > 3) {
                             ota_mtu = static_cast<std::size_t>(mtu) - 3;
                         }
+                        ota_write_without_rsp = HasCharacteristicFlag(props, "write-without-response");
                     }
                     if (UuidMatch(uuid, kOtaStateUuid)) ota_state = path;
                     if (UuidMatch(uuid, kAuthorizedUuid)) authorized_char = path;
@@ -1227,6 +1256,7 @@ struct BleCentralBluez::Impl {
             DeviceProtocolState state;
             state.max_write_len = std::max<std::size_t>(control_mtu, 20);
             state.ota_max_write_len = ota_mtu > 0 ? ota_mtu : state.max_write_len;
+            state.ota_write_without_response = ota_write_without_rsp;
             proto_states[device_id] = std::move(state);
         }
         if (old_control_proxy) g_object_unref(old_control_proxy);
@@ -1387,6 +1417,7 @@ struct BleCentralBluez::Impl {
     std::function<void(FirmwareUpdateProgress)> ota_progress;
     std::function<void(bool, std::string)> ota_done;
     std::uint32_t ota_written = 0;
+    std::condition_variable ota_cv;
 
     void HandleOtaState(const FirmwareOtaStateEvent& event) {
         std::function<void(FirmwareUpdateProgress)> progress_cb;
@@ -1430,6 +1461,7 @@ struct BleCentralBluez::Impl {
                 ota_total_bytes = 0;
             }
         }
+        ota_cv.notify_all();
         if (has_progress || finished) {
             RunOnUiThread([progress_cb = std::move(progress_cb), progress, has_progress,
                            done_cb = std::move(done_cb), finished, ok, error_message]() mutable {
@@ -1971,6 +2003,9 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
                                      std::function<void(bool, std::string)> completion) {
     std::string ota_path;
     std::size_t ota_max_write_len = 172;
+    std::size_t window_bytes = 0;
+    bool sf32 = false;
+    bool can_write_without_rsp = false;
     bool is_legacy = false;
     gint64 legacy_ready_sent_at_us = 0;
     std::uint32_t transfer_id = 1;
@@ -1985,8 +2020,16 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
         auto state_it = impl_->proto_states.find(device_id);
         if (state_it != impl_->proto_states.end()) {
             ota_max_write_len = state_it->second.ota_max_write_len;
-            if (state_it->second.info && state_it->second.info->hardware == "voicestick_sf32") {
-                ota_max_write_len = std::min<std::size_t>(ota_max_write_len, 244);
+            can_write_without_rsp = state_it->second.ota_write_without_response;
+            if (state_it->second.info) {
+                sf32 = state_it->second.info->hardware == "voicestick_sf32";
+                if (state_it->second.info->ota) {
+                    ota_max_write_len = std::min<std::size_t>(
+                        ota_max_write_len, 12 + state_it->second.info->ota->max_chunk_bytes);
+                    if (can_write_without_rsp) {
+                        window_bytes = state_it->second.info->ota->window_bytes;
+                    }
+                }
             }
             is_legacy = !state_it->second.info.has_value();
             legacy_ready_sent_at_us = state_it->second.legacy_ready_sent_at_us;
@@ -2017,7 +2060,7 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
     }
     const std::size_t chunk_size = BleProtocol::OtaChunkSize(ota_max_write_len).value_or(160);
     std::thread([this, image = std::move(image), ota_path, device_id, transfer_id,
-                 chunk_size, is_legacy, legacy_ready_sent_at_us]() {
+                 chunk_size, window_bytes, sf32, can_write_without_rsp, is_legacy, legacy_ready_sent_at_us]() {
         if (is_legacy && legacy_ready_sent_at_us != 0) {
             const gint64 elapsed_us = g_get_monotonic_time() - legacy_ready_sent_at_us;
             constexpr gint64 kSettleUs = 800 * 1000;
@@ -2030,24 +2073,79 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
             impl_->FailOta("Cancelled");
             return;
         }
-        if (!WriteCharacteristic(impl_->connection, ota_path,
-                                 BleProtocol::OtaBeginPayload(static_cast<std::uint32_t>(image.size()), transfer_id))) {
+        auto* ota_proxy = MakeProxy(impl_->connection, ota_path.c_str(), kGattCharIface);
+        if (!ota_proxy) {
+            impl_->FailOta("Failed to open firmware update characteristic");
+            return;
+        }
+        struct ProxyGuard {
+            GDBusProxy* p;
+            ~ProxyGuard() { if (p) g_object_unref(p); }
+        } guard{ota_proxy};
+
+        if (!WriteCharacteristicProxy(ota_proxy,
+                                      BleProtocol::OtaBeginPayload(static_cast<std::uint32_t>(image.size()), transfer_id),
+                                      "request")) {
             impl_->FailOta("Failed to start firmware transfer");
             return;
         }
-        for (std::size_t offset = 0; offset < image.size(); offset += chunk_size) {
+        constexpr int kPacketsPerBatch = 16;
+        const int packets_per_ack = (!sf32 && can_write_without_rsp) ? kPacketsPerBatch : 1;
+        int packets_since_ack = 0;
+        std::size_t offset = 0;
+        while (offset < image.size()) {
             if (impl_->firmware_cancel || !impl_->alive) {
-                WriteCharacteristic(impl_->connection, ota_path, BleProtocol::OtaAbortPayload(transfer_id));
+                WriteCharacteristicProxy(ota_proxy, BleProtocol::OtaAbortPayload(transfer_id), "request");
                 impl_->FailOta("Cancelled");
                 return;
             }
+            if (window_bytes > 0) {
+                std::size_t confirmed = 0;
+                {
+                    std::unique_lock lock(impl_->mutex);
+                    const bool ready = impl_->ota_cv.wait_for(lock, std::chrono::seconds(15), [&] {
+                        return impl_->firmware_cancel || !impl_->alive ||
+                               impl_->ota_transfer_id != transfer_id ||
+                               static_cast<std::size_t>(impl_->ota_written) + window_bytes > offset;
+                    });
+                    if (impl_->firmware_cancel || !impl_->alive) {
+                        lock.unlock();
+                        WriteCharacteristicProxy(ota_proxy, BleProtocol::OtaAbortPayload(transfer_id), "request");
+                        impl_->FailOta("Cancelled");
+                        return;
+                    }
+                    if (impl_->ota_transfer_id != transfer_id) return;
+                    if (!ready) {
+                        lock.unlock();
+                        impl_->FailOta("Timed out waiting for BLE OTA sector confirmation");
+                        return;
+                    }
+                    confirmed = impl_->ota_written;
+                }
+                const auto end = std::min(offset + chunk_size, std::min(confirmed + window_bytes, image.size()));
+                if (!WriteCharacteristicProxy(ota_proxy,
+                                              BleProtocol::OtaDataPayload(transfer_id, static_cast<std::uint32_t>(offset),
+                                                                          std::span(image.data() + offset, end - offset)),
+                                              "command")) {
+                    impl_->FailOta("Failed while writing firmware data");
+                    return;
+                }
+                offset = end;
+                continue;
+            }
+
             const auto end = std::min(offset + chunk_size, image.size());
-            if (!WriteCharacteristic(impl_->connection, ota_path,
-                                     BleProtocol::OtaDataPayload(transfer_id, static_cast<std::uint32_t>(offset),
-                                                                 std::span(image.data() + offset, end - offset)))) {
+            const bool acknowledge = ++packets_since_ack == packets_per_ack || end == image.size();
+            if (!WriteCharacteristicProxy(ota_proxy,
+                                          BleProtocol::OtaDataPayload(transfer_id, static_cast<std::uint32_t>(offset),
+                                                                      std::span(image.data() + offset, end - offset)),
+                                          acknowledge ? "request" : "command")) {
                 impl_->FailOta("Failed while writing firmware data");
                 return;
             }
+            offset = end;
+            if (!acknowledge) continue;
+            packets_since_ack = 0;
             std::function<void(FirmwareUpdateProgress)> progress_cb;
             {
                 std::lock_guard lock(impl_->mutex);
@@ -2062,8 +2160,29 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
                 });
             }
         }
-        if (!WriteCharacteristic(impl_->connection, ota_path,
-                                 BleProtocol::OtaEndPayload(transfer_id, static_cast<std::uint32_t>(image.size())))) {
+        if (window_bytes > 0) {
+            std::unique_lock lock(impl_->mutex);
+            const bool ready = impl_->ota_cv.wait_for(lock, std::chrono::seconds(15), [&] {
+                return impl_->firmware_cancel || !impl_->alive ||
+                       impl_->ota_transfer_id != transfer_id ||
+                       static_cast<std::size_t>(impl_->ota_written) >= image.size();
+            });
+            if (impl_->firmware_cancel || !impl_->alive) {
+                lock.unlock();
+                WriteCharacteristicProxy(ota_proxy, BleProtocol::OtaAbortPayload(transfer_id), "request");
+                impl_->FailOta("Cancelled");
+                return;
+            }
+            if (impl_->ota_transfer_id != transfer_id) return;
+            if (!ready) {
+                lock.unlock();
+                impl_->FailOta("Timed out waiting for final BLE OTA sector confirmation");
+                return;
+            }
+        }
+        if (!WriteCharacteristicProxy(ota_proxy,
+                                      BleProtocol::OtaEndPayload(transfer_id, static_cast<std::uint32_t>(image.size())),
+                                      "request")) {
             impl_->FailOta("Failed to finalize firmware transfer");
             return;
         }
@@ -2072,6 +2191,7 @@ void BleCentralBluez::UpdateFirmware(ByteVector image,
 
 void BleCentralBluez::CancelFirmwareUpdate() {
     impl_->firmware_cancel = true;
+    impl_->ota_cv.notify_all();
 }
 
 bool BleCentralBluez::IsConnected(const std::string& device_id) const {

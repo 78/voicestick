@@ -135,9 +135,30 @@ final class InputProtocolTests: XCTestCase {
     func testOtaChunkFitsTheNegotiatedWriteLength() throws {
         XCTAssertNil(BleProtocol.otaChunkSize(maximumWriteLength: 12))
         XCTAssertEqual(BleProtocol.otaChunkSize(maximumWriteLength: 512), 244)
+        XCTAssertEqual(BleProtocol.otaChunkSize(maximumWriteLength: 256, maxChunkBytes: 244), 244)
+        XCTAssertEqual(BleProtocol.otaChunkSize(maximumWriteLength: 512, maxChunkBytes: 180), 180)
         let chunkSize = try XCTUnwrap(BleProtocol.otaChunkSize(maximumWriteLength: 20))
         let packet = BleProtocol.otaDataPayload(transferID: 42, offset: 0, chunk: Data(count: chunkSize))
         XCTAssertEqual(packet.count, 20)
+
+        let sf32InfoJSON = """
+        {
+          "id": 9,
+          "result": {
+            "protocol_version": 2,
+            "hardware": "voicestick_sf32",
+            "firmware_version": "0.6.9",
+            "buttons": ["primary", "secondary"],
+            "ota": {
+              "max_chunk_bytes": 244,
+              "window_bytes": 4096
+            }
+          }
+        }
+        """
+        let sf32Info = try XCTUnwrap(BleProtocol.decodeDeviceInfoResult(from: Data(sf32InfoJSON.utf8)))
+        XCTAssertEqual(sf32Info.ota?.maxChunkBytes, 244)
+        XCTAssertEqual(sf32Info.ota?.windowBytes, 4096)
     }
 
     func testDisplayPowerControlCapabilityDecoding() throws {

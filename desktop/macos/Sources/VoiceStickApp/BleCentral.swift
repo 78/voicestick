@@ -57,9 +57,11 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         let transferID: UInt32
         let image: Data
         let chunkSize: Int
+        let windowBytes: Int?
         let dataWriteType: CBCharacteristicWriteType
         var began = false
         var offset = 0
+        var confirmedWritten = 0
         var lastQueuedProgressOffset = 0
         var ended = false
         let progress: (FirmwareUpdateProgress) -> Void
@@ -136,6 +138,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var audioReconnectAt: [UUID: TimeInterval] = [:]
     private var sessions: [UUID: PeripheralSession] = [:]
     private var firmwareUpdateSession: FirmwareUpdateSession?
+    private var firmwareUpdateWatchdog: Timer?
     private var pendingFirmwareStartWorkItem: DispatchWorkItem?
     private var isWorkspaceSleeping = false
 
@@ -576,7 +579,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             completion(.failure(FirmwareUpdateError.noConnectedDevice))
             return
         }
-        guard let characteristic = otaCharacteristics[peripheralID], characteristic.properties.contains(.write) else {
+        guard let characteristic = otaCharacteristics[peripheralID],
+              characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse) else {
             completion(.failure(FirmwareUpdateError.otaCharacteristicUnavailable))
             return
         }
@@ -585,27 +589,35 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             return
         }
 
-        // Bonded hosts can retain the older SF32 characteristic properties across an update.
-        let sf32 = sessions[peripheralID]?.info?.hardware == "voicestick_sf32"
-        let dataWriteType: CBCharacteristicWriteType = sf32 || !characteristic.properties.contains(.writeWithoutResponse)
-            ? .withResponse : .withoutResponse
+        // Bonded hosts can retain older SF32 characteristic properties across an update.
+        // Only stream Write Without Response to SF32 when the running firmware also
+        // advertises sector-windowed OTA flow control in device.get_info.
+        let info = sessions[peripheralID]?.info
+        let sf32 = info?.hardware == "voicestick_sf32"
+        let advertisedWindow = (info?.ota?.windowBytes ?? 0) > 0 ? info?.ota?.windowBytes : nil
+        let canStreamWithoutResponse = characteristic.properties.contains(.writeWithoutResponse) &&
+            (!sf32 || advertisedWindow != nil)
+        let dataWriteType: CBCharacteristicWriteType = canStreamWithoutResponse ? .withoutResponse : .withResponse
+        let windowBytes: Int? = canStreamWithoutResponse ? advertisedWindow : nil
         // Keep a request in a single ATT PDU even if long writes are available.
         let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        guard let chunkSize = BleProtocol.otaChunkSize(maximumWriteLength: sf32 ? min(maxWrite, 244) : maxWrite) else {
+        let maxChunk = min(max(info?.ota?.maxChunkBytes ?? 244, 1), 244)
+        guard let chunkSize = BleProtocol.otaChunkSize(maximumWriteLength: maxWrite, maxChunkBytes: maxChunk) else {
             completion(.failure(FirmwareUpdateError.otaWriteTooSmall))
             return
         }
         let transferID = UInt32.random(in: 1...UInt32.max)
-        let isLegacy = sessions[peripheralID]?.info == nil
+        let isLegacy = info == nil
         if isLegacy {
             sendLegacyReadyIfNeeded(for: peripheralID)
         }
-        NSLog("BLE OTA start dev=VS-\(deviceID) bytes=\(image.count) chunk=\(chunkSize) legacy=\(isLegacy)")
+        NSLog("BLE OTA start dev=VS-\(deviceID) bytes=\(image.count) chunk=\(chunkSize) window=\(windowBytes ?? 0) withoutRsp=\(canStreamWithoutResponse) legacy=\(isLegacy)")
         firmwareUpdateSession = FirmwareUpdateSession(
             peripheralID: peripheralID,
             transferID: transferID,
             image: image,
             chunkSize: chunkSize,
+            windowBytes: windowBytes,
             dataWriteType: dataWriteType,
             progress: progress,
             completion: completion
@@ -824,7 +836,9 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func beginHandshake(for peripheralID: UUID) {
-        sendRPC(method: "device.get_info", to: peripheralID, timeout: 1.5) { [weak self] result in
+        // Re-attaching to an OS-maintained idle link (slave_latency = 30, up to 1.86 s per
+        // ATT round-trip) queues device.get_info behind the ota_tx CCCD subscription write.
+        sendRPC(method: "device.get_info", to: peripheralID, timeout: 5.5) { [weak self] result in
             guard let self, let session = self.sessions[peripheralID] else { return }
             switch result {
             case .success(let (_, rawData)):
@@ -837,7 +851,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 if let battery = info.battery {
                     self.onBatteryChanged?(peripheralID, battery)
                 }
-                self.sendRPC(method: "device.reset", to: peripheralID) { [weak self] resetResult in
+                self.sendRPC(method: "device.reset", to: peripheralID, timeout: 5.5) { [weak self] resetResult in
                     guard let self, self.sessions[peripheralID] != nil else { return }
                     guard case .success = resetResult else {
                         NSLog("BLE device.reset failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
@@ -846,7 +860,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     if info.supportsVoiceWindow {
                         self.sendWindow(false, to: peripheralID)
                     }
-                    self.sendRPC(method: "stream.start", params: ["kind": "input"], to: peripheralID) { [weak self] inputResult in
+                    self.sendRPC(method: "stream.start", params: ["kind": "input"], to: peripheralID, timeout: 5.5) { [weak self] inputResult in
                         guard let self, let session = self.sessions[peripheralID] else { return }
                         guard case .success(let (dict, _)) = inputResult,
                               let sid = dict["stream_id"] as? Int, sid > 0, sid <= Int(UInt16.max) else {
@@ -1049,6 +1063,16 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         connectedDevices.values.sorted { $0.name < $1.name }
     }
 
+    private func armFirmwareUpdateWatchdog(timeout: TimeInterval = 15.0) {
+        firmwareUpdateWatchdog?.invalidate()
+        firmwareUpdateWatchdog = nil
+        guard let transferID = firmwareUpdateSession?.transferID else { return }
+        firmwareUpdateWatchdog = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
+            guard let self, self.firmwareUpdateSession?.transferID == transferID else { return }
+            self.failFirmwareUpdate(FirmwareUpdateError.peripheralWriteFailed("OTA confirmation timed out"))
+        }
+    }
+
     private func sendNextFirmwareUpdateFrame() {
         guard var session = firmwareUpdateSession,
               let peripheral = peripherals[session.peripheralID],
@@ -1056,6 +1080,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             failFirmwareUpdate(FirmwareUpdateError.otaCharacteristicUnavailable)
             return
         }
+        let controlWriteType: CBCharacteristicWriteType = characteristic.properties.contains(.write)
+            ? .withResponse : session.dataWriteType
 
         if !session.began {
             let payload = BleProtocol.otaBeginPayload(
@@ -1064,11 +1090,21 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             )
             session.began = true
             firmwareUpdateSession = session
-            peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+            armFirmwareUpdateWatchdog()
+            peripheral.writeValue(payload, for: characteristic, type: controlWriteType)
+            if controlWriteType == .withoutResponse {
+                sendNextFirmwareUpdateFrame()
+            }
         } else if session.offset < session.image.count {
+            var sentAny = false
             while session.offset < session.image.count &&
                     (session.dataWriteType == .withResponse || peripheral.canSendWriteWithoutResponse) {
-                let end = min(session.offset + session.chunkSize, session.image.count)
+                if let windowBytes = session.windowBytes,
+                   session.offset >= session.confirmedWritten + windowBytes {
+                    break
+                }
+                let windowLimit = session.windowBytes.map { session.confirmedWritten + $0 } ?? session.image.count
+                let end = min(session.offset + session.chunkSize, windowLimit, session.image.count)
                 let chunk = session.image.subdata(in: session.offset..<end)
                 let payload = BleProtocol.otaDataPayload(
                     transferID: session.transferID,
@@ -1077,8 +1113,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 )
                 peripheral.writeValue(payload, for: characteristic, type: session.dataWriteType)
                 session.offset = end
-                if session.offset - session.lastQueuedProgressOffset >= 64 * 1024 ||
-                    session.offset == session.image.count {
+                sentAny = true
+                if session.windowBytes == nil &&
+                    (session.offset - session.lastQueuedProgressOffset >= 64 * 1024 ||
+                     session.offset == session.image.count) {
                     session.lastQueuedProgressOffset = session.offset
                     session.progress(FirmwareUpdateProgress(
                         writtenBytes: session.offset,
@@ -1089,34 +1127,57 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 if session.dataWriteType == .withResponse { break }
             }
             firmwareUpdateSession = session
-            if session.offset == session.image.count && session.dataWriteType == .withoutResponse {
+            if sentAny {
+                armFirmwareUpdateWatchdog()
+            }
+            if session.offset == session.image.count &&
+                session.dataWriteType == .withoutResponse &&
+                (session.windowBytes == nil || session.confirmedWritten >= session.image.count) {
                 sendNextFirmwareUpdateFrame()
             }
         } else if !session.ended {
+            if let windowBytes = session.windowBytes, windowBytes > 0,
+               session.confirmedWritten < session.image.count {
+                return
+            }
             let payload = BleProtocol.otaEndPayload(
                 transferID: session.transferID,
                 imageSize: UInt32(session.image.count)
             )
             session.ended = true
             firmwareUpdateSession = session
-            peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+            let sf32 = sessions[session.peripheralID]?.info?.hardware == "voicestick_sf32"
+            armFirmwareUpdateWatchdog(timeout: sf32 ? 90.0 : 15.0)
+            peripheral.writeValue(payload, for: characteristic, type: controlWriteType)
         }
     }
 
     private func handleFirmwareUpdateStateEvent(_ event: FirmwareOTAStateEvent) {
-        guard let session = firmwareUpdateSession else { return }
+        guard var session = firmwareUpdateSession else { return }
         if let transferID = event.transferID, transferID != session.transferID { return }
 
         switch event.event {
+        case "ready":
+            armFirmwareUpdateWatchdog()
         case "progress":
             if let written = event.written, let size = event.size, size > 0 {
+                let confirmed = min(Int(written), session.image.count)
+                let advanced = confirmed > session.confirmedWritten
+                session.confirmedWritten = max(session.confirmedWritten, confirmed)
+                firmwareUpdateSession = session
+                armFirmwareUpdateWatchdog()
                 session.progress(FirmwareUpdateProgress(
-                    writtenBytes: Int(written),
+                    writtenBytes: confirmed,
                     totalBytes: Int(size),
                     isDeviceConfirmed: true
                 ))
+                if advanced && session.windowBytes != nil {
+                    sendNextFirmwareUpdateFrame()
+                }
             }
         case "done":
+            firmwareUpdateWatchdog?.invalidate()
+            firmwareUpdateWatchdog = nil
             firmwareUpdateSession = nil
             session.progress(FirmwareUpdateProgress(
                 writtenBytes: session.image.count,
@@ -1132,6 +1193,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func failFirmwareUpdate(_ error: Error) {
+        firmwareUpdateWatchdog?.invalidate()
+        firmwareUpdateWatchdog = nil
         pendingFirmwareStartWorkItem?.cancel()
         pendingFirmwareStartWorkItem = nil
         guard let session = firmwareUpdateSession else { return }

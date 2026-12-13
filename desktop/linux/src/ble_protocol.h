@@ -61,6 +61,11 @@ struct DeviceImuCapabilities {
     bool has_gyro = false;
 };
 
+struct DeviceOtaCapabilities {
+    std::uint32_t max_chunk_bytes = 244;
+    std::uint32_t window_bytes = 0;
+};
+
 struct DeviceInfoResult {
     std::vector<std::uint32_t> protocol_versions;
     std::string hardware;
@@ -84,6 +89,7 @@ struct DeviceInfoResult {
         return output_kind;
     }
     std::optional<DeviceImuCapabilities> imu;
+    std::optional<DeviceOtaCapabilities> ota;
     std::optional<DeviceBatteryStatus> battery;
 
     bool SupportsProtocolV2() const;

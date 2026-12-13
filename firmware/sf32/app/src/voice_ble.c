@@ -63,7 +63,7 @@ static BLE_GATT_SERVICE_DEFINE_128(attributes)
         BLE_GATT_VALUE_PERM_UUID_128 | BLE_GATT_VALUE_PERM_RI_ENABLE, 244),
     DECL(OTA_WRITE_CHAR),
     BLE_GATT_CHAR_VALUE_DECLARE(OTA_RX, VS_UUID(4), BLE_GATT_PERM_WRITE_REQ_ENABLE |
-        BLE_GATT_PERM_WRITE_PERMISSION_UNAUTH,
+        BLE_GATT_PERM_WRITE_COMMAND_ENABLE | BLE_GATT_PERM_WRITE_PERMISSION_UNAUTH,
         BLE_GATT_VALUE_PERM_UUID_128 | BLE_GATT_VALUE_PERM_RI_ENABLE, VOICE_OTA_MAX_FRAME),
     DECL(OTA_NOTIFY_CHAR), NOTIFY(OTA_TX, 5), CCC(OTA_CCC),
 };
@@ -290,6 +290,8 @@ static uint8_t gatt_write(uint8_t link, sibles_set_cbk_t *write)
         *ccc(write->idx) = write->value[0];
         if (write->idx == STREAM_CCC && !stream_ccc)
             wake_duration = 0;
+        else if (write->value[0])
+            voice_ble_wake_window(VOICE_WAKE_BUTTON);
         board_signal_work();
         return 0;
     }
@@ -403,12 +405,27 @@ rt_int32_t voice_ble_window_wait(void)
     return due < wake_duration - elapsed ? due : wake_duration - elapsed;
 }
 
-static void poll_wake_window(rt_tick_t now)
+static void poll_wake_window(uint8_t link, rt_tick_t now)
 {
+    if (voice_ota_active())
+    {
+        wake_duration = 0;
+        cm_conneciont_parameter_value_t current = {0};
+        if (connection_manager_get_connetion_parameter(link, (uint8_t *)&current) == CM_STATUS_OK &&
+            current.slave_latency > 0 &&
+            now - wake_attempt >= rt_tick_from_millisecond(50) &&
+            now - last_tx >= rt_tick_from_millisecond(50))
+        {
+            static const uint8_t nop[] = {2, 0, 0, 0};
+            wake_attempt = now;
+            voice_ble_notify(false, nop, sizeof(nop));
+        }
+        return;
+    }
     if (!wake_duration)
         return;
     rt_tick_t elapsed = now - wake_start;
-    if (elapsed >= wake_duration || voice_ota_active())
+    if (elapsed >= wake_duration)
         wake_duration = 0;
     else if (now - wake_attempt >= wake_interval && now - last_tx >= wake_interval)
     {
@@ -439,24 +456,33 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
         parameter_check = now;
         idle_params_requested = false;
     }
-    if (parameter_attempts || (int32_t)(now - parameter_check) < 0)
+    if ((int32_t)(now - parameter_check) < 0)
         return;
+    if (parameter_attempts)
+    {
+        if (normal || parameter_attempts >= 8)
+            return;
+        cm_conneciont_parameter_value_t current = {0};
+        if (connection_manager_get_connetion_parameter(link, (uint8_t *)&current) == CM_STATUS_OK &&
+            current.interval > 0 && current.interval <= 16 && current.slave_latency == 0)
+            return;
+    }
     if (!authorized(link))
         return;
 
     /* Without the A3 fast-TX fix, an idle link can queue both edges of a
      * short press for 1.86 s. Limit that fallback to one skipped event. */
     uint16_t latency = voice_controller_fast_tx_installed() ? 30 : 1;
-    /* Apple centrals reject requests unless min + 15 ms <= max, and
-     * max * (latency + 1) must stay within 2 s. */
+    /* Apple centrals reject requests unless min + 15 ms <= max (or both are
+     * 15 ms), and max * (latency + 1) must stay within 2 s. */
     cm_customize_parameter params = {
         .connection_interval_min = normal ? 36 : 12,
-        .connection_interval_max = ota ? 24 : (game ? 12 : 48),
+        .connection_interval_max = normal ? 48 : 12,
         .connection_latency = normal ? latency : 0,
         .supervision_timeout = normal ? 600 : 400,
     };
     /* Use the same L2CAP procedure as C3. A central may choose a
-     * different latency. Do not restart negotiation on a healthy link. */
+     * different latency. Retry fast profiles if rejected during cooldown. */
     parameter_result = connection_manager_update_parameter(link, CONNECTION_MANAGER_INTERVAL_CUSTOMIZE,
                                                            (uint8_t *)&params);
     if (parameter_result == CM_PARAMETER_UPDATING)
@@ -465,6 +491,8 @@ static void poll_link_parameters(uint8_t link, rt_tick_t now)
         return;
     }
     ++parameter_attempts;
+    if (!normal)
+        parameter_check = now + 5 * RT_TICK_PER_SECOND;
     idle_params_requested = normal && (parameter_result == CM_STATUS_OK || parameter_result == CM_PARAMETER_SAME);
 }
 
@@ -720,7 +748,7 @@ void voice_ble_poll(void)
             if (!store_tag(GATT_LAYOUT_TAG, &gatt_layout, sizeof(gatt_layout), BLE_UPDATE_ALWAYS))
                 rt_kprintf("VoiceStick GATT layout storage failed\n");
         }
-        poll_wake_window(rt_tick_get());
+        poll_wake_window(link, rt_tick_get());
         poll_link_parameters(link, now);
         return;
     }

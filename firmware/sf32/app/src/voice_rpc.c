@@ -257,11 +257,13 @@ static void dispatch(const char *text)
         battery_json(battery, sizeof(battery), previous_battery);
         snprintf(result, sizeof(result), "{\"protocol_version\":2,\"hardware\":\"voicestick_sf32\","
                "\"firmware_version\":\"" VOICESTICK_VERSION "\",\"device_uuid\":\"%s\",\"max_message_bytes\":1024,"
+               "\"ota\":{\"max_chunk_bytes\":%u,\"window_bytes\":%u},"
                "\"nop_window\":{\"min_interval_ms\":100,\"max_interval_ms\":1000,\"max_lease_ms\":10000},"
                "\"buttons\":[\"primary\",\"secondary\"%s],"
                "\"streams\":{\"input\":{},\"audio_in\":{\"codecs\":[\"opus\"],\"sample_rates\":[16000],"
                "\"channels\":[1],\"frame_ms\":[60],\"triggers\":[\"button_hold\",\"button_toggle\",\"immediate\"]}%s},"
                "\"display\":%s,\"outputs\":{\"haptic\":{\"max_duration_ms\":2000,\"freq_hz\":[50,500]}},\"battery\":%s}", voice_ble_uuid(),
+               (unsigned)VOICE_OTA_CHUNK_BYTES, (unsigned)VOICE_OTA_WINDOW_BYTES,
                board_button_count() == 4 ? ",\"prev\",\"next\"" : "",
                board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"

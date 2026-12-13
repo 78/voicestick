@@ -127,6 +127,7 @@ private:
         std::function<void(FirmwareUpdateProgress)> progress;
         std::function<void(bool, std::string)> completion;
         std::atomic_size_t confirmed_bytes{0};
+        std::atomic_size_t device_confirmed_bytes{0};
         std::atomic_bool finished{false};
     };
 

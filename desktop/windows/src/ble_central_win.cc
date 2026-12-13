@@ -1755,9 +1755,9 @@ void BleCentralWin::StartV2Handshake(const std::string& device_id, std::shared_p
                            " input_stream=" + std::to_string(*input_resp->stream_id) +
                            " supports_haptic=" + (info.supports_haptic ? "yes" : "no"));
                 if (on_device_ready) on_device_ready(device_id, info);
-            });
-        });
-    }, std::chrono::milliseconds(1500));
+            }, std::chrono::milliseconds(5500));
+        }, std::chrono::milliseconds(5500));
+    }, std::chrono::milliseconds(5500));
 }
 
 void BleCentralWin::ProbeLegacyDeviceInfo(const std::string& device_id, std::shared_ptr<DeviceSession> session) {
@@ -1972,13 +1972,21 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
             co_return;
         }
 
-        // Bonded hosts may still cache the original SF32 write-command property.
-        bool sf32;
+        // Bonded hosts may still cache older SF32 characteristic properties.
+        // Stream WriteWithoutResponse to SF32 only when device.get_info advertises
+        // sector-windowed OTA flow control.
+        bool sf32 = false;
+        std::size_t max_chunk = 244;
+        std::size_t advertised_window = 0;
         {
             std::lock_guard lock(mutex_);
             sf32 = session->info && session->info->hardware == "voicestick_sf32";
+            if (session->info && session->info->ota) {
+                max_chunk = std::clamp<std::size_t>(session->info->ota->max_chunk_bytes, 1, 244);
+                advertised_window = session->info->ota->window_bytes;
+            }
         }
-        const auto chunk_size = std::min<std::size_t>(max_pdu - packet_overhead, sf32 ? 232 : 244);
+        const auto chunk_size = std::min<std::size_t>(max_pdu - packet_overhead, max_chunk);
         const auto ota_rx = session->ota_rx_characteristic;
         const auto ble_device = session->ble_device;
         const auto write_payload = [&ota_rx](const ByteVector& payload,
@@ -2023,13 +2031,16 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
             co_return;
         }
 
-        // Limit outstanding commands by ending each batch with a write request.
-        // The firmware rejects that request unless it has written every earlier offset.
-        constexpr int kPacketsPerBatch = 3;
-        const int packets_per_ack = !sf32 && HasWriteWithoutResponse(ota_rx) ? kPacketsPerBatch : 1;
+        // Limit outstanding commands by ending each ESP32 batch with a write request,
+        // or by awaiting sector-commit progress notifications on windowed SF32 firmware.
+        constexpr int kPacketsPerBatch = 16;
+        const bool can_write_without_rsp = HasWriteWithoutResponse(ota_rx);
+        const std::size_t window_bytes = can_write_without_rsp ? advertised_window : 0;
+        const int packets_per_ack = (!sf32 && can_write_without_rsp) ? kPacketsPerBatch : 1;
         LogBleLine("OTA data VS-" + update_session->device_id +
                    " chunk_size=" + std::to_string(chunk_size) +
                    " max_pdu=" + std::to_string(max_pdu) +
+                   " window_bytes=" + std::to_string(window_bytes) +
                    " packets_per_ack=" + std::to_string(packets_per_ack));
         std::size_t last_logged_offset = 0;
         int packets_since_ack = 0;
@@ -2037,6 +2048,41 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
         auto next_progress = data_started;
         while (offset < update_session->image.size()) {
             if (update_session->finished || shutting_down_) co_return;
+            if (window_bytes > 0) {
+                const auto confirmed = update_session->device_confirmed_bytes.load();
+                if (offset >= confirmed + window_bytes) {
+                    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                    while (!update_session->finished && !shutting_down_ &&
+                           update_session->device_confirmed_bytes.load() + window_bytes <= offset &&
+                           std::chrono::steady_clock::now() < wait_deadline) {
+                        co_await winrt::resume_after(std::chrono::milliseconds(5));
+                    }
+                    if (update_session->finished || shutting_down_) co_return;
+                    if (update_session->device_confirmed_bytes.load() + window_bytes <= offset) {
+                        FinishFirmwareUpdate(update_session, false,
+                                             "Timed out waiting for BLE OTA sector confirmation.");
+                        co_return;
+                    }
+                }
+                const auto window_limit = update_session->device_confirmed_bytes.load() + window_bytes;
+                const auto end = std::min(offset + chunk_size, std::min(window_limit, update_session->image.size()));
+                auto payload = BleProtocol::OtaDataPayload(
+                    update_session->transfer_id,
+                    static_cast<std::uint32_t>(offset),
+                    std::span<const std::uint8_t>(update_session->image.data() + offset, end - offset));
+                status = co_await write_payload(payload, GattWriteOption::WriteWithoutResponse);
+                if (update_session->finished || shutting_down_) co_return;
+                if (status != GattCommunicationStatus::Success) {
+                    LogBleLine("OTA write failed VS-" + update_session->device_id +
+                               " offset=" + std::to_string(offset) +
+                               " status=" + GattStatusName(status));
+                    FinishFirmwareUpdate(update_session, false, "BLE OTA write failed at offset " +
+                                         std::to_string(offset) + ": " + GattStatusName(status));
+                    co_return;
+                }
+                offset = end;
+                continue;
+            }
             const auto end = std::min(offset + chunk_size, update_session->image.size());
             const bool acknowledge = ++packets_since_ack == packets_per_ack || end == update_session->image.size();
             auto payload = BleProtocol::OtaDataPayload(
@@ -2074,6 +2120,21 @@ winrt::fire_and_forget BleCentralWin::UpdateFirmwareAsync(
                     static_cast<int>(offset),
                     static_cast<int>(update_session->image.size()),
                     true});
+            }
+        }
+
+        if (window_bytes > 0) {
+            const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (!update_session->finished && !shutting_down_ &&
+                   update_session->device_confirmed_bytes.load() < update_session->image.size() &&
+                   std::chrono::steady_clock::now() < wait_deadline) {
+                co_await winrt::resume_after(std::chrono::milliseconds(5));
+            }
+            if (update_session->finished || shutting_down_) co_return;
+            if (update_session->device_confirmed_bytes.load() < update_session->image.size()) {
+                FinishFirmwareUpdate(update_session, false,
+                                     "Timed out waiting for final BLE OTA sector confirmation.");
+                co_return;
             }
         }
 
@@ -2132,6 +2193,15 @@ void BleCentralWin::HandleFirmwareOtaStateEvent(const std::string& device_id,
 
     if (event.event == "progress") {
         if (event.written.has_value() && event.size.has_value()) {
+            const auto confirmed = std::min<std::size_t>(*event.written, update_session->image.size());
+            update_session->device_confirmed_bytes = confirmed;
+            update_session->confirmed_bytes = confirmed;
+            if (update_session->progress) {
+                update_session->progress(FirmwareUpdateProgress{
+                    static_cast<int>(confirmed),
+                    static_cast<int>(update_session->image.size()),
+                    true});
+            }
             LogBleLine("OTA device progress VS-" + device_id +
                        " written=" + std::to_string(*event.written) +
                        "/" + std::to_string(*event.size));
