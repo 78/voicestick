@@ -160,6 +160,7 @@ void ble_store_config_init(void);
 
 static void start_advertising(void);
 static void stop_advertising(void);
+static void itvl_retry_callout_cb(struct ble_npl_event *event);
 
 static void reset_rx_reasm(void)
 {
