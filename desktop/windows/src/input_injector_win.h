@@ -21,8 +21,6 @@ public:
     void ForgetApp(const std::string& path);
     std::optional<std::string> SwitchApp(const std::vector<AppConfig::SavedApp>& apps);
     void CaptureConfirmationTarget() override;
-    void RememberTarget() override { last_target_ = target_; }
-    void RestoreTarget() override { target_ = last_target_; }
     void SetClipboardOwner(HWND owner) { clipboard_owner_ = owner; }
 
 private:
@@ -44,7 +42,6 @@ private:
     std::map<std::string, Target> app_targets_;
     std::string last_switched_;
     Target target_;
-    Target last_target_;
     Microsoft::WRL::ComPtr<IUIAutomation2> automation_;
     HWND clipboard_owner_ = nullptr;
 };

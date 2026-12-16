@@ -134,7 +134,7 @@ public:
     virtual void ShowPausedFinal(const std::string& text, const std::optional<std::string>& device_id) = 0;
     virtual std::optional<std::string> EditedConfirmationText() const = 0;
     virtual void ConcealConfirmation() = 0;
-    virtual void ShowPasteFailure() = 0;
+    virtual void ShowPasteHere() = 0;
     virtual void ShowError(const std::string& text,
                            const std::optional<std::string>& device_id,
                            std::function<void()> on_complete) = 0;
@@ -155,8 +155,6 @@ public:
     virtual bool PasteConfirmation(const std::string& text, bool press_enter, bool use_current_field,
                                    const std::function<void()>& conceal) = 0;
     virtual void CaptureConfirmationTarget() {}
-    virtual void RememberTarget() {}
-    virtual void RestoreTarget() {}
 };
 
 class VoiceStickCoordinator {
@@ -335,7 +333,7 @@ private:
     void RecoverFromAsrError(bool hide_overlay = true);
     void CompletePendingPaste(const std::string& text);
     void FinishPendingPaste(const std::string& text);
-    void ShowConfirmationPasteFailure();
+    void UseCurrentFieldForConfirmation();
     void RememberInput(const std::string& text);
     bool RestoreLastInputConfirmation(std::optional<std::string> device_id);
     bool HandleFrontButtonDuringPendingPaste(const std::string& device_id);

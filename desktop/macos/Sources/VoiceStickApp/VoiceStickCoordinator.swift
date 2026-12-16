@@ -1392,8 +1392,9 @@ final class VoiceStickCoordinator {
         sendUIStateForActiveDevice("pending_confirmation", text: text)
     }
 
-    private func enterPausedConfirmation(text: String, peripheralID: UUID?) {
-        let target = countdownPasteTarget ?? inputInjector.capturePasteTarget()
+    private func enterPausedConfirmation(text: String, peripheralID: UUID?, useCurrentField: Bool = false) {
+        // Restored drafts resolve the destination at confirmation, after the user picks a field.
+        let target = useCurrentField ? nil : (countdownPasteTarget ?? inputInjector.capturePasteTarget())
         mainInputState = .pausedConfirmation(peripheralID: peripheralID)
         let deviceID = activeDeviceID
         statusController.setStatus("Awaiting confirmation")
@@ -1410,6 +1411,7 @@ final class VoiceStickCoordinator {
         )
         let id = UUID()
         pendingPasteState = .paused(id: id, target: target, overlay: overlay, deviceID: deviceID)
+        if useCurrentField { overlay.showPasteHere() }
         if let peripheralID {
             ble.stopAudioIn(for: peripheralID)
             sendDisplayState("pending_confirmation", to: peripheralID)
@@ -1692,7 +1694,7 @@ final class VoiceStickCoordinator {
         }
     }
 
-    private func sendEditedConfirmation(useCurrentField: Bool = false) {
+    private func sendEditedConfirmation(useCurrentField: Bool) {
         guard case .paused(let id, let target, let overlay, _) = pendingPasteState, !isSendingConfirmation
         else { return }
         let selectedApplication = useCurrentField ? inputInjector.frontmostPasteApplication() : nil
@@ -1709,7 +1711,7 @@ final class VoiceStickCoordinator {
                     text: text, pressEnter: !useCurrentField && self.config.autoEnter, target: destination
                   )
             else {
-                overlay.showConfirmationSendFailure()
+                overlay.showPasteHere()
                 if let peripheralID = self.activePeripheralID {
                     self.sendDisplayState("pending_confirmation", to: peripheralID)
                     self.startShakeConfirmation(for: peripheralID)
@@ -1780,7 +1782,7 @@ final class VoiceStickCoordinator {
             return false
         }
 
-        enterPausedConfirmation(text: text, peripheralID: peripheralID)
+        enterPausedConfirmation(text: text, peripheralID: peripheralID, useCurrentField: true)
         return true
     }
 
@@ -1795,9 +1797,9 @@ final class VoiceStickCoordinator {
             guard activePeripheralID == peripheralID else { return true }
             enterPausedConfirmation(text: text, peripheralID: peripheralID)
             return true
-        case .paused:
+        case .paused(_, _, let overlay, _):
             guard activePeripheralID == peripheralID else { return true }
-            sendEditedConfirmation()
+            overlay.sendConfirmationFromDevice()
             return true
         }
     }

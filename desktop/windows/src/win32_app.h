@@ -44,7 +44,7 @@ public:
     void ShowPausedFinal(const std::string& text, const std::optional<std::string>& device_id) override;
     std::optional<std::string> EditedConfirmationText() const override;
     void ConcealConfirmation() override;
-    void ShowPasteFailure() override;
+    void ShowPasteHere() override;
     void ShowError(const std::string& text,
                    const std::optional<std::string>& device_id,
                    std::function<void()> on_complete) override;

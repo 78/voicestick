@@ -39,6 +39,10 @@ remove individual apps or clear the list from the submenu.
 Double-click still toggles translation. During recording or confirmation,
 a single click still cancels the current operation.
 
+**Restore Last Input** opens the last draft without reactivating the original
+window. Focus the intended editor, then click **Paste Here** or press the
+main button. This pastes without pressing Return, including on retries.
+
 ## Games
 
 Open **Games** from the system tray to launch the lobby. Authorize the website

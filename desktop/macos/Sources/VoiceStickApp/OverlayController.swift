@@ -293,12 +293,17 @@ final class OverlayController {
         return text
     }
 
-    func showConfirmationSendFailure() {
+    func sendConfirmationFromDevice() {
         guard phase == .confirmation else { return }
-        confirmationActions.showSendFailure()
-        let extraHeight = ConfirmationActions.sendFailureHeight - confirmationActionsHeight.constant
+        confirmationActions.send()
+    }
+
+    func showPasteHere() {
+        guard phase == .confirmation else { return }
+        confirmationActions.showPasteHere()
+        let extraHeight = ConfirmationActions.pasteHereHeight - confirmationActionsHeight.constant
         if extraHeight > 0 {
-            confirmationActionsHeight.constant = ConfirmationActions.sendFailureHeight
+            confirmationActionsHeight.constant = ConfirmationActions.pasteHereHeight
             expandWindowDownward(by: extraHeight)
         }
         window.orderFrontRegardless()
@@ -455,7 +460,7 @@ final class OverlayController {
         let textHeight = shouldWrap
             ? measuredHeight(text: text, font: font, width: textWidth)
             : ceil(font.boundingRectForFont.height)
-        let footerHeight = phase == .countdown ? ConfirmationActions.sendFailureHeight : 0
+        let footerHeight = phase == .countdown ? ConfirmationActions.pasteHereHeight : 0
         let maxHeight = visibleFrame.height - max(120, 2 * VoiceOverlayStyle.screenMargin + footerHeight)
         let hintHeight = hintLabel.isHidden ? 0 : hintLabel.intrinsicContentSize.height + 8
         let desiredHeight = verticalPadding * 2 + max(textHeight + hintHeight, indicatorWidth)

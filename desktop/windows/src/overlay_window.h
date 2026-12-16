@@ -32,7 +32,7 @@ public:
     std::optional<std::string> EditedConfirmationText() const;
     std::optional<std::string> ConfirmationDraftForSending();
     void ConcealConfirmation();
-    void ShowPasteFailure();
+    void ShowPasteHere();
     bool HandleDialogMessage(MSG* message);
 
     std::function<void()> on_send_confirmation;

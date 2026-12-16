@@ -633,9 +633,9 @@ void Win32App::ConcealConfirmation() {
     });
 }
 
-void Win32App::ShowPasteFailure() {
+void Win32App::ShowPasteHere() {
     DispatchToUi([this] {
-        if (overlay_) overlay_->ShowPasteFailure();
+        if (overlay_) overlay_->ShowPasteHere();
     });
 }
 

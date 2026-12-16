@@ -204,7 +204,7 @@ public:
     }
     std::optional<std::string> EditedConfirmationText() const override { return edited_confirmation; }
     void ConcealConfirmation() override { ++concealed_confirmations; }
-    void ShowPasteFailure() override { ++paste_failures; }
+    void ShowPasteHere() override { ++paste_here_prompts; }
     void ShowError(const std::string& text,
                    const std::optional<std::string>&,
                    std::function<void()> on_complete) override {
@@ -247,7 +247,7 @@ public:
     bool has_recoverable_input_set = false;
     std::optional<std::string> edited_confirmation;
     int countdown_duration_ms = 0;
-    int paste_failures = 0;
+    int paste_here_prompts = 0;
     int concealed_confirmations = 0;
     int show_listening_count = 0;
     int hide_overlay_count = 0;
@@ -1190,9 +1190,9 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
     input.paste_succeeds = false;
     coordinator.ConfirmPendingPaste();
     assert(ui.paused_finals.size() == 2);
-    assert(input.attempted_enter && !input.used_current_field);
+    assert(!input.attempted_enter && input.used_current_field);
     assert(ui.concealed_confirmations == 1);
-    assert(ui.paste_failures == 1);
+    assert(ui.paste_here_prompts == 2);
     assert(input.pasted_text.empty());
 
     input.paste_succeeds = true;
@@ -1231,12 +1231,25 @@ void TestCoordinatorCloudOutputWithManualAndImmediateConfirmation() {
     assert(ui.final_countdowns.empty());
     coordinator.ConfirmPendingPaste();
     assert(input.pasted_text == "cloud translation");
+    assert(!input.used_current_field && input.pasted_enter);
 
     coordinator.SetSendConfirmationDuration(0);
     transcribe("another translation");
     assert(input.pasted_text == "another translation");
     assert(ui.paused_finals.size() == 1);
     assert(ui.final_countdowns.empty());
+
+    // Failed auto-paste, dismiss, then restore into a newly focused editor.
+    input.paste_succeeds = false;
+    transcribe("missed field");
+    assert(ui.paste_here_prompts == 1);
+    coordinator.DismissPendingConfirmation();
+    assert(coordinator.RestoreLastInputConfirmation());
+    assert(ui.paused_finals.back() == "missed field" && ui.paste_here_prompts == 2);
+    input.paste_succeeds = true;
+    coordinator.ConfirmPendingPaste();
+    assert(input.pasted_text == "missed field");
+    assert(input.used_current_field && !input.pasted_enter);
 }
 
 void TestCoordinatorOtherDeviceDuringRecordingGetsReady() {

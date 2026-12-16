@@ -452,7 +452,7 @@ void OverlayWindow::ConcealConfirmation() {
     ShowWindow(hwnd_, SW_HIDE);
 }
 
-void OverlayWindow::ShowPasteFailure() {
+void OverlayWindow::ShowPasteHere() {
     if (!confirmation_active_) return;
     retrying_paste_ = true;
     SetWindowTextW(confirmation_status_, L"Click an input field, then Paste Here.");

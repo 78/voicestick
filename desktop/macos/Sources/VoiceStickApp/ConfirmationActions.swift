@@ -19,7 +19,7 @@ struct ConfirmationShortcuts: Equatable {
 
 final class ConfirmationActions: NSView {
     static let height: CGFloat = 50
-    static let sendFailureHeight: CGFloat = 68
+    static let pasteHereHeight: CGFloat = 68
 
     private let message = NSTextField(wrappingLabelWithString: "")
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
@@ -92,7 +92,7 @@ final class ConfirmationActions: NSView {
         updateButtonTitles()
     }
 
-    func showSendFailure() {
+    func showPasteHere() {
         message.stringValue = "Click an input field, then Paste Here."
         message.isHidden = false
         shouldUseCurrentField = true
@@ -126,6 +126,6 @@ final class ConfirmationActions: NSView {
         button.attributedTitle = label
     }
 
-    @objc private func send() { onSend?(shouldUseCurrentField) }
+    @objc func send() { onSend?(shouldUseCurrentField) }
     @objc private func cancel() { onCancel?() }
 }
