@@ -56,6 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             deviceOverlayPositions: config.deviceOverlayPositions,
             interactionMode: config.interactionMode,
             secondaryIdleAction: config.secondaryIdleAction,
+            voiceGestureMenu: config.voiceGestureMenu,
+            gestureDebugLog: config.gestureDebugLog,
             autoEnter: config.autoEnter,
             deviceScreenOffIDs: config.deviceScreenOffIDs,
             defaultOutputProfile: config.defaultOutputProfile,
@@ -80,6 +82,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     autoEnter: config.autoEnter
                 )
                 self?.statusController?.setSecondaryIdleAction(config.secondaryIdleAction)
+                self?.statusController?.setGestureOptions(
+                    enabled: config.voiceGestureMenu,
+                    debugLog: config.gestureDebugLog
+                )
                 self?.statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
                 self?.statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
                 self?.statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
@@ -122,6 +128,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusController.onSetSecondaryIdleAction = { [weak self] action in
             self?.updateSecondaryIdleAction(action)
+        }
+        statusController.onSetVoiceGestureMenu = { [weak self] enabled in
+            self?.updateGestureOptions(enabled: enabled, debugLog: nil)
+        }
+        statusController.onSetGestureDebugLog = { [weak self] debugLog in
+            self?.updateGestureOptions(enabled: nil, debugLog: debugLog)
         }
         statusController.onRemoveSavedApp = { [weak self] bundleID in
             self?.coordinator?.appSwitcher.removeTarget(bundleIdentifier: bundleID)
@@ -199,6 +211,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator?.updateConfig(config)
         } catch {
             statusController?.setStatus("Side button save failed")
+        }
+    }
+
+    private func updateGestureOptions(enabled: Bool?, debugLog: Bool?) {
+        var config = self.config
+        if let enabled {
+            config.voiceGestureMenu = enabled
+        }
+        if let debugLog {
+            config.gestureDebugLog = debugLog
+        }
+        do {
+            try config.save()
+            self.config = config
+            statusController?.setGestureOptions(
+                enabled: config.voiceGestureMenu,
+                debugLog: config.gestureDebugLog
+            )
+            coordinator?.updateConfig(config)
+        } catch {
+            statusController?.setStatus("Gesture option save failed")
         }
     }
 

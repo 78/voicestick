@@ -54,6 +54,22 @@ final class AppSwitcher {
         load()
     }
 
+    struct FrontmostPinState: Equatable {
+        let appName: String
+        let isPinned: Bool
+    }
+
+    func frontmostPinState() -> FrontmostPinState? {
+        guard let app = frontmostExternalApplication(),
+              let bundleID = app.bundleIdentifier,
+              !bundleID.isEmpty else {
+            return nil
+        }
+        let appName = app.localizedName ?? bundleID
+        let isPinned = savedTargets.contains { $0.bundleIdentifier == bundleID }
+        return FrontmostPinState(appName: appName, isPinned: isPinned)
+    }
+
     func toggleRememberFrontmost() -> ToggleResult {
         guard let app = frontmostExternalApplication(),
               let bundleID = app.bundleIdentifier,

@@ -161,6 +161,19 @@ final class VoiceStickCoordinator {
     private var shakeDetector = ShakeDetector()
     private var shakeReadyAt: TimeInterval = 0
     private var shakeRenewTimer: Timer?
+    private var gesturePeripheralID: UUID?
+    private var gestureImuActive = false
+    private var gestureUsesHoldImu = false
+    private let gestureTracker = GestureTracker()
+    private let radialGestureMenu = RadialGestureMenuController()
+    private let gestureDebugLogger: GestureDebugLogger
+    private var gestureRenewTimer: Timer?
+    private var listeningPCMDecoder: OpusPCMDecoder?
+    private var gestureSpeechFrameCount = 0
+    private var gesturePartialCharCount = 0
+    private var lastGestureHapticUptime: TimeInterval = 0
+    private var pendingSelectionHaptic: (peripheralID: UUID, isAction: Bool)?
+    private var selectionHapticFlushScheduled = false
 
     private var mainInputState = MainInputState.ready {
         didSet {
@@ -261,6 +274,7 @@ final class VoiceStickCoordinator {
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
         )
+        self.gestureDebugLogger = GestureDebugLogger(enabled: config.gestureDebugLog)
         self.appSwitcher.onTargetsChanged = { [weak statusController] targets in
             statusController?.setSavedAppTargets(targets)
         }
@@ -271,7 +285,10 @@ final class VoiceStickCoordinator {
     private lazy var motionWebBridge = MotionWebBridge(ble: ble)
 
     func isVoiceBusy() -> Bool {
-        mainInputState.isBusy || !subtitleCycles.isEmpty || firmwareUpdateWindowState == .updating
+        mainInputState.isBusy ||
+            !subtitleCycles.isEmpty ||
+            firmwareUpdateWindowState == .updating ||
+            gestureTracker.phase == .radial
     }
 
     func start() {
@@ -386,6 +403,9 @@ final class VoiceStickCoordinator {
         if let shakePeripheralID, !ble.isConnected(shakePeripheralID) {
             stopShakeConfirmation()
         }
+        if let gesturePeripheralID, !ble.isConnected(gesturePeripheralID) {
+            abortGestureMonitoring(outcome: "disconnected")
+        }
         statusController.setConnectedDevices(connectedDevices)
         firmwareReportingPeripherals = firmwareReportingPeripherals.filter { ble.isConnected($0.value) }
         shownFirmwareRequirements = shownFirmwareRequirements.filter(ble.isConnected)
@@ -403,11 +423,13 @@ final class VoiceStickCoordinator {
         audioEndTimeoutTimer?.invalidate()
         firmwareManifestRefreshTimer?.invalidate()
         shakeRenewTimer?.invalidate()
+        gestureRenewTimer?.invalidate()
     }
 
     func updateConfig(_ config: AppConfig) {
         let wasRecognizing = asrStarted || mainInputState.isBusy || isWaitingForFinalText || !subtitleCycles.isEmpty
-        if wasRecognizing {
+        if wasRecognizing || gesturePeripheralID != nil {
+            abortGestureMonitoring(outcome: "config_changed")
             stopShakeConfirmation()
             asr.onPartial = nil
             asr.onSegment = nil
@@ -433,6 +455,10 @@ final class VoiceStickCoordinator {
 
         let previousDeviceScreenOffIDs = self.config.deviceScreenOffIDs
         let interactionChanged = self.config.interactionMode != config.interactionMode
+        let gestureHoldImuConfigChanged =
+            self.config.voiceGestureMenu != config.voiceGestureMenu ||
+            self.config.defaultOutputProfile.target != config.defaultOutputProfile.target
+        gestureDebugLogger.isEnabled = config.gestureDebugLog
         let changedScreenOffIDs = previousDeviceScreenOffIDs.symmetricDifference(config.deviceScreenOffIDs)
         let turnedBackOnIDs = previousDeviceScreenOffIDs.subtracting(config.deviceScreenOffIDs)
         self.config = config
@@ -444,7 +470,7 @@ final class VoiceStickCoordinator {
                 ble.setDisplayPower(enabled: !config.deviceScreenOffIDs.contains(normalized), to: id)
             }
         }
-        if interactionChanged || wasRecognizing {
+        if interactionChanged || gestureHoldImuConfigChanged || wasRecognizing {
             for id in ble.connectedReadyPeripheralIDs() {
                 restoreVoiceMode(for: id)
             }
@@ -486,6 +512,10 @@ final class VoiceStickCoordinator {
     private func configureASRCallbacks() {
         asr.onPartial = { [weak self] text in
             guard let self, self.asrStarted, !self.pastedFinalText else { return }
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.gesturePartialCharCount = text.count
+                self.lockGestureForSpeech(reason: "asr_partial")
+            }
             self.statusController.showPartial(text, deviceID: self.activeDeviceID)
             if self.shouldSendPartialToDevice() {
                 self.sendUIStateForActiveDevice("thinking", text: text)
@@ -709,7 +739,26 @@ final class VoiceStickCoordinator {
             return
         }
         ble.startAudioIn(mode: config.interactionMode, localDisplayFeedback: true, to: peripheralID)
+        syncButtonHoldImu(for: peripheralID)
         sendDisplayState("ready", to: peripheralID)
+    }
+
+    private func shouldArmButtonHoldImu(for peripheralID: UUID) -> Bool {
+        config.voiceGestureMenu &&
+            config.interactionMode == .holdToTalk &&
+            config.defaultOutputProfile.target != .subtitle &&
+            pendingPasteState.isIdle &&
+            !motionWebBridge.ownsDevice(peripheralID) &&
+            ble.supportsButtonHoldImu(for: peripheralID) &&
+            ble.deviceInfo(for: peripheralID)?.streams?.imu?.hasGyro == true
+    }
+
+    private func syncButtonHoldImu(for peripheralID: UUID) {
+        if shouldArmButtonHoldImu(for: peripheralID) {
+            ble.startHoldImu(button: "primary", includeGyro: true, rateHz: 50, to: peripheralID)
+        } else if ble.isHoldImuArmed(for: peripheralID) {
+            ble.stopImu(for: peripheralID)
+        }
     }
 
     private func startShakeConfirmation(for peripheralID: UUID) {
@@ -736,6 +785,19 @@ final class VoiceStickCoordinator {
     }
 
     private func handleImuFrame(_ frame: ImuStreamFrame, from peripheralID: UUID) {
+        if gesturePeripheralID == peripheralID,
+           gestureTracker.phase != .idle {
+            guard gestureImuActive,
+                  !gestureTracker.speechLocked,
+                  frame.samples.count >= 6,
+                  let imuCaps = ble.deviceInfo(for: peripheralID)?.streams?.imu,
+                  imuCaps.accelLsbPerG > 0,
+                  let gyroScale = imuCaps.gyroLsbPerDps, gyroScale > 0 else {
+                return
+            }
+            handleGestureImuFrame(frame, peripheralID: peripheralID, accelScale: imuCaps.accelLsbPerG, gyroScale: gyroScale)
+            return
+        }
         if shakePeripheralID == peripheralID,
            case .paused = pendingPasteState,
            !isSendingConfirmation,
@@ -753,6 +815,299 @@ final class VoiceStickCoordinator {
             }
         }
         motionWebBridge.receive(frame, from: peripheralID)
+    }
+
+    private func startGestureMonitoring(for peripheralID: UUID) {
+        if gesturePeripheralID == peripheralID && gestureTracker.phase != .idle {
+            return
+        }
+        abortGestureMonitoring(outcome: "superseded")
+        guard config.voiceGestureMenu,
+              config.interactionMode == .holdToTalk,
+              config.defaultOutputProfile.target != .subtitle,
+              pendingPasteState.isIdle,
+              !motionWebBridge.ownsDevice(peripheralID),
+              ble.deviceInfo(for: peripheralID)?.streams?.imu?.hasGyro == true else {
+            return
+        }
+        gesturePeripheralID = peripheralID
+        gestureSpeechFrameCount = 0
+        gesturePartialCharCount = 0
+        pendingSelectionHaptic = nil
+        gestureTracker.arm()
+        gestureDebugLogger.beginSession(
+            deviceID: deviceID(for: peripheralID),
+            centerHalfDegrees: gestureTracker.centerHalfDegrees,
+            stepDegrees: gestureTracker.stepDegrees,
+            hysteresisDegrees: gestureTracker.hysteresisDegrees,
+            recoilIgnoreMs: gestureTracker.recoilIgnoreMs
+        )
+        gestureImuActive = true
+        if ble.isHoldImuArmed(for: peripheralID) {
+            gestureUsesHoldImu = true
+        } else {
+            gestureUsesHoldImu = false
+            ble.startImu(includeGyro: true, rateHz: 50, leaseMs: 5000, to: peripheralID)
+            gestureRenewTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                guard let self, self.gestureImuActive, let id = self.gesturePeripheralID else { return }
+                self.ble.renewImu(for: id)
+            }
+        }
+    }
+
+    private func stopGestureImuOnly() {
+        gestureRenewTimer?.invalidate()
+        gestureRenewTimer = nil
+        let usesHoldImu = gestureUsesHoldImu
+        gestureUsesHoldImu = false
+        if gestureImuActive, let id = gesturePeripheralID {
+            gestureImuActive = false
+            if !usesHoldImu {
+                ble.stopImu(for: id)
+            }
+        }
+    }
+
+    private func lockGestureForSpeech(reason: String, rms: Double? = nil) {
+        guard gesturePeripheralID != nil,
+              gestureTracker.phase == .armed,
+              !gestureTracker.speechLocked else {
+            return
+        }
+        gestureTracker.lockSpeech()
+        var detail: [String: Any] = ["reason": reason]
+        if let rms {
+            detail["rms"] = Int(rms.rounded())
+        }
+        gestureDebugLogger.logEvent("speech_locked", detail: detail)
+        statusController.updateListeningGesturePull(offset: .zero, progress: 0, deviceID: activeDeviceID)
+        stopGestureImuOnly()
+    }
+
+    private func finishGestureMonitoringForVoice(outcome: String) {
+        guard gesturePeripheralID != nil else { return }
+        stopGestureImuOnly()
+        gestureDebugLogger.endSession(outcome: outcome, action: nil, partialCharCount: gesturePartialCharCount)
+        gesturePeripheralID = nil
+        pendingSelectionHaptic = nil
+        gestureTracker.reset()
+    }
+
+    private func abortGestureMonitoring(outcome: String) {
+        guard gesturePeripheralID != nil || radialGestureMenu.isVisible else { return }
+        let id = gesturePeripheralID
+        stopGestureImuOnly()
+        radialGestureMenu.hideImmediately()
+        gestureDebugLogger.endSession(outcome: outcome, action: nil, partialCharCount: gesturePartialCharCount)
+        gesturePeripheralID = nil
+        pendingSelectionHaptic = nil
+        gestureTracker.reset()
+        if let id, !mainInputState.isBusy {
+            sendDisplayState("ready", to: id)
+        }
+    }
+
+    private func handleGestureImuFrame(
+        _ frame: ImuStreamFrame,
+        peripheralID: UUID,
+        accelScale: Double,
+        gyroScale: Double
+    ) {
+        let ax = Double(frame.samples[0]) / accelScale
+        let ay = Double(frame.samples[1]) / accelScale
+        let az = Double(frame.samples[2]) / accelScale
+        let gx = Double(frame.samples[3]) / gyroScale
+        let gy = Double(frame.samples[4]) / gyroScale
+        let gz = Double(frame.samples[5]) / gyroScale
+
+        guard let update = gestureTracker.pushSample(
+            ax: ax, ay: ay, az: az,
+            gx: gx, gy: gy, gz: gz,
+            deviceMs: frame.timestampMs
+        ) else { return }
+
+        gestureDebugLogger.logImu(
+            deviceMs: frame.timestampMs,
+            ax: ax, ay: ay, az: az,
+            gx: gx, gy: gy, gz: gz,
+            update: update
+        )
+
+        if update.phase == .armed {
+            statusController.updateListeningGesturePull(
+                offset: update.pointerNormalized,
+                progress: CGFloat(update.pullProgress),
+                deviceID: deviceID(for: peripheralID)
+            )
+        } else if update.enteredRadial {
+            gestureDebugLogger.logEvent("entered_radial", detail: [
+                "sel": update.selectedIndex ?? -1,
+                "action": update.selectedAction?.rawValue ?? "cancel",
+                "trigger": update.triggerReason ?? "unknown",
+            ])
+            cancelVoiceForGesture(peripheralID: peripheralID)
+            pendingSelectionHaptic = nil
+            lastGestureHapticUptime = ProcessInfo.processInfo.systemUptime
+            ble.triggerHaptic(intensity: 0.75, durationMs: 16, freqHz: 170, brake: 1, to: peripheralID)
+            let pinState = appSwitcher.frontmostPinState()
+            radialGestureMenu.show(
+                pointerNormalized: update.pointerNormalized,
+                selectedIndex: update.selectedIndex,
+                context: GestureMenuContext(
+                    frontmostAppName: pinState?.appName,
+                    isFrontmostPinned: pinState?.isPinned ?? false
+                )
+            )
+        } else if update.phase == .radial {
+            radialGestureMenu.update(pointerNormalized: update.pointerNormalized, selectedIndex: update.selectedIndex)
+            if update.selectionChanged {
+                gestureDebugLogger.logEvent("selection_changed", detail: [
+                    "sel": update.selectedIndex ?? -1,
+                    "action": update.selectedAction?.rawValue ?? "cancel",
+                ])
+                scheduleCoalescedSelectionHaptic(
+                    peripheralID: peripheralID,
+                    isAction: update.selectedIndex != nil
+                )
+            }
+        }
+    }
+
+    /// Coalesces rapid selection changes arriving inside the same BLE IMU burst and enforces
+    /// a 95 ms cooldown so back-to-back LRA commands never preempt or stall the haptic driver.
+    private func scheduleCoalescedSelectionHaptic(peripheralID: UUID, isAction: Bool) {
+        pendingSelectionHaptic = (peripheralID: peripheralID, isAction: isAction)
+        guard !selectionHapticFlushScheduled else { return }
+        selectionHapticFlushScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.selectionHapticFlushScheduled = false
+            guard let pending = self.pendingSelectionHaptic,
+                  self.gesturePeripheralID == pending.peripheralID,
+                  self.gestureTracker.phase == .radial else {
+                self.pendingSelectionHaptic = nil
+                return
+            }
+            self.pendingSelectionHaptic = nil
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastGestureHapticUptime >= 0.095 else { return }
+            self.lastGestureHapticUptime = now
+            if pending.isAction {
+                self.ble.triggerHaptic(intensity: 0.55, durationMs: 12, freqHz: 170, brake: 1, to: pending.peripheralID)
+            } else {
+                self.ble.triggerHaptic(intensity: 0.40, durationMs: 12, freqHz: 170, brake: 1, to: pending.peripheralID)
+            }
+        }
+    }
+
+    private func cancelVoiceForGesture(peripheralID: UUID) {
+        activeCaptureUtterance.removeValue(forKey: peripheralID)
+        cancelAudioEndTimeout()
+        asr.cancel()
+        debugAudioRecorder.discard()
+        pendingPasteState = .idle
+        finishRecognitionCycle()
+        statusController.hideOverlay(deviceID: deviceID(for: peripheralID))
+        mainInputState = .ready
+    }
+
+    private func completeRadialGestureOnRelease(peripheralID: UUID) -> Bool {
+        guard gesturePeripheralID == peripheralID else { return false }
+        if gestureTracker.phase == .radial {
+            let chosenIndex = gestureTracker.selectedIndex
+            let chosenAction = gestureTracker.selectedAction
+            stopGestureImuOnly()
+            gestureDebugLogger.endSession(
+                outcome: chosenAction != nil ? "gesture_executed" : "gesture_cancelled",
+                action: chosenAction,
+                partialCharCount: gesturePartialCharCount
+            )
+            gesturePeripheralID = nil
+            pendingSelectionHaptic = nil
+            gestureTracker.reset()
+            radialGestureMenu.dismiss(confirming: chosenIndex)
+            sendDisplayState("ready", to: peripheralID)
+            if let chosenAction {
+                executeRadialGestureAction(chosenAction, peripheralID: peripheralID)
+            }
+            return true
+        }
+        finishGestureMonitoringForVoice(
+            outcome: gestureTracker.speechLocked ? "voice_speech_locked" : "voice_normal"
+        )
+        return false
+    }
+
+    private func executeRadialGestureAction(_ action: RadialGestureAction, peripheralID: UUID) {
+        let devID = deviceID(for: peripheralID)
+        switch action {
+        case .switchApp:
+            switchToNextSavedApp(peripheralID: peripheralID)
+        case .toggleTranslate:
+            if let devID { onToggleTranslationMode?(devID) }
+        case .restoreLastInput:
+            if !restoreLastInputConfirmation(peripheralID: peripheralID) {
+                statusController.showBriefNotice("No Previous Input", deviceID: devID)
+            }
+        case .toggleRememberApp:
+            toggleRememberCurrentAppUnconditional(peripheralID: peripheralID)
+        }
+    }
+
+    private func toggleRememberCurrentAppUnconditional(peripheralID: UUID) {
+        let devID = deviceID(for: peripheralID)
+        switch appSwitcher.toggleRememberFrontmost() {
+        case .added(let appName, let capturedField):
+            let notice = capturedField ? "Saved \(appName) Input" : "Saved \(appName)"
+            statusController.showBriefNotice(notice, deviceID: devID)
+        case .removed(let appName):
+            statusController.showBriefNotice("Removed \(appName)", deviceID: devID)
+        case .unavailable:
+            break
+        }
+    }
+
+    private func observeIncomingAudio(oggChunk: Data, opusBytes: Int, peripheralID: UUID) {
+        guard let pcm = try? listeningPCMDecoder?.decode(oggChunk),
+              pcm.count >= 2 else {
+            return
+        }
+        let sampleCount = pcm.count / MemoryLayout<Int16>.size
+        var sumSq = 0.0
+        var peak = 0
+        pcm.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                let s = Int(samples[i])
+                let absS = abs(s)
+                if absS > peak { peak = absS }
+                sumSq += Double(s * s)
+            }
+        }
+        let rms = sqrt(sumSq / Double(max(1, sampleCount)))
+        // Hardware mic power-up produces a ~7000 RMS DC pop on the first 1-3 frames (~180 ms),
+        // and quiet room noise sits around 350-550 RMS. Gate below 620 so silent pauses stay still.
+        let isPowerUpPopWindow = receivedAudioFrames <= 3
+        let level = isPowerUpPopWindow ? 0 : CGFloat(min(1.0, max(0.0, (rms - 620.0) / 2600.0)))
+        statusController.updateListeningAudioLevel(level, deviceID: deviceID(for: peripheralID))
+
+        guard gesturePeripheralID == peripheralID else { return }
+        if !isPowerUpPopWindow {
+            if rms >= 1350.0 {
+                gestureSpeechFrameCount += 1
+            } else if gestureSpeechFrameCount > 0 {
+                gestureSpeechFrameCount -= 1
+            }
+        }
+        gestureDebugLogger.logAudio(
+            opusBytes: opusBytes,
+            rms: rms,
+            peak: peak,
+            speechFrames: gestureSpeechFrameCount
+        )
+        if !isPowerUpPopWindow && gestureSpeechFrameCount >= 3 {
+            lockGestureForSpeech(reason: "audio_rms", rms: rms)
+        }
     }
 
     func handleButton(_ button: ButtonInput, peripheralID: UUID) {
@@ -779,11 +1134,15 @@ final class VoiceStickCoordinator {
             if handleFrontButtonDuringPendingPaste(peripheralID: peripheralID) { return }
             if config.interactionMode == .clickToTalk, activeCaptureUtterance[peripheralID] != nil {
                 handleCaptureStop(peripheralID: peripheralID, reason: "button_toggle", timestampMs: timestampMs)
+            } else if !mainInputState.isBusy {
+                // Start 6-axis IMU immediately on button press before audio START / display RPCs queue up
+                startGestureMonitoring(for: peripheralID)
             }
             if mainInputState.isFinalizing, activePeripheralID == peripheralID {
                 sendDisplayState("thinking", to: peripheralID)
             }
         case ("primary", .up):
+            if completeRadialGestureOnRelease(peripheralID: peripheralID) { return }
             if config.interactionMode == .holdToTalk, activeCaptureUtterance[peripheralID] != nil {
                 handleCaptureStop(peripheralID: peripheralID, reason: "button_up", timestampMs: timestampMs)
             }
@@ -855,6 +1214,10 @@ final class VoiceStickCoordinator {
     }
 
     private func performSecondarySingleClick(peripheralID: UUID) {
+        if gesturePeripheralID == peripheralID && gestureTracker.phase == .radial {
+            abortGestureMonitoring(outcome: "secondary_cancel")
+            return
+        }
         if let cycle = activeSubtitleCycle(peripheralID: peripheralID) {
             cancelSubtitleCycle(cycle, reason: "secondary_cancel")
             return
@@ -907,7 +1270,9 @@ final class VoiceStickCoordinator {
         pendingPasteState = .idle
         isShowingASRError = false
         oggMuxer.reset()
+        listeningPCMDecoder = try? OpusPCMDecoder()
         debugAudioRecorder.start(deviceID: recordingDeviceID, sessionID: sessionID)
+        startGestureMonitoring(for: peripheralID)
         statusController.showListening(deviceID: recordingDeviceID)
         sendUIStateForActiveDevice("recording")
     }
@@ -922,13 +1287,19 @@ final class VoiceStickCoordinator {
         else {
             return
         }
+        if gesturePeripheralID == peripheralID && gestureTracker.phase == .armed {
+            finishGestureMonitoringForVoice(
+                outcome: gestureTracker.speechLocked ? "voice_speech_locked" : "voice_normal"
+            )
+        }
         captureClock?.stop(at: timestampMs)
+        statusController.updateListeningAudioLevel(0, deviceID: deviceID(for: peripheralID))
         beginWaitingForAudioEnd(reason: reason)
     }
 
     func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
         if frame.isStart {
-            guard pendingPasteState.isIdle else { return }
+            guard pendingPasteState.isIdle, gestureTracker.phase != .radial else { return }
             let utteranceID = nextUtteranceID
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }
@@ -963,6 +1334,7 @@ final class VoiceStickCoordinator {
         guard !frame.payload.isEmpty else { return }
         receivedAudioFrames += 1
         let oggChunk = oggMuxer.append(opusPayload: frame.payload, isLast: frame.isEnd)
+        observeIncomingAudio(oggChunk: oggChunk, opusBytes: frame.payload.count, peripheralID: peripheralID)
         debugAudioRecorder.append(oggChunk)
         sendOrBufferOggChunk(
             oggChunk,
@@ -1847,6 +2219,7 @@ final class VoiceStickCoordinator {
 
     private func cancelRecognitionInProgress() {
         let peripheralID = activePeripheralID
+        abortGestureMonitoring(outcome: "voice_cancelled")
         stopShakeConfirmation()
         cancelAudioEndTimeout()
         asr.cancel()
@@ -1898,6 +2271,7 @@ final class VoiceStickCoordinator {
         sentFinalAudioChunk = false
         pastedFinalText = false
         bufferedOggChunks.removeAll(keepingCapacity: true)
+        listeningPCMDecoder = nil
         countdownPasteTarget = nil
     }
 

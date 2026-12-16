@@ -82,6 +82,8 @@ final class StatusController {
     var onRestoreLastInput: (() -> Bool)?
     var onSetInteractionMode: ((InteractionMode) -> Void)?
     var onSetSecondaryIdleAction: ((SecondaryIdleAction) -> Void)?
+    var onSetVoiceGestureMenu: ((Bool) -> Void)?
+    var onSetGestureDebugLog: ((Bool) -> Void)?
     var onRemoveSavedApp: ((String) -> Void)?
     var onClearSavedApps: (() -> Void)?
     var onSetAutoEnter: ((Bool) -> Void)?
@@ -111,6 +113,8 @@ final class StatusController {
     private var firmwareInfoByDeviceID: [String: DeviceFirmwareInfo] = [:]
     private var interactionMode: InteractionMode
     private var secondaryIdleAction: SecondaryIdleAction
+    private var voiceGestureMenu: Bool
+    private var gestureDebugLog: Bool
     private var savedAppTargets: [SavedInputTarget]
     private var autoEnter: Bool
     private var deviceScreenOffIDs: Set<String>
@@ -122,6 +126,8 @@ final class StatusController {
          deviceOverlayPositions: [String: OverlayPosition] = [:],
          interactionMode: InteractionMode = .holdToTalk,
          secondaryIdleAction: SecondaryIdleAction = .restoreLastInput,
+         voiceGestureMenu: Bool = true,
+         gestureDebugLog: Bool = false,
          savedAppTargets: [SavedInputTarget] = [],
          autoEnter: Bool = true,
          deviceScreenOffIDs: Set<String> = [],
@@ -132,6 +138,8 @@ final class StatusController {
         self.deviceOverlayPositions = deviceOverlayPositions
         self.interactionMode = interactionMode
         self.secondaryIdleAction = secondaryIdleAction
+        self.voiceGestureMenu = voiceGestureMenu
+        self.gestureDebugLog = gestureDebugLog
         self.savedAppTargets = savedAppTargets
         self.autoEnter = autoEnter
         self.deviceScreenOffIDs = deviceScreenOffIDs
@@ -201,6 +209,13 @@ final class StatusController {
     func setSecondaryIdleAction(_ action: SecondaryIdleAction) {
         guard secondaryIdleAction != action else { return }
         secondaryIdleAction = action
+        rebuildMenu()
+    }
+
+    func setGestureOptions(enabled: Bool, debugLog: Bool) {
+        guard voiceGestureMenu != enabled || gestureDebugLog != debugLog else { return }
+        voiceGestureMenu = enabled
+        gestureDebugLog = debugLog
         rebuildMenu()
     }
 
@@ -347,7 +362,45 @@ final class StatusController {
         menu.addItem(interactionItem)
 
         addSecondaryButtonItems()
+        addGestureMenuItems()
         menu.addItem(NSMenuItem.separator())
+    }
+
+    private func addGestureMenuItems() {
+        let gestureItem = makeMenuItem(
+            title: "Voice Gesture Menu",
+            symbolName: "circle.hexagongrid",
+            action: nil
+        )
+        let submenu = NSMenu()
+
+        let enableItem = NSMenuItem(
+            title: "Enable Gesture Menu (Shake Left/Right)",
+            action: #selector(toggleVoiceGestureMenu),
+            keyEquivalent: ""
+        )
+        enableItem.target = self
+        enableItem.state = voiceGestureMenu ? .on : .off
+        submenu.addItem(enableItem)
+
+        let debugItem = NSMenuItem(
+            title: "Record Debug Logs (IMU + Audio)",
+            action: #selector(toggleGestureDebugLog),
+            keyEquivalent: ""
+        )
+        debugItem.target = self
+        debugItem.state = gestureDebugLog ? .on : .off
+        submenu.addItem(debugItem)
+
+        submenu.addItem(NSMenuItem.separator())
+        submenu.addItem(makeMenuItem(
+            title: "Open Gesture Logs...",
+            symbolName: "folder",
+            action: #selector(openGestureLogs)
+        ))
+
+        gestureItem.submenu = submenu
+        menu.addItem(gestureItem)
     }
 
     private func addSecondaryButtonItems() {
@@ -643,6 +696,14 @@ final class StatusController {
         markOverlayVisible(for: deviceID)
         applyOverlayStyle(for: deviceID, overlay: overlay)
         overlay.showListening(text: text, outputMode: outputMode(for: deviceID))
+    }
+
+    func updateListeningAudioLevel(_ level: CGFloat, deviceID: String? = nil) {
+        overlays[overlayKey(for: deviceID)]?.updateListeningAudioLevel(level)
+    }
+
+    func updateListeningGesturePull(offset: CGPoint, progress: CGFloat, deviceID: String? = nil) {
+        overlays[overlayKey(for: deviceID)]?.updateGesturePull(offset: offset, progress: progress)
     }
 
     func showOutputModeChange(deviceID: String) {
@@ -979,6 +1040,22 @@ final class StatusController {
 
     @objc private func clearSavedApps() {
         onClearSavedApps?()
+    }
+
+    @objc private func toggleVoiceGestureMenu() {
+        voiceGestureMenu.toggle()
+        rebuildMenu()
+        onSetVoiceGestureMenu?(voiceGestureMenu)
+    }
+
+    @objc private func toggleGestureDebugLog() {
+        gestureDebugLog.toggle()
+        rebuildMenu()
+        onSetGestureDebugLog?(gestureDebugLog)
+    }
+
+    @objc private func openGestureLogs() {
+        GestureDebugLogger.openLogsDirectory()
     }
 
     @objc private func toggleAutoEnter() {

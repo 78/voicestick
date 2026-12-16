@@ -99,10 +99,19 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
         var audioInput: AudioInputStream?
 
+        enum PendingImuRequest {
+            case stop
+            case immediate(includeGyro: Bool, rateHz: Int, leaseMs: Int, completion: ((Bool) -> Void)?)
+            case buttonHold(button: String, includeGyro: Bool, rateHz: Int, completion: ((Bool) -> Void)?)
+        }
+
         var imuStreamID: UInt16?
         var imuIncludeGyro = false
         var imuRateHz = 0
+        var imuIsButtonHold = false
+        var imuHoldButton = ""
         var imuInFlight = false
+        var pendingImuRequest: PendingImuRequest?
 
         var outputQueue = OutputRequestQueue<OutputRequest>()
         var windowRequest = 0
@@ -123,6 +132,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 pending.completion(.failure(RpcError(code: "disconnected", message: "device disconnected")))
             }
             pendingRPCs.removeAll()
+            imuInFlight = false
+            pendingImuRequest = nil
         }
     }
 
@@ -491,6 +502,115 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         sessions[peripheralID]?.audioInput?.set(nil)
     }
 
+    func supportsButtonHoldImu(for peripheralID: UUID) -> Bool {
+        sessions[peripheralID]?.info?.streams?.imu?.supportsButtonHold == true
+    }
+
+    func isHoldImuArmed(for peripheralID: UUID) -> Bool {
+        guard let session = sessions[peripheralID] else { return false }
+        return session.imuStreamID != nil && session.imuIsButtonHold
+    }
+
+    private func drainPendingImuRequest(for peripheralID: UUID) {
+        guard let session = sessions[peripheralID], !session.imuInFlight,
+              let next = session.pendingImuRequest else { return }
+        session.pendingImuRequest = nil
+        switch next {
+        case .stop:
+            stopImu(for: peripheralID)
+        case .immediate(let includeGyro, let rateHz, let leaseMs, let completion):
+            startImu(includeGyro: includeGyro, rateHz: rateHz, leaseMs: leaseMs, to: peripheralID, completion: completion)
+        case .buttonHold(let button, let includeGyro, let rateHz, let completion):
+            startHoldImu(button: button, includeGyro: includeGyro, rateHz: rateHz, to: peripheralID, completion: completion)
+        }
+    }
+
+    func startHoldImu(
+        button: String = "primary",
+        includeGyro: Bool = true,
+        rateHz: Int = 50,
+        to peripheralID: UUID,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard let session = sessions[peripheralID], session.initialized,
+              let imuCaps = session.info?.streams?.imu,
+              imuCaps.supportsButtonHold,
+              imuCaps.hasAccel, !includeGyro || imuCaps.hasGyro else {
+            completion?(false)
+            return
+        }
+        let actualRate = imuCaps.ratesHz.contains(rateHz) ? rateHz : (imuCaps.ratesHz.max() ?? 50)
+        if !session.imuInFlight &&
+            session.imuStreamID != nil && session.imuIsButtonHold &&
+            session.imuHoldButton == button &&
+            session.imuIncludeGyro == includeGyro &&
+            session.imuRateHz == actualRate {
+            session.pendingImuRequest = nil
+            completion?(true)
+            return
+        }
+        if session.imuInFlight {
+            session.pendingImuRequest = .buttonHold(
+                button: button,
+                includeGyro: includeGyro,
+                rateHz: rateHz,
+                completion: completion
+            )
+            return
+        }
+        if let existing = session.imuStreamID {
+            session.imuInFlight = true
+            session.imuStreamID = nil
+            session.imuIncludeGyro = false
+            session.imuRateHz = 0
+            session.imuIsButtonHold = false
+            session.imuHoldButton = ""
+            session.pendingImuRequest = .buttonHold(
+                button: button,
+                includeGyro: includeGyro,
+                rateHz: rateHz,
+                completion: completion
+            )
+            sendRPC(method: "stream.stop", params: ["stream_id": Int(existing)], to: peripheralID) { [weak self] _ in
+                guard let self, let session = self.sessions[peripheralID] else { return }
+                session.imuInFlight = false
+                self.drainPendingImuRequest(for: peripheralID)
+            }
+            return
+        }
+
+        session.imuInFlight = true
+        let channels = includeGyro ? ["accel", "gyro"] : ["accel"]
+        let params: [String: Any] = [
+            "kind": "imu",
+            "format": ["channels": channels, "rate_hz": actualRate],
+            "trigger": ["mode": "button_hold", "button": button],
+            "reuse_matching": true
+        ]
+        sendRPC(method: "stream.start", params: params, to: peripheralID) { [weak self] result in
+            guard let self, let session = self.sessions[peripheralID] else { completion?(false); return }
+            session.imuInFlight = false
+            switch result {
+            case .success(let (dict, _)):
+                if let sid = dict["stream_id"] as? Int, sid > 0, sid <= Int(UInt16.max) {
+                    session.imuStreamID = UInt16(sid)
+                    session.imuIncludeGyro = includeGyro
+                    session.imuRateHz = actualRate
+                    session.imuIsButtonHold = true
+                    session.imuHoldButton = button
+                    NSLog("BLE armed button_hold IMU sid=\(sid) rate=\(actualRate)Hz dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
+                    completion?(true)
+                } else {
+                    completion?(false)
+                }
+            case .failure(let error):
+                NSLog("BLE startHoldImu failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown"): \(error.localizedDescription)")
+                completion?(false)
+            }
+            self.drainPendingImuRequest(for: peripheralID)
+        }
+    }
+
     func startImu(
         includeGyro: Bool,
         rateHz: Int,
@@ -504,27 +624,45 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             completion?(false)
             return
         }
-        if session.imuStreamID != nil && session.imuIncludeGyro == includeGyro && session.imuRateHz == rateHz {
+        let actualRate = imuCaps.ratesHz.contains(rateHz) ? rateHz : (imuCaps.ratesHz.max() ?? 50)
+        if !session.imuInFlight &&
+            session.imuStreamID != nil && !session.imuIsButtonHold &&
+            session.imuIncludeGyro == includeGyro && session.imuRateHz == actualRate {
+            session.pendingImuRequest = nil
             renewImu(for: peripheralID)
             completion?(true)
             return
         }
         if session.imuInFlight {
-            completion?(false)
+            session.pendingImuRequest = .immediate(
+                includeGyro: includeGyro,
+                rateHz: rateHz,
+                leaseMs: leaseMs,
+                completion: completion
+            )
             return
         }
         if let existing = session.imuStreamID {
             session.imuInFlight = true
             session.imuStreamID = nil
+            session.imuIncludeGyro = false
+            session.imuRateHz = 0
+            session.imuIsButtonHold = false
+            session.imuHoldButton = ""
+            session.pendingImuRequest = .immediate(
+                includeGyro: includeGyro,
+                rateHz: rateHz,
+                leaseMs: leaseMs,
+                completion: completion
+            )
             sendRPC(method: "stream.stop", params: ["stream_id": Int(existing)], to: peripheralID) { [weak self] _ in
-                guard let self, let session = self.sessions[peripheralID] else { completion?(false); return }
+                guard let self, let session = self.sessions[peripheralID] else { return }
                 session.imuInFlight = false
-                self.startImu(includeGyro: includeGyro, rateHz: rateHz, leaseMs: leaseMs, to: peripheralID, completion: completion)
+                self.drainPendingImuRequest(for: peripheralID)
             }
             return
         }
 
-        let actualRate = imuCaps.ratesHz.contains(rateHz) ? rateHz : (imuCaps.ratesHz.max() ?? 50)
         session.imuInFlight = true
         let channels = includeGyro ? ["accel", "gyro"] : ["accel"]
         let params: [String: Any] = [
@@ -541,28 +679,48 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     session.imuStreamID = UInt16(sid)
                     session.imuIncludeGyro = includeGyro
                     session.imuRateHz = actualRate
+                    session.imuIsButtonHold = false
+                    session.imuHoldButton = ""
                     completion?(true)
-                    return
+                } else {
+                    completion?(false)
                 }
-                completion?(false)
             case .failure(let error):
                 NSLog("BLE startImu failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown"): \(error.localizedDescription)")
                 completion?(false)
             }
+            self.drainPendingImuRequest(for: peripheralID)
         }
     }
 
     func renewImu(for peripheralID: UUID) {
-        guard let sid = sessions[peripheralID]?.imuStreamID else { return }
+        guard let session = sessions[peripheralID],
+              let sid = session.imuStreamID,
+              !session.imuIsButtonHold else { return }
         sendNotification(method: "stream.renew", params: ["stream_id": Int(sid)], to: peripheralID)
     }
 
     func stopImu(for peripheralID: UUID) {
-        guard let session = sessions[peripheralID], let sid = session.imuStreamID else { return }
+        guard let session = sessions[peripheralID] else { return }
+        if session.imuInFlight {
+            session.pendingImuRequest = .stop
+            return
+        }
+        guard let sid = session.imuStreamID else {
+            session.pendingImuRequest = nil
+            return
+        }
+        session.imuInFlight = true
         session.imuStreamID = nil
         session.imuIncludeGyro = false
         session.imuRateHz = 0
-        sendRPC(method: "stream.stop", params: ["stream_id": Int(sid)], to: peripheralID)
+        session.imuIsButtonHold = false
+        session.imuHoldButton = ""
+        sendRPC(method: "stream.stop", params: ["stream_id": Int(sid)], to: peripheralID) { [weak self] _ in
+            guard let self, let session = self.sessions[peripheralID] else { return }
+            session.imuInFlight = false
+            self.drainPendingImuRequest(for: peripheralID)
+        }
     }
 
     // MARK: - Firmware OTA
@@ -967,6 +1125,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 session.imuStreamID = nil
                 session.imuIncludeGyro = false
                 session.imuRateHz = 0
+                session.imuIsButtonHold = false
+                session.imuHoldButton = ""
             }
             onStreamClosed?(peripheralID, streamID, reason)
         case .unknownEvent:

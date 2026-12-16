@@ -88,10 +88,12 @@ struct ImuCapabilities: Decodable, Equatable {
     let accelLsbPerG: Double
     let gyroLsbPerDps: Double?
     let maxLeaseMs: Int
+    let triggers: [String]?
 
     var hasAccel: Bool { channels.contains("accel") }
     var hasGyro: Bool { channels.contains("gyro") && gyroLsbPerDps != nil }
     var usesStandardCoordinateFrame: Bool { coordinateFrame == Self.standardCoordinateFrame }
+    var supportsButtonHold: Bool { triggers?.contains("button_hold") == true }
     var supportsMotionGame: Bool { hasAccel && hasGyro && ratesHz.contains(100) }
     var supportsSwingProbe: Bool { hasAccel && hasGyro && (ratesHz.contains(50) || ratesHz.contains(100)) }
 
@@ -102,6 +104,7 @@ struct ImuCapabilities: Decodable, Equatable {
         case accelLsbPerG = "accel_lsb_per_g"
         case gyroLsbPerDps = "gyro_lsb_per_dps"
         case maxLeaseMs = "max_lease_ms"
+        case triggers
     }
 }
 

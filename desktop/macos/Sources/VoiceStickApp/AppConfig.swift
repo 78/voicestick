@@ -201,6 +201,8 @@ struct AppConfig {
     var deviceOutputProfiles: [String: OutputProfile]
     var deviceScreenOffIDs: Set<String>
     var autoEnter: Bool
+    var voiceGestureMenu: Bool
+    var gestureDebugLog: Bool
     var debugAudioCache: Bool
     var debugAudioDirectory: URL
 
@@ -284,6 +286,8 @@ struct AppConfig {
             deviceOutputProfiles: [:],
             deviceScreenOffIDs: [],
             autoEnter: true,
+            voiceGestureMenu: true,
+            gestureDebugLog: false,
             debugAudioCache: false,
             debugAudioDirectory: defaultDebugAudioDirectory
         )
@@ -336,6 +340,8 @@ struct AppConfig {
             ),
             deviceScreenOffIDs: Set(deviceIDList(file.device_screen_off ?? "")),
             autoEnter: file.auto_enter ?? defaults.autoEnter,
+            voiceGestureMenu: file.voice_gesture_menu ?? defaults.voiceGestureMenu,
+            gestureDebugLog: file.gesture_debug_log ?? defaults.gestureDebugLog,
             debugAudioCache: file.debug_audio_cache ?? defaults.debugAudioCache,
             debugAudioDirectory: directoryValue(file.debug_audio_dir, default: defaults.debugAudioDirectory)
         )
@@ -364,6 +370,8 @@ struct AppConfig {
         device_overlay_positions = "\(deviceOverlayPositionText.tomlEscaped)"
         device_screen_off = "\(deviceScreenOffIDs.sorted().joined(separator: ",").tomlEscaped)"
         auto_enter = \(autoEnter.tomlValue)
+        voice_gesture_menu = \(voiceGestureMenu.tomlValue)
+        gesture_debug_log = \(gestureDebugLog.tomlValue)
         debug_audio_cache = \(debugAudioCache.tomlValue)
         debug_audio_dir = "\(debugAudioDirectory.path.tomlEscaped)"
 
@@ -415,6 +423,8 @@ struct AppConfig {
             deviceOutputProfiles: [:],
             deviceScreenOffIDs: Set(deviceIDList(values["device_screen_off"] ?? "")),
             autoEnter: boolValue(values["auto_enter"], default: defaults.autoEnter),
+            voiceGestureMenu: boolValue(values["voice_gesture_menu"], default: defaults.voiceGestureMenu),
+            gestureDebugLog: boolValue(values["gesture_debug_log"], default: defaults.gestureDebugLog),
             debugAudioCache: boolValue(values["debug_audio_cache"], default: defaults.debugAudioCache),
             debugAudioDirectory: directoryValue(values["debug_audio_dir"], default: defaults.debugAudioDirectory)
         )
@@ -657,6 +667,8 @@ private struct ConfigFile: Decodable {
     var device_overlay_positions: String?
     var device_screen_off: String?
     var auto_enter: Bool?
+    var voice_gesture_menu: Bool?
+    var gesture_debug_log: Bool?
     var debug_audio_cache: Bool?
     var debug_audio_dir: String?
     var output: OutputConfigFile?

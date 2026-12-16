@@ -51,16 +51,18 @@ final class MotionWebBridgeTests: XCTestCase {
 
     func testImuCoordinateFrameNormalizationAndCapabilityParsing() throws {
         let standardJSON = """
-        {"channels":["accel","gyro"],"coordinate_frame":"right_up_front","rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}
+        {"channels":["accel","gyro"],"coordinate_frame":"right_up_front","rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000,"triggers":["immediate","button_hold"]}
         """.data(using: .utf8)!
         let standardCaps = try JSONDecoder().decode(ImuCapabilities.self, from: standardJSON)
         XCTAssertTrue(standardCaps.usesStandardCoordinateFrame)
+        XCTAssertTrue(standardCaps.supportsButtonHold)
 
         let legacyJSON = """
         {"channels":["accel","gyro"],"rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}
         """.data(using: .utf8)!
         let legacyCaps = try JSONDecoder().decode(ImuCapabilities.self, from: legacyJSON)
         XCTAssertFalse(legacyCaps.usesStandardCoordinateFrame)
+        XCTAssertFalse(legacyCaps.supportsButtonHold)
 
         let raw = ImuStreamFrame(
             streamID: 7,

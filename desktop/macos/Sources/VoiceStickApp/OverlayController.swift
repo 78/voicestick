@@ -10,6 +10,9 @@ final class OverlayController {
     private let surface = NSView()
     private let container = NSView()
     private let indicator = RecognitionIndicatorView()
+    private let centeredWave = CenteredWaveformView()
+    private var centeredWaveCenterXConstraint: NSLayoutConstraint?
+    private var centeredWaveCenterYConstraint: NSLayoutConstraint?
     private let textLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
     private let deviceStatusLabel = NSTextField(labelWithString: "")
@@ -138,13 +141,20 @@ final class OverlayController {
         window.initialFirstResponder = draftEditor
 
         indicator.translatesAutoresizingMaskIntoConstraints = false
+        centeredWave.translatesAutoresizingMaskIntoConstraints = false
+        centeredWave.isHidden = true
         container.addSubview(indicator)
+        container.addSubview(centeredWave)
         container.addSubview(textLabel)
         container.addSubview(hintLabel)
         container.addSubview(draftScroll)
 
         let textCenterYConstraint = textLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
         self.textCenterYConstraint = textCenterYConstraint
+        let waveCenterX = centeredWave.centerXAnchor.constraint(equalTo: container.centerXAnchor)
+        let waveCenterY = centeredWave.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        self.centeredWaveCenterXConstraint = waveCenterX
+        self.centeredWaveCenterYConstraint = waveCenterY
 
         let outputModeAfterBattery = outputModeLabel.leadingAnchor.constraint(
             greaterThanOrEqualTo: batteryIndicator.trailingAnchor,
@@ -171,6 +181,10 @@ final class OverlayController {
             indicator.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             indicator.widthAnchor.constraint(equalToConstant: indicatorWidth),
             indicator.heightAnchor.constraint(equalToConstant: indicatorWidth),
+            waveCenterX,
+            waveCenterY,
+            centeredWave.widthAnchor.constraint(equalToConstant: 184),
+            centeredWave.heightAnchor.constraint(equalToConstant: 46),
             textLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: textLeadingInset),
             textLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalPadding),
             textCenterYConstraint,
@@ -215,7 +229,31 @@ final class OverlayController {
     }
 
     func showListening(text: String, outputMode: (text: String, accessibilityLabel: String)?) {
-        show(mode: .listening, text: text.isEmpty ? "Listening..." : text, outputMode: outputMode, autoHideAfter: nil)
+        let isCenteredWaveOnly = text.isEmpty
+        show(
+            mode: .listening,
+            text: text,
+            outputMode: outputMode,
+            centeredWaveOnly: isCenteredWaveOnly,
+            autoHideAfter: nil
+        )
+    }
+
+    func updateListeningAudioLevel(_ normalizedLevel: CGFloat) {
+        if !centeredWave.isHidden {
+            centeredWave.setAudioLevel(normalizedLevel)
+        } else if !indicator.isHidden {
+            indicator.setAudioLevel(normalizedLevel)
+        }
+    }
+
+    func updateGesturePull(offset: CGPoint, progress: CGFloat) {
+        guard !centeredWave.isHidden else { return }
+        let clampedX = max(-16, min(16, offset.x * 16))
+        let clampedY = max(-10, min(10, offset.y * 10))
+        centeredWaveCenterXConstraint?.constant = clampedX
+        centeredWaveCenterYConstraint?.constant = -clampedY
+        centeredWave.setPullProgress(progress)
     }
 
     func showFinal(text: String, duration: TimeInterval, onHidden: (() -> Void)? = nil) {
@@ -345,6 +383,11 @@ final class OverlayController {
         } completionHandler: {
             guard self.presentationGeneration == hideGeneration else { return }
             self.window.orderOut(nil)
+            self.indicator.stopListeningAnimation()
+            self.centeredWave.setActive(false)
+            self.centeredWave.isHidden = true
+            self.centeredWaveCenterXConstraint?.constant = 0
+            self.centeredWaveCenterYConstraint?.constant = 0
             self.largestVisibleHeight = nil
             self.resetConfirmation()
             self.phase = .preview
@@ -357,6 +400,7 @@ final class OverlayController {
         text: String,
         hint: String = "",
         outputMode: (text: String, accessibilityLabel: String)? = nil,
+        centeredWaveOnly: Bool = false,
         autoHideAfter delay: TimeInterval?,
         onHidden: (() -> Void)? = nil
     ) {
@@ -372,9 +416,23 @@ final class OverlayController {
             } else {
                 self.phase = .preview
             }
+            self.indicator.isHidden = centeredWaveOnly
+            if centeredWaveOnly {
+                self.indicator.stopListeningAnimation()
+            }
+            self.centeredWave.isHidden = !centeredWaveOnly
+            self.centeredWave.setActive(centeredWaveOnly)
+            if !centeredWaveOnly {
+                self.centeredWaveCenterXConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.constant = 0
+                self.centeredWave.setPullProgress(0)
+            }
+            if centeredWaveOnly {
+                self.textLabel.isHidden = true
+            }
             self.applyText(text, shouldWrap: true)
             self.hintLabel.stringValue = hint
-            self.hintLabel.isHidden = hint.isEmpty
+            self.hintLabel.isHidden = centeredWaveOnly || hint.isEmpty
             self.textCenterYConstraint?.constant = hint.isEmpty ? 0 : -10
             self.setOutputMode(outputMode)
             self.reposition(for: text)
@@ -565,7 +623,13 @@ private final class RecognitionIndicatorView: NSView {
     private let barLayers = (0..<3).map { _ in CALayer() }
     private let ringLayer = CAShapeLayer()
     private let xLayers = (0..<2).map { _ in CAShapeLayer() }
-    private var isAnimating = false
+    private var isListeningMode = true
+    private var levelTimer: Timer?
+    private var lastTick: CFTimeInterval = CACurrentMediaTime()
+    private var phase: CGFloat = 0
+    private var targetLevel: CGFloat = 0
+    private var smoothLevel: CGFloat = 0
+    private let restingBarHeights: [CGFloat] = [8, 13, 8]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -575,6 +639,10 @@ private final class RecognitionIndicatorView: NSView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setup()
+    }
+
+    deinit {
+        levelTimer?.invalidate()
     }
 
     override func layout() {
@@ -593,6 +661,23 @@ private final class RecognitionIndicatorView: NSView {
         case .error:
             showErrorCircle()
         }
+    }
+
+    func setAudioLevel(_ level: CGFloat) {
+        guard isListeningMode else { return }
+        let clamped = max(0, min(1, level))
+        targetLevel = clamped
+        if clamped > 0.008 || smoothLevel > 0.008 {
+            ensureLevelTimerRunning()
+        }
+    }
+
+    func stopListeningAnimation() {
+        levelTimer?.invalidate()
+        levelTimer = nil
+        targetLevel = 0
+        smoothLevel = 0
+        applyBarHeights(restingBarHeights)
     }
 
     func pauseCountdown() {
@@ -623,7 +708,6 @@ private final class RecognitionIndicatorView: NSView {
             layer?.addSublayer(bar)
         }
         layoutBars()
-        startAnimating()
     }
 
     private func layoutBars() {
@@ -655,9 +739,21 @@ private final class RecognitionIndicatorView: NSView {
         secondPath.addLine(to: CGPoint(x: xRect.maxX, y: xRect.minY))
         xLayers[1].path = secondPath
 
+        applyBarHeights(currentBarHeights())
+    }
+
+    private func currentBarHeights() -> [CGFloat] {
+        guard smoothLevel > 0.008 else { return restingBarHeights }
+        let s = smoothLevel
+        let h0 = restingBarHeights[0] + s * (6.0 + 4.5 * (0.5 + 0.5 * sin(phase)))
+        let h1 = restingBarHeights[1] + s * (8.0 + 4.5 * (0.5 + 0.5 * sin(phase + 1.4)))
+        let h2 = restingBarHeights[2] + s * (6.0 + 4.5 * (0.5 + 0.5 * sin(phase + 2.8)))
+        return [h0, h1, h2]
+    }
+
+    private func applyBarHeights(_ heights: [CGFloat]) {
         let barWidth: CGFloat = 4
         let spacing: CGFloat = 4
-        let heights: [CGFloat] = [12, 20, 15]
         let totalWidth = CGFloat(barLayers.count) * barWidth + CGFloat(barLayers.count - 1) * spacing
         let startX = bounds.midX - totalWidth / 2
 
@@ -666,41 +762,60 @@ private final class RecognitionIndicatorView: NSView {
         for (index, bar) in barLayers.enumerated() {
             let height = heights[index]
             let x = startX + CGFloat(index) * (barWidth + spacing)
+            bar.opacity = 1
+            bar.transform = CATransform3DIdentity
             bar.frame = CGRect(x: x, y: bounds.midY - height / 2, width: barWidth, height: height)
             bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         }
         CATransaction.commit()
     }
 
+    private func ensureLevelTimerRunning() {
+        guard levelTimer == nil else { return }
+        lastTick = CACurrentMediaTime()
+        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.stepBars()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        levelTimer = t
+    }
+
+    private func stepBars() {
+        let now = CACurrentMediaTime()
+        let dt = min(0.05, CGFloat(now - lastTick))
+        lastTick = now
+
+        let ease: CGFloat = targetLevel > smoothLevel ? 0.36 : 0.16
+        smoothLevel += (targetLevel - smoothLevel) * ease
+        targetLevel *= 0.88
+
+        if smoothLevel < 0.008 && targetLevel < 0.008 {
+            smoothLevel = 0
+            targetLevel = 0
+            applyBarHeights(restingBarHeights)
+            levelTimer?.invalidate()
+            levelTimer = nil
+            return
+        }
+
+        phase += dt * (5.5 + smoothLevel * 5.5)
+        applyBarHeights(currentBarHeights())
+    }
+
     private func showListeningBars() {
+        isListeningMode = true
         ringLayer.removeAnimation(forKey: "countdown")
         ringLayer.isHidden = true
         setXLayersHidden(true)
         for bar in barLayers {
             bar.isHidden = false
         }
-        startAnimating()
-    }
-
-    private func startAnimating() {
-        guard !isAnimating else { return }
-        isAnimating = true
-        for (index, bar) in barLayers.enumerated() {
-            bar.opacity = 1
-            let animation = CABasicAnimation(keyPath: "transform.scale.y")
-            animation.fromValue = 0.45
-            animation.toValue = 1.15
-            animation.duration = 0.52
-            animation.autoreverses = true
-            animation.repeatCount = .infinity
-            animation.beginTime = CACurrentMediaTime() + Double(index) * 0.14
-            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            bar.add(animation, forKey: "listening")
-        }
+        applyBarHeights(currentBarHeights())
     }
 
     private func showRing() {
-        stopAnimating()
+        isListeningMode = false
+        stopListeningAnimation()
         for bar in barLayers {
             bar.isHidden = true
         }
@@ -724,7 +839,8 @@ private final class RecognitionIndicatorView: NSView {
     }
 
     private func showErrorCircle() {
-        stopAnimating()
+        isListeningMode = false
+        stopListeningAnimation()
         for bar in barLayers {
             bar.isHidden = true
         }
@@ -732,15 +848,6 @@ private final class RecognitionIndicatorView: NSView {
         ringLayer.isHidden = false
         ringLayer.strokeEnd = 1
         setXLayersHidden(false)
-    }
-
-    private func stopAnimating() {
-        isAnimating = false
-        for bar in barLayers {
-            bar.removeAnimation(forKey: "listening")
-            bar.opacity = 0.28
-            bar.transform = CATransform3DIdentity
-        }
     }
 
     private func setXLayersHidden(_ isHidden: Bool) {
@@ -878,6 +985,166 @@ final class BatteryIndicatorView: NSView {
             setAccessibilityLabel("Battery \(status.percent) percent, low")
         } else {
             setAccessibilityLabel("Battery \(status.percent) percent")
+        }
+    }
+}
+
+private final class CenteredWaveformView: NSView {
+    private var timer: Timer?
+    private var lastTick: CFTimeInterval = CACurrentMediaTime()
+    private var wavePhase: CGFloat = 0
+    private var targetAudioLevel: CGFloat = 0
+    private var smoothAudioLevel: CGFloat = 0
+    private var pullProgress: CGFloat = 0
+    private var lastDrawnActivity: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    func setActive(_ active: Bool) {
+        if active {
+            if timer == nil {
+                lastTick = CACurrentMediaTime()
+                let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                    self?.step()
+                }
+                RunLoop.main.add(t, forMode: .common)
+                timer = t
+            }
+            needsDisplay = true
+        } else {
+            timer?.invalidate()
+            timer = nil
+            targetAudioLevel = 0
+            smoothAudioLevel = 0
+            pullProgress = 0
+            lastDrawnActivity = 0
+        }
+    }
+
+    func setAudioLevel(_ level: CGFloat) {
+        targetAudioLevel = max(0, min(1, level))
+    }
+
+    func setPullProgress(_ progress: CGFloat) {
+        pullProgress = max(0, min(1, progress))
+    }
+
+    private func step() {
+        let now = CACurrentMediaTime()
+        let dt = min(0.05, CGFloat(now - lastTick))
+        lastTick = now
+
+        let ease: CGFloat = targetAudioLevel > smoothAudioLevel ? 0.36 : 0.16
+        smoothAudioLevel += (targetAudioLevel - smoothAudioLevel) * ease
+        targetAudioLevel *= 0.88
+        if smoothAudioLevel < 0.008 && targetAudioLevel < 0.008 {
+            smoothAudioLevel = 0
+            targetAudioLevel = 0
+        }
+
+        let activity = max(smoothAudioLevel, pullProgress * 0.45)
+        if activity > 0.001 {
+            wavePhase += dt * (2.6 + activity * 4.4)
+            lastDrawnActivity = activity
+            needsDisplay = true
+        } else if lastDrawnActivity > 0 {
+            lastDrawnActivity = 0
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        let w = bounds.width
+        let h = bounds.height
+        let midY = h * 0.5
+        let marginX: CGFloat = 10.0
+        let span = max(1, w - marginX * 2)
+        let activity = max(smoothAudioLevel, pullProgress * 0.45)
+
+        // When silent / thinking, rest as a completely still serene horizontal line.
+        if activity <= 0.001 {
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.54, blue: 0.95, alpha: 0.45).cgColor)
+            ctx.setLineWidth(2.4)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: marginX, y: midY))
+            ctx.addLine(to: CGPoint(x: w - marginX, y: midY))
+            ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
+
+        let ampScale = activity * 1.65
+        let reveal = min(1.0, activity * 3.5)
+
+        struct WaveSpec {
+            let amp: CGFloat
+            let freq: CGFloat
+            let speedMul: CGFloat
+            let phase: CGFloat
+            let width: CGFloat
+            let color: NSColor
+        }
+
+        let accentBoost = pullProgress * 0.45
+        let specs: [WaveSpec] = [
+            WaveSpec(
+                amp: 10.5 * ampScale, freq: 0.055, speedMul: 1.0, phase: 0.0, width: 2.4 + 0.6 * reveal,
+                color: NSColor(
+                    calibratedRed: 0.14 - accentBoost * 0.05,
+                    green: 0.54 + accentBoost * 0.18,
+                    blue: 0.95,
+                    alpha: 0.45 + 0.47 * reveal
+                )
+            ),
+            WaveSpec(
+                amp: 7.5 * ampScale, freq: 0.078, speedMul: 1.28, phase: 1.7, width: 2.2,
+                color: NSColor(calibratedRed: 0.38, green: 0.46, blue: 0.96, alpha: 0.55 * reveal)
+            ),
+            WaveSpec(
+                amp: 5.2 * ampScale, freq: 0.095, speedMul: 0.78, phase: 3.1, width: 1.6,
+                color: NSColor(calibratedRed: 0.16, green: 0.76, blue: 0.85, alpha: 0.42 * reveal)
+            ),
+        ]
+
+        for spec in specs {
+            ctx.saveGState()
+            ctx.setStrokeColor(spec.color.cgColor)
+            ctx.setLineWidth(spec.width)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            var first = true
+            var x = marginX
+            while x <= w - marginX {
+                let norm = (x - marginX) / span
+                let env = sin(norm * .pi)
+                let y = midY + sin(x * spec.freq - wavePhase * spec.speedMul + spec.phase) * spec.amp * env * env
+                if first {
+                    ctx.move(to: CGPoint(x: x, y: y))
+                    first = false
+                } else {
+                    ctx.addLine(to: CGPoint(x: x, y: y))
+                }
+                x += 2.5
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
         }
     }
 }
