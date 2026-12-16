@@ -99,4 +99,96 @@ final class SecondaryButtonClicksTests: XCTestCase {
 
         wait(for: [delayed], timeout: 0.25)
     }
+
+    func testLongPressFiresAndSuppressesSingleClickOnRelease() {
+        let clicks = SecondaryButtonClicks(longPressThresholdMs: 50)
+        let deviceID = UUID()
+        let longPress = expectation(description: "long press fires while held")
+        let single = expectation(description: "single click suppressed after long press")
+        single.isInverted = true
+
+        clicks.press(from: deviceID, at: 100, canDoubleClick: true) {
+            longPress.fulfill()
+        }
+        wait(for: [longPress], timeout: 0.3)
+
+        clicks.release(
+            from: deviceID,
+            at: 200,
+            heldFor: 100,
+            canDoubleClick: { true },
+            onSingleClick: { single.fulfill() },
+            onDoubleClick: { XCTFail("Long press release must not trigger double click") }
+        )
+        wait(for: [single], timeout: 0.25)
+    }
+
+    func testShortPressCancelsLongPressAndFiresSingleClick() {
+        let clicks = SecondaryButtonClicks(longPressThresholdMs: 200)
+        let deviceID = UUID()
+        let longPress = expectation(description: "long press does not fire on short click")
+        longPress.isInverted = true
+        let single = expectation(description: "single click fires")
+
+        clicks.press(from: deviceID, at: 100, canDoubleClick: true) {
+            longPress.fulfill()
+        }
+        clicks.release(
+            from: deviceID,
+            at: 140,
+            heldFor: 40,
+            canDoubleClick: { true },
+            onSingleClick: { single.fulfill() },
+            onDoubleClick: { XCTFail("Single short click must not trigger double click") }
+        )
+        wait(for: [single, longPress], timeout: 0.35)
+    }
+
+    func testSecondaryIdleActionSurvivesSaveAndLoad() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configURL = directory.appendingPathComponent("config.toml")
+
+        var config = AppConfig.defaults
+        XCTAssertEqual(config.secondaryIdleAction, .restoreLastInput)
+        config.secondaryIdleAction = .switchApp
+        try config.save(to: configURL)
+
+        let reloaded = AppConfig.load(from: configURL)
+        XCTAssertEqual(reloaded.secondaryIdleAction, .switchApp)
+    }
+
+    func testAppSwitcherCyclesRunningTargets() {
+        let running = ["com.tencent.xinWeChat", "com.openai.codex", "com.apple.Notes"]
+
+        // From WeChat -> Codex
+        XCTAssertEqual(
+            AppSwitcher.nextBundleID(runningBundleIDs: running, frontmostBundleID: "com.tencent.xinWeChat", lastSwitchedBundleID: nil),
+            "com.openai.codex"
+        )
+        // Wrap around from Notes -> WeChat
+        XCTAssertEqual(
+            AppSwitcher.nextBundleID(runningBundleIDs: running, frontmostBundleID: "com.apple.Notes", lastSwitchedBundleID: nil),
+            "com.tencent.xinWeChat"
+        )
+        // From outside app -> resume last switched if still running
+        XCTAssertEqual(
+            AppSwitcher.nextBundleID(runningBundleIDs: running, frontmostBundleID: "com.google.Chrome", lastSwitchedBundleID: "com.openai.codex"),
+            "com.openai.codex"
+        )
+        // From outside app -> fallback to first running if last switched is no longer running
+        XCTAssertEqual(
+            AppSwitcher.nextBundleID(runningBundleIDs: running, frontmostBundleID: "com.google.Chrome", lastSwitchedBundleID: "com.closed.app"),
+            "com.tencent.xinWeChat"
+        )
+        // Only 1 running and already focused -> nil (no-op)
+        XCTAssertNil(
+            AppSwitcher.nextBundleID(runningBundleIDs: ["com.tencent.xinWeChat"], frontmostBundleID: "com.tencent.xinWeChat", lastSwitchedBundleID: nil)
+        )
+        // Only 1 running and currently in another app -> switch to that 1 app
+        XCTAssertEqual(
+            AppSwitcher.nextBundleID(runningBundleIDs: ["com.tencent.xinWeChat"], frontmostBundleID: "com.google.Chrome", lastSwitchedBundleID: nil),
+            "com.tencent.xinWeChat"
+        )
+    }
 }

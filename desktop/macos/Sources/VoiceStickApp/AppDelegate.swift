@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             deviceThemeColors: config.deviceThemeColors,
             deviceOverlayPositions: config.deviceOverlayPositions,
             interactionMode: config.interactionMode,
+            secondaryIdleAction: config.secondaryIdleAction,
             autoEnter: config.autoEnter,
             deviceScreenOffIDs: config.deviceScreenOffIDs,
             defaultOutputProfile: config.defaultOutputProfile,
@@ -78,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     interactionMode: config.interactionMode,
                     autoEnter: config.autoEnter
                 )
+                self?.statusController?.setSecondaryIdleAction(config.secondaryIdleAction)
                 self?.statusController?.setDeviceScreenOffIDs(config.deviceScreenOffIDs)
                 self?.statusController?.setDefaultOutputProfile(config.defaultOutputProfile)
                 self?.statusController?.setDeviceOutputProfiles(config.deviceOutputProfiles)
@@ -117,6 +119,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusController.onSetInteractionMode = { [weak self] mode in
             self?.updateInputOptions(interactionMode: mode, autoEnter: nil)
+        }
+        statusController.onSetSecondaryIdleAction = { [weak self] action in
+            self?.updateSecondaryIdleAction(action)
+        }
+        statusController.onRemoveSavedApp = { [weak self] bundleID in
+            self?.coordinator?.appSwitcher.removeTarget(bundleIdentifier: bundleID)
+        }
+        statusController.onClearSavedApps = { [weak self] in
+            self?.coordinator?.appSwitcher.clearAllTargets()
         }
         statusController.onSetAutoEnter = { [weak self] autoEnter in
             self?.updateInputOptions(interactionMode: nil, autoEnter: autoEnter)
@@ -175,6 +186,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator?.updateConfig(config)
         } catch {
             statusController?.setStatus("Input save failed")
+        }
+    }
+
+    private func updateSecondaryIdleAction(_ action: SecondaryIdleAction) {
+        var config = self.config
+        config.secondaryIdleAction = action
+        do {
+            try config.save()
+            self.config = config
+            statusController?.setSecondaryIdleAction(action)
+            coordinator?.updateConfig(config)
+        } catch {
+            statusController?.setStatus("Side button save failed")
         }
     }
 

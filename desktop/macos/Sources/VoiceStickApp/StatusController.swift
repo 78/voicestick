@@ -81,6 +81,9 @@ final class StatusController {
     var onSetDeviceOverlayPosition: ((String, OverlayPosition) -> Void)?
     var onRestoreLastInput: (() -> Bool)?
     var onSetInteractionMode: ((InteractionMode) -> Void)?
+    var onSetSecondaryIdleAction: ((SecondaryIdleAction) -> Void)?
+    var onRemoveSavedApp: ((String) -> Void)?
+    var onClearSavedApps: (() -> Void)?
     var onSetAutoEnter: ((Bool) -> Void)?
     var onSetDeviceScreenOff: ((String, Bool) -> Void)?
     var onSetDefaultOutputProfile: ((OutputProfile) -> Void)?
@@ -107,6 +110,8 @@ final class StatusController {
     }
     private var firmwareInfoByDeviceID: [String: DeviceFirmwareInfo] = [:]
     private var interactionMode: InteractionMode
+    private var secondaryIdleAction: SecondaryIdleAction
+    private var savedAppTargets: [SavedInputTarget]
     private var autoEnter: Bool
     private var deviceScreenOffIDs: Set<String>
     private var defaultOutputProfile: OutputProfile
@@ -116,6 +121,8 @@ final class StatusController {
          deviceThemeColors: [String: OverlayThemeColor] = [:],
          deviceOverlayPositions: [String: OverlayPosition] = [:],
          interactionMode: InteractionMode = .holdToTalk,
+         secondaryIdleAction: SecondaryIdleAction = .restoreLastInput,
+         savedAppTargets: [SavedInputTarget] = [],
          autoEnter: Bool = true,
          deviceScreenOffIDs: Set<String> = [],
          defaultOutputProfile: OutputProfile = .default,
@@ -124,6 +131,8 @@ final class StatusController {
         self.deviceThemeColors = deviceThemeColors
         self.deviceOverlayPositions = deviceOverlayPositions
         self.interactionMode = interactionMode
+        self.secondaryIdleAction = secondaryIdleAction
+        self.savedAppTargets = savedAppTargets
         self.autoEnter = autoEnter
         self.deviceScreenOffIDs = deviceScreenOffIDs
         self.defaultOutputProfile = defaultOutputProfile
@@ -186,6 +195,18 @@ final class StatusController {
         guard self.interactionMode != interactionMode || self.autoEnter != autoEnter else { return }
         self.interactionMode = interactionMode
         self.autoEnter = autoEnter
+        rebuildMenu()
+    }
+
+    func setSecondaryIdleAction(_ action: SecondaryIdleAction) {
+        guard secondaryIdleAction != action else { return }
+        secondaryIdleAction = action
+        rebuildMenu()
+    }
+
+    func setSavedAppTargets(_ targets: [SavedInputTarget]) {
+        guard savedAppTargets != targets else { return }
+        savedAppTargets = targets
         rebuildMenu()
     }
 
@@ -324,7 +345,67 @@ final class StatusController {
 
         interactionItem.submenu = interactionSubmenu
         menu.addItem(interactionItem)
+
+        addSecondaryButtonItems()
         menu.addItem(NSMenuItem.separator())
+    }
+
+    private func addSecondaryButtonItems() {
+        let sideButtonItem = makeMenuItem(
+            title: "Side Button (Idle)",
+            symbolName: "rectangle.2.swap",
+            action: nil
+        )
+        let submenu = NSMenu()
+        for action in SecondaryIdleAction.allCases {
+            let item = NSMenuItem(
+                title: action.displayName,
+                action: #selector(selectSecondaryIdleAction),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = action.rawValue
+            item.state = secondaryIdleAction == action ? .on : .off
+            submenu.addItem(item)
+        }
+
+        if secondaryIdleAction == .switchApp || !savedAppTargets.isEmpty {
+            submenu.addItem(NSMenuItem.separator())
+            if savedAppTargets.isEmpty {
+                let hintItem = NSMenuItem(title: "Hold side button in an app to save", action: nil, keyEquivalent: "")
+                hintItem.isEnabled = false
+                submenu.addItem(hintItem)
+            } else {
+                let headerItem = NSMenuItem(
+                    title: "Saved Apps (Click to Remove)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                headerItem.isEnabled = false
+                submenu.addItem(headerItem)
+
+                for target in savedAppTargets {
+                    let suffix = target.field != nil ? " · Input" : ""
+                    let item = makeMenuItem(
+                        title: "\(target.appName)\(suffix)",
+                        symbolName: "xmark.circle",
+                        action: #selector(removeSavedApp)
+                    )
+                    item.representedObject = target.bundleIdentifier
+                    submenu.addItem(item)
+                }
+
+                submenu.addItem(NSMenuItem.separator())
+                submenu.addItem(makeMenuItem(
+                    title: "Clear Saved Apps",
+                    symbolName: "trash",
+                    action: #selector(clearSavedApps)
+                ))
+            }
+        }
+
+        sideButtonItem.submenu = submenu
+        menu.addItem(sideButtonItem)
     }
 
     private func addOutputItems() {
@@ -567,6 +648,10 @@ final class StatusController {
     func showOutputModeChange(deviceID: String) {
         let text = outputMode(for: deviceID)?.accessibilityLabel ?? TextTransform.original.displayName
         NSLog("Output mode for VS-%@: %@", deviceID, text)
+        showBriefNotice(text, deviceID: deviceID)
+    }
+
+    func showBriefNotice(_ text: String, deviceID: String? = nil) {
         let overlay = overlay(for: deviceID)
         markOverlayVisible(for: deviceID)
         applyOverlayStyle(for: deviceID, overlay: overlay)
@@ -875,6 +960,25 @@ final class StatusController {
         interactionMode = mode
         rebuildMenu()
         onSetInteractionMode?(mode)
+    }
+
+    @objc private func selectSecondaryIdleAction(_ sender: NSMenuItem) {
+        guard
+            let rawValue = sender.representedObject as? String,
+            let action = SecondaryIdleAction(rawValue: rawValue)
+        else { return }
+        secondaryIdleAction = action
+        rebuildMenu()
+        onSetSecondaryIdleAction?(action)
+    }
+
+    @objc private func removeSavedApp(_ sender: NSMenuItem) {
+        guard let bundleID = sender.representedObject as? String else { return }
+        onRemoveSavedApp?(bundleID)
+    }
+
+    @objc private func clearSavedApps() {
+        onClearSavedApps?()
     }
 
     @objc private func toggleAutoEnter() {

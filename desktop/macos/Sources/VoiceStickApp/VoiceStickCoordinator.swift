@@ -147,6 +147,7 @@ final class VoiceStickCoordinator {
     private let subtitleController = SubtitleController()
     private let oggMuxer = OggOpusMuxer(sampleRate: 16_000, channels: 1)
     private let inputInjector = InputInjector()
+    let appSwitcher: AppSwitcher
     private let firmwareManifestClient = FirmwareManifestClient()
     private var debugAudioRecorder: DebugAudioRecorder
     private let minimumRecordingDuration: TimeInterval = 0.5
@@ -245,10 +246,12 @@ final class VoiceStickCoordinator {
     init(
         config: AppConfig,
         statusController: StatusController,
+        appSwitcher: AppSwitcher = AppSwitcher(),
         asrFactory: @escaping (AppConfig) -> any ASRClient = VoiceStickCoordinator.makeASRClient
     ) {
         self.config = config
         self.statusController = statusController
+        self.appSwitcher = appSwitcher
         self.pairedDeviceIDs = config.pairedDeviceIDs
         self.ble = BleCentral(pairedDeviceIDs: config.pairedDeviceIDs)
         self.asrFactory = asrFactory
@@ -258,6 +261,10 @@ final class VoiceStickCoordinator {
             enabled: config.debugAudioCache,
             directory: config.debugAudioDirectory
         )
+        self.appSwitcher.onTargetsChanged = { [weak statusController] targets in
+            statusController?.setSavedAppTargets(targets)
+        }
+        statusController.setSavedAppTargets(appSwitcher.savedTargets)
         configureASRCallbacks()
     }
 
@@ -791,10 +798,27 @@ final class VoiceStickCoordinator {
         pendingPasteState.isIdle && !isVoiceBusy() && ble.supportsProtocolV2(peripheralID)
     }
 
+    private func canUseAppSwitcher(_ peripheralID: UUID) -> Bool {
+        config.secondaryIdleAction == .switchApp &&
+            pendingPasteState.isIdle &&
+            !isVoiceBusy() &&
+            activeSessionID == nil &&
+            !isWaitingForFinalText &&
+            pendingTextTransformID == nil &&
+            !subtitleCycles.values.contains(where: { $0.peripheralID == peripheralID })
+    }
+
     private func handleSecondaryButton(_ button: ButtonInput, heldFor: UInt64?, peripheralID: UUID) {
         if button.action == .down {
-            secondaryButtonClicks.press(from: peripheralID, at: button.timestampMs,
-                                        canDoubleClick: canDoubleClick(peripheralID))
+            let longPressAction: (() -> Void)? = canUseAppSwitcher(peripheralID) ? { [weak self] in
+                self?.toggleRememberCurrentApp(peripheralID: peripheralID)
+            } : nil
+            secondaryButtonClicks.press(
+                from: peripheralID,
+                at: button.timestampMs,
+                canDoubleClick: canDoubleClick(peripheralID),
+                onLongPress: longPressAction
+            )
             return
         }
         guard let heldFor, let deviceID = deviceID(for: peripheralID) else { return }
@@ -804,6 +828,30 @@ final class VoiceStickCoordinator {
             onSingleClick: { [weak self] in self?.performSecondarySingleClick(peripheralID: peripheralID) },
             onDoubleClick: { onToggleTranslationMode?(deviceID) }
         )
+    }
+
+    private func toggleRememberCurrentApp(peripheralID: UUID) {
+        guard canUseAppSwitcher(peripheralID) else { return }
+        let deviceID = deviceID(for: peripheralID)
+        switch appSwitcher.toggleRememberFrontmost() {
+        case .added(let appName, let capturedField):
+            let notice = capturedField ? "Saved \(appName) Input" : "Saved \(appName)"
+            statusController.showBriefNotice(notice, deviceID: deviceID)
+        case .removed(let appName):
+            statusController.showBriefNotice("Removed \(appName)", deviceID: deviceID)
+        case .unavailable:
+            break
+        }
+    }
+
+    private func switchToNextSavedApp(peripheralID: UUID) {
+        let deviceID = deviceID(for: peripheralID)
+        switch appSwitcher.switchToNextRunningTarget() {
+        case .switched(let appName):
+            statusController.showBriefNotice("→ \(appName)", deviceID: deviceID)
+        case .alreadyOnlyRunning, .noRunningTargets:
+            break
+        }
     }
 
     private func performSecondarySingleClick(peripheralID: UUID) {
@@ -1767,7 +1815,12 @@ final class VoiceStickCoordinator {
             return
         }
         if pendingPasteState.isIdle {
-            _ = restoreLastInputConfirmation(peripheralID: peripheralID)
+            switch config.secondaryIdleAction {
+            case .restoreLastInput:
+                _ = restoreLastInputConfirmation(peripheralID: peripheralID)
+            case .switchApp:
+                switchToNextSavedApp(peripheralID: peripheralID)
+            }
             return
         }
         guard activePeripheralID == peripheralID else { return }

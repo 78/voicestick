@@ -30,6 +30,20 @@ enum InteractionMode: String {
     }
 }
 
+enum SecondaryIdleAction: String, CaseIterable {
+    case restoreLastInput = "restore_last_input"
+    case switchApp = "switch_app"
+
+    var displayName: String {
+        switch self {
+        case .restoreLastInput:
+            return "Restore Last Input"
+        case .switchApp:
+            return "Switch Apps"
+        }
+    }
+}
+
 enum ConfirmationMode: Int, CaseIterable {
     case immediate = 0
     case oneSecond = 1000
@@ -177,6 +191,7 @@ struct AppConfig {
     var llmAPIKey: String
     var llmModel: String
     var interactionMode: InteractionMode
+    var secondaryIdleAction: SecondaryIdleAction
     var resourceID: String
     var asrHotwords: [String]
     var pairedDeviceIDs: [String]
@@ -259,6 +274,7 @@ struct AppConfig {
             llmAPIKey: "",
             llmModel: "gpt-5.5",
             interactionMode: .holdToTalk,
+            secondaryIdleAction: .restoreLastInput,
             resourceID: supportedResourceIDs[0],
             asrHotwords: [],
             pairedDeviceIDs: [],
@@ -294,6 +310,10 @@ struct AppConfig {
             llmAPIKey: file.llm_api_key ?? defaults.llmAPIKey,
             llmModel: file.llm_model ?? defaults.llmModel,
             interactionMode: interactionModeValue(file.interaction_mode, default: defaults.interactionMode),
+            secondaryIdleAction: secondaryIdleActionValue(
+                file.secondary_idle_action,
+                default: defaults.secondaryIdleAction
+            ),
             resourceID: resourceIDValue(file.resource_id, default: defaults.resourceID),
             asrHotwords: hotwordList(file.asr_hotwords ?? ""),
             pairedDeviceIDs: deviceIDList(file.paired_device_ids ?? ""),
@@ -336,6 +356,7 @@ struct AppConfig {
         llm_api_key = "\(llmAPIKey.tomlEscaped)"
         llm_model = "\(llmModel.tomlEscaped)"
         interaction_mode = "\(interactionMode.rawValue)"
+        secondary_idle_action = "\(secondaryIdleAction.rawValue)"
         resource_id = "\(resourceID.tomlEscaped)"
         asr_hotwords = "\(asrHotwords.joined(separator: ",").tomlEscaped)"
         paired_device_ids = "\(pairedDeviceIDs.joined(separator: ",").tomlEscaped)"
@@ -376,6 +397,10 @@ struct AppConfig {
             llmAPIKey: values["llm_api_key"] ?? defaults.llmAPIKey,
             llmModel: values["llm_model"] ?? defaults.llmModel,
             interactionMode: interactionModeValue(values["interaction_mode"], default: defaults.interactionMode),
+            secondaryIdleAction: secondaryIdleActionValue(
+                values["secondary_idle_action"],
+                default: defaults.secondaryIdleAction
+            ),
             resourceID: resourceIDValue(values["resource_id"], default: defaults.resourceID),
             asrHotwords: hotwordList(values["asr_hotwords"] ?? ""),
             pairedDeviceIDs: deviceIDList(values["paired_device_ids"] ?? ""),
@@ -431,6 +456,14 @@ struct AppConfig {
     private static func interactionModeValue(_ text: String?, default defaultValue: InteractionMode) -> InteractionMode {
         guard let text, let mode = InteractionMode(rawValue: text) else { return defaultValue }
         return mode
+    }
+
+    private static func secondaryIdleActionValue(
+        _ text: String?,
+        default defaultValue: SecondaryIdleAction
+    ) -> SecondaryIdleAction {
+        guard let text, let action = SecondaryIdleAction(rawValue: text) else { return defaultValue }
+        return action
     }
 
     private static func outputTargetValue(_ text: String?, default defaultValue: OutputTarget) -> OutputTarget {
@@ -613,6 +646,7 @@ private struct ConfigFile: Decodable {
     var llm_api_key: String?
     var llm_model: String?
     var interaction_mode: String?
+    var secondary_idle_action: String?
     var output_target: String?
     var text_transform: String?
     var translation_target: String?
