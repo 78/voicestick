@@ -271,7 +271,8 @@ Response (StickS3 example):
         "rates_hz": [50, 100],
         "accel_lsb_per_g": 8192,
         "gyro_lsb_per_dps": 16.384,
-        "max_lease_ms": 5000
+        "max_lease_ms": 5000,
+        "triggers": ["immediate", "button_hold"]
       }
     },
     "display": {
@@ -353,9 +354,9 @@ Opens a data stream and returns a connection-unique `stream_id` (`uint16`, `1..6
   - `reuse_matching` (optional bool, default `false`): Firmware returns the current audio stream ID when the requested format, trigger, local feedback and any lease duration match. A host can retry after a lost reply without restarting capture or resetting sequence numbers. Older firmware may return `busy`.
   - `dtx` (optional bool, default `false`): Reserved for future native Opus/VAD discontinuous transmission.
 
-- **`kind: "imu"`** — Opens an uplink IMU stream (`0x03` frames on `stream_tx`) with a mandatory lease:
+- **`kind: "imu"`** — Opens an uplink IMU stream (`0x03` frames on `stream_tx`):
   ```json
-  // Request (e.g., 100 Hz 6-axis for Tennis, or 50 Hz accel-only for shake confirmation)
+  // Request (immediate leased stream: e.g., 100 Hz 6-axis for Tennis, or 50 Hz accel-only for shake confirmation)
   {
     "id": 5,
     "method": "stream.start",
@@ -368,11 +369,30 @@ Opens a data stream and returns a connection-unique `stream_id` (`uint16`, `1..6
       "lease_ms": 3000
     }
   }
+  // Request (optional button_hold armed stream for zero-latency hold-to-talk gesture detection)
+  {
+    "id": 6,
+    "method": "stream.start",
+    "params": {
+      "kind": "imu",
+      "format": {
+        "channels": ["accel", "gyro"],
+        "rate_hz": 50
+      },
+      "trigger": {
+        "mode": "button_hold",
+        "button": "primary"
+      },
+      "reuse_matching": true
+    }
+  }
   // Response
   {"id": 5, "result": {"stream_id": 3}}
   ```
-  - Only `channels` and `rates_hz` advertised in `device.get_info` are accepted; unsupported requests return `error.code = "unsupported"` or `"invalid_params"`.
-  - If the lease expires without `stream.renew`, firmware stops the sensor automatically and emits `stream.closed` (`reason: "lease_expired"`).
+  - Only `channels`, `rates_hz`, and `triggers` advertised in `device.get_info` are accepted; unsupported requests return `error.code = "unsupported"` or `"invalid_params"`.
+  - When `trigger` is omitted or `trigger.mode == "immediate"`, `lease_ms` is mandatory; if the lease expires without `stream.renew`, firmware stops the sensor automatically and emits `stream.closed` (`reason: "lease_expired"`).
+  - When `trigger.mode == "button_hold"` (requires `"button_hold"` in `streams.imu.triggers`), no lease is required: the sensor remains powered off with zero extra idle current while released, wakes immediately on `trigger.button` down, and powers down immediately on `trigger.button` up. An `immediate` IMU request may supersede an idle armed `button_hold` stream.
+  - `reuse_matching` (optional bool, default `false`): Returns the existing IMU `stream_id` when format and trigger match without restarting the sensor.
 
 - **`kind: "audio_out"` *(reserved for future speaker hardware)*** — Opens a downlink audio stream (`0x02` frames on `stream_rx`) with credit-based flow control:
   ```json

@@ -52,21 +52,66 @@ static bool aw_read(struct rt_i2c_bus_device *bus, uint8_t reg, uint8_t *buf, ui
     return rt_i2c_mem_read(bus, AW86224_I2C_ADDR, reg, 8, buf, len) == (rt_size_t)len;
 }
 
+static void aw86224_stop_and_wait_standby(struct rt_i2c_bus_device *bus)
+{
+    uint8_t glb = 0;
+    board_i2c2_lock();
+    bus = board_i2c2_bus();
+    if (bus)
+    {
+        aw_write_u8(bus, 0x09, 0x02); /* STOP */
+        if (aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0)
+        {
+            board_i2c2_unlock();
+            return;
+        }
+    }
+    board_i2c2_unlock();
+
+    for (int i = 0; i < 10; ++i)
+    {
+        rt_thread_mdelay(2);
+        board_i2c2_lock();
+        bus = board_i2c2_bus();
+        bool standby = !bus || (aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0);
+        if (!standby && i == 4)
+            aw_write_u8(bus, 0x09, 0x02); /* Retry STOP if still busy */
+        board_i2c2_unlock();
+        if (standby)
+            return;
+    }
+}
+
 /* Probe and initialize AW86224AFCR on I2C2 (0x58), including one-time BEMF F0 calibration. */
 static bool aw86224_probe_and_init(void)
 {
+    board_i2c2_lock();
     struct rt_i2c_bus_device *bus = board_i2c2_bus();
     if (!bus)
+    {
+        board_i2c2_unlock();
         return false;
+    }
 
     uint8_t sysst2 = 0, chipid = 0xFF;
     if (!aw_read(bus, 0x04, &sysst2, 1) || !aw_read(bus, 0x64, &chipid, 1))
+    {
+        board_i2c2_unlock();
         return false;
+    }
 
     /* Soft reset all configuration registers to known state. */
     aw_write_u8(bus, 0x00, 0xAA);
+    board_i2c2_unlock();
     rt_thread_mdelay(2);
 
+    board_i2c2_lock();
+    bus = board_i2c2_bus();
+    if (!bus)
+    {
+        board_i2c2_unlock();
+        return false;
+    }
     /* D2S_GAIN = 20 (b110) for 2~30 ohm LRA + GAIN_BYPASS = 1 -> 0x56. */
     aw_write_u8(bus, 0x49, 0x56);
     /* VBAT_MODE = 1 (hardware VBAT compensation) + EN_FIR = 1 -> 0x84. */
@@ -87,17 +132,29 @@ static bool aw86224_probe_and_init(void)
     aw_write_u8(bus, 0x20, 0x06); /* 6 half-cycles */
     aw_write_u8(bus, 0x21, 0x08); /* 8 brake half-cycles */
     aw_write_u8(bus, 0x09, 0x01); /* GO = 1 */
+    board_i2c2_unlock();
 
+    bool cal_stopped = false;
     for (int i = 0; i < 20; ++i)
     {
         rt_thread_mdelay(4);
         uint8_t glb = 0;
-        if (aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0)
+        board_i2c2_lock();
+        bus = board_i2c2_bus();
+        cal_stopped = bus && aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0;
+        board_i2c2_unlock();
+        if (cal_stopped)
             break;
     }
+    if (!cal_stopped)
+        aw86224_stop_and_wait_standby(bus);
 
     uint8_t f0_buf[2] = {0, 0};
-    if (aw_read(bus, 0x25, f0_buf, 2))
+    board_i2c2_lock();
+    bus = board_i2c2_bus();
+    bool f0_ok = bus && aw_read(bus, 0x25, f0_buf, 2);
+    board_i2c2_unlock();
+    if (f0_ok)
     {
         uint32_t raw = ((uint32_t)f0_buf[0] << 8) | f0_buf[1];
         if (raw > 0)
@@ -117,10 +174,6 @@ static bool aw86224_probe_and_init(void)
 static void aw86224_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t duration_ms,
                             uint32_t generation)
 {
-    struct rt_i2c_bus_device *bus = board_i2c2_bus();
-    if (!bus)
-        return;
-
     uint16_t target_f0 = (freq_hz == 170) ? aw_calibrated_f0_hz : freq_hz;
     if (target_f0 < 110)
         target_f0 = 110;
@@ -135,8 +188,8 @@ static void aw86224_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t durati
         drv_w = 16;
 
     uint32_t total_hc = ((uint32_t)duration_ms * target_f0 * 2UL + 500UL) / 1000UL;
-    if (total_hc < 3)
-        total_hc = 3;
+    if (total_hc < 4)
+        total_hc = 4;
     else if (total_hc > 250)
         total_hc = 250;
 
@@ -145,10 +198,19 @@ static void aw86224_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t durati
     if (drv2_lvl < 20)
         drv2_lvl = 20;
     uint8_t drv1_lvl = (duty_pct >= 65) ? 0x7F : (uint8_t)(drv2_lvl + 24 > 0x7F ? 0x7F : drv2_lvl + 24);
-    uint8_t drv1_hc = (total_hc >= 4) ? 2 : 1;
+    uint8_t drv1_hc = 2;
     uint8_t drv2_hc = (uint8_t)(total_hc - drv1_hc);
 
-    aw_write_u8(bus, 0x09, 0x02); /* Stop any previous wave immediately */
+    /* Always bring AW86224 cleanly to STANDBY before reprogramming CONT wave registers. */
+    aw86224_stop_and_wait_standby(NULL);
+
+    board_i2c2_lock();
+    struct rt_i2c_bus_device *bus = board_i2c2_bus();
+    if (!bus)
+    {
+        board_i2c2_unlock();
+        return;
+    }
     aw_write_u8(bus, 0x08, 0x06); /* BRK_EN = 1, PLAY_MODE = CONT (2) */
     aw_write_u8(bus, 0x18, 0xE1); /* EDGE_FRE=14 cosine-smoothed, EN_F0_DET=0 so Auto-Brake runs! */
     aw_write_u8(bus, 0x19, (uint8_t)f_pre);
@@ -161,20 +223,29 @@ static void aw86224_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t durati
     aw_write_u8(bus, 0x20, drv2_hc);
     aw_write_u8(bus, 0x21, 0x08); /* Auto-brake window up to 8 half-cycles (stops automatically at 0 BEMF) */
     aw_write_u8(bus, 0x09, 0x01); /* GO = 1 */
+    board_i2c2_unlock();
 
-    uint32_t wait_ms = duration_ms + 22;
+    bool stopped_cleanly = false;
+    uint32_t wait_ms = duration_ms + 24;
     for (uint32_t ms = 0; ms < wait_ms; ms += 4)
     {
         if (generation && cmd_generation != generation)
-        {
-            aw_write_u8(bus, 0x09, 0x02);
-            return;
-        }
-        rt_thread_mdelay(4);
-        uint8_t glb = 0;
-        if (ms >= duration_ms && aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0)
             break;
+        rt_thread_mdelay(4);
+        if (ms >= duration_ms)
+        {
+            uint8_t glb = 0;
+            board_i2c2_lock();
+            bus = board_i2c2_bus();
+            stopped_cleanly = !bus || (aw_read(bus, 0x3F, &glb, 1) && (glb & 0x0F) == 0);
+            board_i2c2_unlock();
+            if (stopped_cleanly)
+                break;
+        }
     }
+    /* Guarantee AW86224 never remains oscillating on timeout or preemption while LDO3 stays on. */
+    if (!stopped_cleanly)
+        aw86224_stop_and_wait_standby(NULL);
 }
 
 static void haptic_coast(void)

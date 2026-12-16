@@ -8,6 +8,8 @@
 enum { SCL = 41, SDA = 42, ADDRESS = 0x68 };
 static enum board_revision revision;
 static struct rt_i2c_bus_device *bus;
+static struct rt_mutex i2c2_mutex;
+static bool i2c2_mutex_ready;
 static struct bmi2_dev sensor;
 static const uint8_t sensors[] = { BMI2_ACCEL, BMI2_GYRO };
 static bool ready, with_gyro, init_pending, needs_init;
@@ -26,6 +28,18 @@ struct rt_i2c_bus_device *board_i2c2_bus(void)
     HAL_PIN_Set(PAD_PA41, I2C2_SCL, PIN_PULLUP, 1);
     HAL_PIN_Set(PAD_PA42, I2C2_SDA, PIN_PULLUP, 1);
     return bus;
+}
+
+void board_i2c2_lock(void)
+{
+    if (i2c2_mutex_ready)
+        rt_mutex_take(&i2c2_mutex, RT_WAITING_FOREVER);
+}
+
+void board_i2c2_unlock(void)
+{
+    if (i2c2_mutex_ready)
+        rt_mutex_release(&i2c2_mutex);
 }
 
 /* During detection each pin is either grounded or released with a weak pull-up.
@@ -144,6 +158,8 @@ void board_probe(void)
         uint8_t id;
         if (read_reg(0x00, &id, 1, NULL) == 0 && id == BMI270_CHIP_ID)
         {
+            if (!i2c2_mutex_ready && rt_mutex_init(&i2c2_mutex, "vs_i2c2", RT_IPC_FLAG_PRIO) == RT_EOK)
+                i2c2_mutex_ready = true;
             revision = BOARD_A1;
             sensor.intf = BMI2_I2C_INTF;
             sensor.intf_ptr = bus;
@@ -204,10 +220,12 @@ void board_imu_power_down(void)
 {
     if (revision != BOARD_A1)
         return;
+    board_i2c2_lock();
     /* Release the I2C pull-ups before removing the sensor supply. */
     HAL_PIN_Set_Analog(PAD_PA41, 1);
     HAL_PIN_Set_Analog(PAD_PA42, 1);
     needs_init = true;
+    board_i2c2_unlock();
 }
 
 bool board_imu_start(unsigned hz, bool gyro)
@@ -215,8 +233,10 @@ bool board_imu_start(unsigned hz, bool gyro)
     if (!ready)
         return false;
     board_set_imu_power(true);
+    board_i2c2_lock();
     if (needs_init && !configure_imu())
     {
+        board_i2c2_unlock();
         board_set_imu_power(false);
         return false;
     }
@@ -232,8 +252,12 @@ bool board_imu_start(unsigned hz, bool gyro)
     cfg[1].cfg.gyr.odr = hz == 50 ? BMI2_GYR_ODR_50HZ : BMI2_GYR_ODR_100HZ;
     if (bmi270_set_sensor_config(cfg, count, &sensor) == BMI2_OK &&
         bmi270_sensor_enable(sensors, count, &sensor) == BMI2_OK)
+    {
+        board_i2c2_unlock();
         return true;
+    }
 fail:
+    board_i2c2_unlock();
     board_imu_stop();
     return false;
 }
@@ -251,7 +275,10 @@ static void to_handheld_axes(int16_t out[3], const struct bmi2_sens_axes_data *r
 bool board_imu_sample(int16_t axes[6])
 {
     struct bmi2_sens_data data;
-    if (bmi2_get_sensor_data(&data, &sensor) != BMI2_OK || !(data.status & BMI2_DRDY_ACC))
+    board_i2c2_lock();
+    bool ok = bmi2_get_sensor_data(&data, &sensor) == BMI2_OK && (data.status & BMI2_DRDY_ACC);
+    board_i2c2_unlock();
+    if (!ok)
         return false;
     to_handheld_axes(axes, &data.acc);
     if (with_gyro)
@@ -263,8 +290,10 @@ void board_imu_stop(void)
 {
     if (ready)
     {
+        board_i2c2_lock();
         bmi270_sensor_disable(sensors, 2, &sensor);
         bmi2_set_adv_power_save(1, &sensor);
+        board_i2c2_unlock();
     }
     board_set_imu_power(false);
 }

@@ -31,7 +31,8 @@ static uint16_t tx_mtu, input_id, next_id, input_seq;
 static uint32_t current_session, buttons_mask, event_seq;
 static uint16_t imu_id, imu_seq;
 static unsigned imu_rate_hz;
-static bool imu_gyro;
+static bool imu_gyro, imu_hold_mode, imu_streaming;
+static uint32_t imu_hold_key, imu_last_buttons;
 static rt_tick_t imu_sample_at;
 static uint32_t audio_lease_ms, audio_renewed;
 enum { INPUT_SNAPSHOTS = 16 };
@@ -60,21 +61,43 @@ static uint32_t now_ms(void)
     return (uint64_t)rt_tick_get() * 1000 / RT_TICK_PER_SECOND;
 }
 
+static bool imu_begin_streaming(void)
+{
+    if (imu_streaming)
+        return true;
+    if (!board_imu_start(imu_rate_hz, imu_gyro))
+        return false;
+    voice_ble_wake_window(VOICE_WAKE_OFF);
+    imu_streaming = true;
+    imu_sample_at = imu_last = rt_tick_get();
+    return true;
+}
+
+static void imu_stop_streaming(void)
+{
+    if (imu_streaming)
+    {
+        board_imu_stop();
+        imu_streaming = false;
+    }
+}
+
 static void close_imu(void)
 {
-    if (imu_id)
-        board_imu_stop();
+    imu_stop_streaming();
     imu_id = 0;
+    imu_hold_mode = false;
+    imu_hold_key = 0;
 }
 
 bool voice_rpc_game_imu_active(void)
 {
-    return imu_id && imu_rate_hz == 100;
+    return imu_streaming && imu_rate_hz == 100;
 }
 
 bool voice_rpc_imu_active(void)
 {
-    return imu_id != 0;
+    return imu_streaming;
 }
 
 /* Each hardware resource has at most one live stream. New opens wait for
@@ -101,45 +124,131 @@ void voice_rpc_close_for(const char *reason)
     voice_audio_close(true);
 }
 
+static const char *string_field(const cJSON *obj, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsString(item) ? item->valuestring : "";
+}
+
 static const char *open_imu(uint16_t id, const cJSON *params)
 {
     if (!board_imu_ready())
         return "unsupported";
-    if (imu_id)
-        return "busy";
+    const bool reuse = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "reuse_matching"));
     const cJSON *fmt = cJSON_GetObjectItemCaseSensitive(params, "format");
     const cJSON *channels = cJSON_GetObjectItemCaseSensitive(fmt, "channels");
     const char *accel = cJSON_GetStringValue(cJSON_GetArrayItem(channels, 0));
     const char *gyro = cJSON_GetStringValue(cJSON_GetArrayItem(channels, 1));
     int count = cJSON_GetArraySize(channels);
     double hz = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(fmt, "rate_hz"));
+    const cJSON *tr = cJSON_GetObjectItemCaseSensitive(params, "trigger");
+    bool requested_hold = false;
+    uint32_t requested_key = 0;
+    if (tr != NULL)
+    {
+        if (!cJSON_IsObject(tr))
+            return "invalid_params";
+        const char *mode = string_field(tr, "mode");
+        if (strcmp(mode, "button_hold") == 0)
+        {
+            static const char *const keys[] = {"primary", "secondary", "prev", "next"};
+            const char *btn = string_field(tr, "button");
+            unsigned i = 0;
+            while (i < 4 && strcmp(btn, keys[i]) != 0)
+                ++i;
+            if (i >= board_button_count())
+                return "invalid_params";
+            requested_hold = true;
+            requested_key = 1u << i;
+        }
+        else if (strcmp(mode, "immediate") != 0)
+            return "unsupported";
+    }
     double lease = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(params, "lease_ms"));
-    if (!cJSON_IsArray(channels) || !(lease >= 500 && lease <= 5000) || lease != (uint32_t)lease)
+    if (!cJSON_IsArray(channels))
+        return "invalid_params";
+    if (!requested_hold && (!(lease >= 500 && lease <= 5000) || lease != (uint32_t)lease))
         return "invalid_params";
     if ((hz != 50 && hz != 100) || !accel || strcmp(accel, "accel") ||
         (count != 1 && !(count == 2 && gyro && strcmp(gyro, "gyro") == 0)))
         return "unsupported";
-    imu_gyro = count == 2;
-    if (!voice_ble_stream_ready(imu_gyro ? 24 : 18))
+    const bool requested_gyro = count == 2;
+    if (imu_id)
+    {
+        if (reuse && imu_hold_mode == requested_hold && imu_hold_key == requested_key &&
+            imu_rate_hz == (unsigned)hz && imu_gyro == requested_gyro)
+        {
+            if (!imu_hold_mode)
+            {
+                imu_renewed = rt_tick_get();
+                imu_lease = rt_tick_from_millisecond((uint32_t)lease);
+            }
+            return NULL;
+        }
+        /* Allow an immediate game/shake IMU request to supersede an idle armed button_hold stream. */
+        if (imu_hold_mode && !imu_streaming && !requested_hold)
+            close_imu();
+        else
+            return "busy";
+    }
+    if (!voice_ble_stream_ready(requested_gyro ? 24 : 18))
         return "busy";
-    if (!board_imu_start(hz, imu_gyro))
-        return "internal";
-    voice_ble_wake_window(VOICE_WAKE_OFF);
     imu_id = id;
     imu_seq = 0;
-    imu_sample_at = imu_last = imu_renewed = rt_tick_get();
+    imu_gyro = requested_gyro;
     imu_rate_hz = (unsigned)hz;
     imu_interval = rt_tick_from_millisecond(1000 / imu_rate_hz);
-    imu_lease = rt_tick_from_millisecond(lease);
+    imu_hold_mode = requested_hold;
+    imu_hold_key = requested_key;
+    imu_last_buttons = buttons_mask;
+    if (!imu_hold_mode)
+    {
+        imu_renewed = rt_tick_get();
+        imu_lease = rt_tick_from_millisecond((uint32_t)lease);
+        if (!imu_begin_streaming())
+        {
+            close_imu();
+            return "internal";
+        }
+    }
+    else if ((buttons_mask & imu_hold_key) != 0)
+    {
+        if (!imu_begin_streaming())
+        {
+            close_imu();
+            return "internal";
+        }
+    }
     return NULL;
+}
+
+static void imu_buttons(uint32_t mask)
+{
+    if (!imu_id || !imu_hold_mode)
+        return;
+    bool down = (mask & imu_hold_key) != 0;
+    bool edge = ((mask ^ imu_last_buttons) & imu_hold_key) != 0;
+    imu_last_buttons = mask;
+    if (!edge)
+        return;
+    if (down)
+    {
+        if (!imu_begin_streaming())
+        {
+            closed(imu_id, "error");
+            close_imu();
+        }
+    }
+    else
+        imu_stop_streaming();
 }
 
 static void poll_imu(void)
 {
-    if (!imu_id)
+    if (!imu_id || !imu_streaming)
         return;
     rt_tick_t tick = rt_tick_get();
-    if (tick - imu_renewed >= imu_lease)
+    if (!imu_hold_mode && tick - imu_renewed >= imu_lease)
     {
         closed(imu_id, "lease_expired");
         close_imu();
@@ -221,12 +330,6 @@ bool voice_rpc_receive(uint32_t session, const uint8_t *frame, uint16_t length)
     return requests && rt_mq_send(requests, &incoming, sizeof(incoming)) == RT_EOK;
 }
 
-static const char *string_field(const cJSON *obj, const char *key)
-{
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
 static void dispatch(const char *text)
 {
     cJSON *req = cJSON_ParseWithOpts(text, NULL, 1);
@@ -267,7 +370,7 @@ static void dispatch(const char *text)
                board_button_count() == 4 ? ",\"prev\",\"next\"" : "",
                board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],\"coordinate_frame\":\"right_up_front\","
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
-                   "\"max_lease_ms\":5000}" : "",
+                   "\"max_lease_ms\":5000,\"triggers\":[\"immediate\",\"button_hold\"]}" : "",
                board_has_display() ? "{\"output\":\"rgb\",\"effects\":[\"breathe\"],\"scenes\":[\"idle\",\"recording\",\"busy\",\"error\"]}" : "null",
                battery);
     }
@@ -390,7 +493,7 @@ static void dispatch(const char *text)
                 }
                 else
                     error = open_imu(next_id, params);
-                snprintf(result, sizeof(result), "{\"stream_id\":%u}", audio ? voice_audio_id() : next_id);
+                snprintf(result, sizeof(result), "{\"stream_id\":%u}", audio ? voice_audio_id() : imu_id);
             }
             else
             {
@@ -409,7 +512,10 @@ static void dispatch(const char *text)
         else if (stream->valueint == imu_id)
         {
             if (strcmp(method, "stream.renew") == 0)
-                imu_renewed = rt_tick_get();
+            {
+                if (!imu_hold_mode)
+                    imu_renewed = rt_tick_get();
+            }
             else
                 close_imu();
         }
@@ -550,6 +656,7 @@ void voice_rpc_buttons(uint32_t mask)
 {
     buttons_mask = mask;
     voice_audio_buttons(mask);
+    imu_buttons(mask);
     if (!input_id)
         return;
     /* Preserve debounced edges through temporary controller congestion.
