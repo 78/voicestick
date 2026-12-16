@@ -166,6 +166,17 @@ std::filesystem::path AppConfig::DefaultDebugAudioDirectory() {
     return KnownFolder(FOLDERID_LocalAppData, L"LOCALAPPDATA") / L"VoiceStick" / L"DebugAudio";
 }
 
+std::string NextSavedApp(const std::vector<std::string>& running, const std::string& front,
+                         const std::string& last) {
+    if (running.empty()) return {};
+    auto current = std::find(running.begin(), running.end(), front);
+    if (current != running.end()) {
+        if (running.size() == 1) return {};
+        return ++current == running.end() ? running.front() : *current;
+    }
+    return std::find(running.begin(), running.end(), last) != running.end() ? last : running.front();
+}
+
 AppConfig AppConfig::Defaults() {
     AppConfig config;
     config.debug_audio_directory = DefaultDebugAudioDirectory();
@@ -276,8 +287,12 @@ OutputProfile ParseOutputProfile(const toml::table& table, const OutputProfile& 
 } // namespace
 
 AppConfig AppConfig::Load() {
-    AppConfig config = Defaults();
     std::ifstream input(ConfigPath());
+    return Read(input);
+}
+
+AppConfig AppConfig::Read(std::istream& input) {
+    AppConfig config = Defaults();
     if (!input) return config;
 
     try {
@@ -333,6 +348,17 @@ AppConfig AppConfig::Load() {
                          std::end(send_confirmation_options_ms)) {
             config.send_confirmation_ms = *value;
         }
+        config.switch_apps_on_idle = TomlString(table, "secondary_idle_action") == "switch_app";
+        if (auto apps = table["saved_apps"].as_array()) {
+            for (const auto& node : *apps) {
+                const auto* app = node.as_table();
+                if (!app) continue;
+                auto path = TomlString(*app, "path");
+                if (path && !path->empty()) {
+                    config.saved_apps.push_back({*path, TomlString(*app, "field_id").value_or("")});
+                }
+            }
+        }
         if (auto value = TomlBool(table, "auto_enter")) config.auto_enter = *value;
         if (auto value = TomlBool(table, "debug_audio_cache")) config.debug_audio_cache = *value;
         if (auto value = TomlString(table, "debug_audio_dir"); value && !value->empty()) {
@@ -360,6 +386,12 @@ void AppConfig::Save() const {
     if (!output) {
         throw std::runtime_error("failed to open config for writing");
     }
+    Write(output);
+    output.close();
+    if (!output) throw std::runtime_error("failed to write config");
+}
+
+void AppConfig::Write(std::ostream& output) const {
     std::ostringstream paired;
     for (std::size_t i = 0; i < paired_device_ids.size(); ++i) {
         if (i != 0) paired << ",";
@@ -387,6 +419,14 @@ void AppConfig::Save() const {
     output << "device_overlay_positions = \"" << TomlEscape(FormatDeviceValueMap<OverlayPosition>(
         device_overlay_positions, paired_device_ids, OverlayPosition::kCenter, OverlayPositionName)) << "\"\n";
     output << "send_confirmation_ms = " << send_confirmation_ms << "\n";
+    output << "secondary_idle_action = \"" << (switch_apps_on_idle ? "switch_app" : "restore_last_input") << "\"\n";
+    toml::array apps;
+    for (const auto& app : saved_apps) {
+        toml::table entry{{"path", app.path}, {"field_id", app.field_id}};
+        entry.is_inline(true);
+        apps.push_back(std::move(entry));
+    }
+    output << "saved_apps = " << apps << "\n";
     output << "auto_enter = " << (auto_enter ? "true" : "false") << "\n";
     output << "debug_audio_cache = " << (debug_audio_cache ? "true" : "false") << "\n";
     output << "debug_audio_dir = \"" << TomlEscape(debug_audio_directory.string()) << "\"\n";
@@ -420,8 +460,6 @@ void AppConfig::Save() const {
         output << "transform = \"" << TextTransformName(profile.transform) << "\"\n";
         output << "translation_target = \"" << TomlEscape(profile.translation_target) << "\"\n";
     }
-    output.close();
-    if (!output) throw std::runtime_error("failed to write config");
 }
 
 std::string AppConfig::ActiveApiKey() const {

@@ -44,6 +44,10 @@ constexpr UINT kMenuOutputFocusedApp = 1012;
 constexpr UINT kMenuOutputSubtitle = 1013;
 constexpr UINT kMenuConfirmationBase = 1014;
 constexpr UINT kMenuGames = 1030;
+constexpr UINT kMenuIdleRestore = 1031;
+constexpr UINT kMenuIdleSwitch = 1032;
+constexpr UINT kMenuClearApps = 1033;
+constexpr UINT kMenuRemoveAppBase = 6000;
 constexpr UINT kMenuForgetBase = 2100;
 constexpr UINT kMenuForgetEnd = 2199;
 constexpr UINT kMenuUpdateFirmwareBase = 2200;
@@ -240,6 +244,17 @@ int Win32App::Run() {
                 action();
             }
         });
+        coordinator_->on_toggle_saved_app = [this](const std::string& device_id) {
+            if (!is_tray_menu_open_) ToggleSavedApp(device_id);
+        };
+        coordinator_->on_switch_app = [this](const std::string& device_id) {
+            if (is_tray_menu_open_) return;
+            if (config_.saved_apps.empty()) {
+                ShowSideButtonNotice(device_id, "Hold side button to save an app");
+            } else if (auto name = input_injector_.SwitchApp(config_.saved_apps); name) {
+                ShowSideButtonNotice(device_id, "\xE2\x86\x92 " + *name);
+            }
+        };
         coordinator_->on_toggle_translation_mode = [this](const std::string& device_id) {
             auto profile = config_.OutputProfileForDevice(device_id);
             const bool translating = profile.transform != TextTransform::kTranslate;
@@ -737,6 +752,19 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
         break;
     case WM_COMMAND:
         switch (LOWORD(w_param)) {
+        case kMenuIdleRestore:
+        case kMenuIdleSwitch: {
+            auto updated = config_;
+            updated.switch_apps_on_idle = LOWORD(w_param) == kMenuIdleSwitch;
+            SaveSideButtonOptions(std::move(updated));
+            return 0;
+        }
+        case kMenuClearApps: {
+            auto updated = config_;
+            updated.saved_apps.clear();
+            SaveSideButtonOptions(std::move(updated));
+            return 0;
+        }
         case kMenuGames:
             OpenGames();
             return 0;
@@ -777,6 +805,12 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
             return 0;
         default: {
             UINT cmd = LOWORD(w_param);
+            if (cmd >= kMenuRemoveAppBase && cmd - kMenuRemoveAppBase < config_.saved_apps.size()) {
+                auto updated = config_;
+                updated.saved_apps.erase(updated.saved_apps.begin() + (cmd - kMenuRemoveAppBase));
+                SaveSideButtonOptions(std::move(updated));
+                return 0;
+            }
             if (cmd >= kMenuConfirmationBase &&
                 cmd - kMenuConfirmationBase < std::size(AppConfig::send_confirmation_options_ms)) {
                 const int duration = AppConfig::send_confirmation_options_ms[cmd - kMenuConfirmationBase];
@@ -1108,6 +1142,28 @@ void Win32App::ShowTrayMenu() {
                 L"Click to Talk");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(interaction_menu), L"Interaction");
 
+    HMENU side = CreatePopupMenu();
+    AppendMenuW(side, MF_STRING, kMenuIdleRestore, L"Restore Last Input");
+    AppendMenuW(side, MF_STRING, kMenuIdleSwitch, L"Switch Apps");
+    CheckMenuRadioItem(side, kMenuIdleRestore, kMenuIdleSwitch,
+                       config_.switch_apps_on_idle ? kMenuIdleSwitch : kMenuIdleRestore, MF_BYCOMMAND);
+    if (config_.switch_apps_on_idle || !config_.saved_apps.empty()) {
+        AppendMenuW(side, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(side, MF_GRAYED, 0, L"Hold side button in an app to save or remove it");
+        if (!config_.saved_apps.empty()) {
+            AppendMenuW(side, MF_GRAYED, 0, L"Saved Apps (Click to Remove)");
+            for (size_t i = 0; i < config_.saved_apps.size(); ++i) {
+                auto name = std::filesystem::path(Utf16(config_.saved_apps[i].path)).stem().wstring();
+                for (size_t pos = 0; (pos = name.find(L'&', pos)) != std::wstring::npos; pos += 2)
+                    name.insert(pos, 1, L'&');
+                AppendMenuW(side, MF_STRING, kMenuRemoveAppBase + i, name.c_str());
+            }
+            AppendMenuW(side, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(side, MF_STRING, kMenuClearApps, L"Clear Saved Apps");
+        }
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(side), L"Side Button (Idle)");
+
     HMENU output_menu = CreatePopupMenu();
     AppendMenuW(output_menu,
                 MF_STRING | (config_.default_output_profile.target == OutputTarget::kFocusedApp ? MF_CHECKED : 0),
@@ -1152,6 +1208,43 @@ void Win32App::ShowTrayMenu() {
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr);
     is_tray_menu_open_ = false;
     DestroyMenu(menu);
+}
+
+bool Win32App::SaveSideButtonOptions(AppConfig updated) {
+    try {
+        updated.Save();
+    } catch (const std::exception& error) {
+        ShowNotification("Could not save side button options", error.what());
+        return false;
+    }
+    for (const auto& app : config_.saved_apps) {
+        if (std::none_of(updated.saved_apps.begin(), updated.saved_apps.end(),
+                         [&](const auto& item) { return item.path == app.path; }))
+            input_injector_.ForgetApp(app.path);
+    }
+    if (coordinator_ && config_.switch_apps_on_idle != updated.switch_apps_on_idle)
+        coordinator_->SetSwitchAppsOnIdle(updated.switch_apps_on_idle);
+    config_ = std::move(updated);
+    return true;
+}
+
+void Win32App::ShowSideButtonNotice(const std::string& device_id, const std::string& text) {
+    if (!overlay_) return;
+    PrepareOverlayForDevice(device_id);
+    overlay_->ShowOutputModeToast(text);
+}
+
+void Win32App::ToggleSavedApp(const std::string& device_id) {
+    auto app = input_injector_.CaptureApp();
+    if (!app) return;
+    auto updated = config_;
+    auto& apps = updated.saved_apps;
+    const bool removed = std::erase_if(apps, [&](const auto& item) { return item.path == app->path; }) > 0;
+    if (!removed) apps.push_back(*app);
+    if (SaveSideButtonOptions(std::move(updated))) {
+        const auto name = std::filesystem::path(Utf16(app->path)).stem().wstring();
+        ShowSideButtonNotice(device_id, (removed ? "Removed " : "Saved ") + winrt::to_string(name));
+    }
 }
 
 void Win32App::SaveInputOptions() {

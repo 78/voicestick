@@ -1,6 +1,8 @@
 #include "input_injector_win.h"
 
 #include <array>
+#include <algorithm>
+#include <winrt/base.h>
 #include <utility>
 
 namespace voicestick {
@@ -64,6 +66,103 @@ InputInjectorWin::Target InputInjectorWin::ForegroundTarget() {
         VariantClear(&text_pattern);
     }
     return GetForegroundWindow() == target.window ? target : Target{};
+}
+
+namespace {
+
+std::string AppPath(HWND window) {
+    DWORD pid = 0;
+    if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId()) return {};
+    winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    if (!process) return {};
+    std::wstring path(32768, L'\0');
+    DWORD size = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &size)) return {};
+    path.resize(size);
+    return winrt::to_string(path);
+}
+
+Microsoft::WRL::ComPtr<IUIAutomationElement> FindSavedField(
+    IUIAutomation* automation, HWND window, const std::string& id) {
+    Microsoft::WRL::ComPtr<IUIAutomationElement> root, field;
+    if (!automation || id.empty() || FAILED(automation->ElementFromHandle(window, &root)) || !root) return {};
+    VARIANT value{};
+    value.vt = VT_BSTR;
+    value.bstrVal = SysAllocString(winrt::to_hstring(id).c_str());
+    Microsoft::WRL::ComPtr<IUIAutomationCondition> condition;
+    const auto result = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId, value, &condition);
+    VariantClear(&value);
+    if (SUCCEEDED(result) && condition) root->FindFirst(TreeScope_Descendants, condition.Get(), &field);
+    return field;
+}
+
+} // namespace
+
+std::optional<AppConfig::SavedApp> InputInjectorWin::CaptureApp() {
+    auto target = ForegroundTarget();
+    auto path = AppPath(target.window);
+    if (path.empty() || target.window == GetShellWindow() || target.window == GetDesktopWindow()) return {};
+    std::string field_id;
+    if (target.field) {
+        BSTR id = nullptr;
+        if (SUCCEEDED(target.field->get_CurrentAutomationId(&id)) && id) field_id = winrt::to_string(id);
+        SysFreeString(id);
+    }
+    app_targets_[path] = std::move(target);
+    return AppConfig::SavedApp{path, field_id};
+}
+
+void InputInjectorWin::ForgetApp(const std::string& path) {
+    app_targets_.erase(path);
+    if (last_switched_ == path) last_switched_.clear();
+}
+
+std::optional<std::string> InputInjectorWin::SwitchApp(const std::vector<AppConfig::SavedApp>& apps) {
+    if (apps.empty()) return std::nullopt;
+    const auto front = AppPath(GetForegroundWindow());
+    std::map<std::string, HWND> windows;
+    EnumWindows([](HWND window, LPARAM param) -> BOOL {
+        if (IsWindowVisible(window) && !GetWindow(window, GW_OWNER) &&
+            !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) &&
+            window != GetShellWindow()) {
+            auto& found = *reinterpret_cast<std::map<std::string, HWND>*>(param);
+            auto path = AppPath(window);
+            if (!path.empty()) found.try_emplace(path, window);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&windows));
+
+    std::vector<std::string> running;
+    for (const auto& app : apps) {
+        const auto it = app_targets_.find(app.path);
+        if (it != app_targets_.end() && IsWindowVisible(it->second.window) &&
+            AppPath(it->second.window) == app.path) windows[app.path] = it->second.window;
+        if (windows.contains(app.path)) running.push_back(app.path);
+    }
+    const auto next = NextSavedApp(running, front, last_switched_);
+    if (next.empty()) return std::nullopt;
+    auto& target = app_targets_[next];
+    const HWND window = windows.at(next);
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(window, &pid)) return std::nullopt;
+    if (target.window != window || target.process != pid) target = {window, nullptr, pid};
+    if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
+    if (!RestoreFocus(target) && GetForegroundWindow() != window) {
+        // Windows can deny foreground activation to a background tray process.
+        auto* automation = Automation();
+        Microsoft::WRL::ComPtr<IUIAutomationElement> root;
+        if (!automation || FAILED(automation->ElementFromHandle(window, &root)) || !root ||
+            FAILED(root->SetFocus()) || GetForegroundWindow() != window) return std::nullopt;
+        RestoreFocus(target);
+    }
+    if (!target.field || !IsTargetFocused(target)) {
+        const auto app = std::find_if(apps.begin(), apps.end(), [&](const auto& a) { return a.path == next; });
+        target.field = FindSavedField(Automation(), window, app->field_id);
+        if (target.field && GetForegroundWindow() == window) target.field->SetFocus();
+    }
+    if (GetForegroundWindow() != window) return std::nullopt;
+    last_switched_ = next;
+    return winrt::to_string(std::filesystem::path(winrt::to_hstring(next).c_str()).stem().wstring());
 }
 
 void InputInjectorWin::CaptureForegroundTarget() {

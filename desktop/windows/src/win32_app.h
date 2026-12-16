@@ -64,6 +64,9 @@ private:
     void AddTrayIcon();
     void RemoveTrayIcon();
     void ShowTrayMenu();
+    void ToggleSavedApp(const std::string& device_id);
+    void ShowSideButtonNotice(const std::string& device_id, const std::string& text);
+    bool SaveSideButtonOptions(AppConfig updated);
     void RebuildTooltip();
     void RegisterTaskbarMessage();
     bool ShowOnboardingIfNeeded();

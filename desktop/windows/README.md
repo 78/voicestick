@@ -25,6 +25,20 @@ Current scope:
 - C3 battery and charging status appear in the device menu and in the tray tooltip when a single device is connected.
 - The device menu offers **Check for Firmware Updates** or **Update to** when an eligible update is available. A connected device can prompt for a firmware update when voice input is idle. VoiceStick remembers each device and target version already shown, including updates seen through a manual check.
 
+## Side button
+
+Open **Side Button (Idle)** in the tray menu. **Restore Last Input** is the
+default. Choose **Switch Apps** to cycle through saved apps with a single click.
+
+Focus an input field and hold the side button for 650 ms to save the app.
+Repeat to remove it. VoiceStick remembers one target per executable, skips
+closed apps and tries to restore the saved field using Windows UI Automation.
+If the field is unavailable, the app keeps its current focus. You can also
+remove individual apps or clear the list from the submenu.
+
+Double-click still toggles translation. During recording or confirmation,
+a single click still cancels the current operation.
+
 ## Games
 
 Open **Games** from the system tray to launch the lobby. Authorize the website

@@ -173,6 +173,12 @@ public:
     void Start();
     void Shutdown();
     void UpdateConfig(AppConfig config);
+    void SetSwitchAppsOnIdle(bool enabled) {
+        secondary_clicks_.CancelAll();
+        config_.switch_apps_on_idle = enabled;
+    }
+    std::function<void(const std::string&)> on_toggle_saved_app;
+    std::function<void(const std::string&)> on_switch_app;
     void SetSendConfirmationDuration(int duration_ms) { config_.send_confirmation_ms = duration_ms; }
     void ReconnectPairedDevices();
     void ConnectPairedDevice(const std::string& device_id,

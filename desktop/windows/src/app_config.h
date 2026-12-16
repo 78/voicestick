@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <map>
 #include <optional>
 #include <string>
@@ -9,6 +10,9 @@
 #include <vector>
 
 namespace voicestick {
+
+std::string NextSavedApp(const std::vector<std::string>& running, const std::string& front,
+                         const std::string& last);
 
 enum class AsrProvider {
     kVoiceStickCloud,
@@ -95,6 +99,12 @@ struct AppConfig {
     std::map<std::string, OutputProfile> device_output_profiles;
     static constexpr int send_confirmation_options_ms[] = {0, 1000, 2000, 3000, 5000, 10000, 15000, -1};
     int send_confirmation_ms = 1000;
+    bool switch_apps_on_idle = false;
+    struct SavedApp {
+        std::string path;
+        std::string field_id;
+    };
+    std::vector<SavedApp> saved_apps;
     bool auto_enter = true;
     bool debug_audio_cache = false;
     std::filesystem::path debug_audio_directory;
@@ -104,6 +114,8 @@ struct AppConfig {
     static std::filesystem::path DefaultDebugAudioDirectory();
     static AppConfig Defaults();
     static AppConfig Load();
+    static AppConfig Read(std::istream& input);
+    void Write(std::ostream& output) const;
 
     void Save() const;
     void SavePairedDevice(const PairedDeviceEntry& entry);

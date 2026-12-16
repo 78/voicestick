@@ -21,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -997,6 +998,70 @@ void TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle() {
     assert(pending_timer && ui.paused_finals.size() == 1 && toggled_devices.size() == 1);
 }
 
+void TestSideButtonAppSwitching() {
+    assert(NextSavedApp({}, "", "").empty());
+    assert(NextSavedApp({"A"}, "A", "").empty());
+    assert(NextSavedApp({"A", "B"}, "A", "") == "B");
+    assert(NextSavedApp({"A", "B"}, "B", "") == "A");
+    assert(NextSavedApp({"A", "B"}, "C", "B") == "B");
+    assert(NextSavedApp({"A", "B"}, "C", "D") == "A");
+
+    auto config = AppConfig::Defaults();
+    assert(!config.switch_apps_on_idle);
+    config.switch_apps_on_idle = true;
+    config.saved_apps = {{R"(C:\Program Files\A.exe)", "editor\"1"}, {"B.exe", ""}};
+    std::stringstream settings;
+    config.Write(settings);
+    config = AppConfig::Read(settings);
+    assert(config.switch_apps_on_idle && config.saved_apps.size() == 2);
+    assert(config.saved_apps[0].path == R"(C:\Program Files\A.exe)");
+    assert(config.saved_apps[0].field_id == "editor\"1" && config.saved_apps[1].path == "B.exe");
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* device = ble.get();
+    device->connected_device_ids.insert("5A74");
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::make_unique<FakeAsrClient>(), &ui, &input);
+    std::function<void()> click, hold;
+    coordinator.SetUiTimerScheduler([&](std::chrono::milliseconds delay, std::function<void()> fn) {
+        assert(delay.count() == 180 || delay.count() == 650);
+        (delay.count() == 180 ? click : hold) = std::move(fn);
+    });
+    int switches = 0, saves = 0, translations = 0;
+    coordinator.on_switch_app = [&](const std::string& id) {
+        assert(id == "5A74");
+        ++switches;
+    };
+    coordinator.on_toggle_saved_app = [&](const std::string& id) {
+        assert(id == "5A74");
+        ++saves;
+    };
+    coordinator.on_toggle_translation_mode = [&](const auto&) { ++translations; };
+    coordinator.Start();
+    auto button = [&](bool down, unsigned time) { device->on_button_event("5A74", "secondary", down, time); };
+    button(true, 100);
+    button(false, 150);
+    std::exchange(click, {})();
+    std::exchange(hold, {})();
+    assert(switches == 1 && saves == 0);
+    button(true, 1000);
+    std::exchange(hold, {})();
+    button(false, 1800);
+    assert(saves == 1 && !click);
+    button(true, 2000);
+    button(false, 2050);
+    button(true, 2100);
+    button(false, 2150);
+    std::exchange(click, {})();
+    std::exchange(hold, {})();
+    assert(translations == 1 && switches == 1 && saves == 1);
+    button(true, 3000);
+    device->on_input_gap("5A74");
+    std::exchange(hold, {})();
+    button(false, 4000);
+    assert(!click && saves == 1);
+}
+
 void TestCoordinatorAcceptsAudioFramesUntilEnd() {
     auto ble = std::make_unique<FakeBleCentral>();
     auto* ble_ptr = ble.get();
@@ -1660,6 +1725,7 @@ int main() {
     TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle();
+    TestSideButtonAppSwitching();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
     TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();
     TestRapidTapControlQueue();

@@ -223,6 +223,7 @@ void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
     }
 
     const bool interaction_changed = config_.interaction_mode != config.interaction_mode;
+    if (config_.switch_apps_on_idle != config.switch_apps_on_idle) secondary_clicks_.CancelAll();
     config_ = std::move(config);
     translator_ = LLMTranslationClient(config_);
     if (interaction_changed || was_recognizing) {
@@ -647,7 +648,15 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
     } else if (button == "secondary") {
         if (is_down) {
             secondary_down_ms_[device_id] = timestamp_ms;
-            secondary_clicks_.Press(device_id, timestamp_ms, CanDoubleClickSecondary(device_id));
+            const bool idle = CanDoubleClickSecondary(device_id);
+            std::function<void()> hold;
+            if (idle && config_.switch_apps_on_idle) {
+                hold = [this, device_id] {
+                    if (config_.switch_apps_on_idle && CanDoubleClickSecondary(device_id) && on_toggle_saved_app)
+                        on_toggle_saved_app(device_id);
+                };
+            }
+            secondary_clicks_.Press(device_id, timestamp_ms, idle, std::move(hold));
         } else if (const auto press = secondary_down_ms_.extract(device_id); !press.empty()) {
             secondary_clicks_.Release(
                 device_id, timestamp_ms, timestamp_ms - press.mapped(),
@@ -1510,7 +1519,11 @@ void VoiceStickCoordinator::CancelPendingPaste(const std::string& device_id) {
         return;
     }
     if (pending_paste_state_.IsIdle()) {
-        RestoreLastInputConfirmation(device_id);
+        if (config_.switch_apps_on_idle) {
+            if (CanDoubleClickSecondary(device_id) && on_switch_app) on_switch_app(device_id);
+        } else {
+            RestoreLastInputConfirmation(device_id);
+        }
         return;
     }
     if (active_device_id_ != device_id) return;
