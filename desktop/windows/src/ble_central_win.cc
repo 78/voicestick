@@ -1500,16 +1500,20 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                 } else if (type == BleProtocol::type_imu) {
                     auto frame = BleProtocol::ParseImuStreamFrame(bytes);
                     if (!frame) return;
-                    DispatchToUiThread([this, device_id, weak_session, f = std::move(*frame)]() {
+                    DispatchToUiThread([this, device_id, weak_session, f = std::move(*frame)]() mutable {
                         const auto current = weak_session.lock();
                         if (!current) return;
+                        bool remap_legacy_axes = false;
                         {
                             std::lock_guard lock(mutex_);
                             if (current->imu_stream_id == 0 || current->imu_stream_id != f.stream_id ||
                                 current->requested_imu != current->running_imu) {
                                 return;
                             }
+                            remap_legacy_axes = !(current->info && current->info->imu &&
+                                                  current->info->imu->UsesStandardCoordinateFrame());
                         }
+                        if (remap_legacy_axes) f.NormalizeFromLegacyStickS3();
                         if (on_imu_frame) on_imu_frame(device_id, f);
                     });
                 } else if (type == BleProtocol::type_input) {

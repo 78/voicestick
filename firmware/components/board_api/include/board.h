@@ -24,9 +24,12 @@ typedef void (*board_power_event_cb_t)(void);
 /* Optional IMU stream (3-axis accelerometer or 6-axis accel + gyro).
  * read_samples writes little-endian int16 values:
  *   - 6 bytes (ax, ay, az) when include_gyro is false
- *   - 12 bytes (ax, ay, az, gx, gy, gz) when include_gyro is true */
+ *   - 12 bytes (ax, ay, az, gx, gy, gz) when include_gyro is true
+ * Set coordinate_frame to "right_up_front" when samples follow the standard handheld
+ * right-handed frame (+X right, +Y up, +Z out of the front face). */
 typedef struct {
     bool has_gyro;
+    const char *coordinate_frame;
     uint16_t accel_lsb_per_g;
     float gyro_lsb_per_dps;
     uint16_t max_rate_hz;

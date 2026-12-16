@@ -238,12 +238,13 @@ fail:
     return false;
 }
 
-/* The game protocol uses StickS3 axes: +X toward USB, +Y right, +Z out
- * of the front. The SF32 BMI270 is rotated 180 degrees in the PCB plane. */
-static void to_sticks3_axes(int16_t out[3], const struct bmi2_sens_axes_data *raw)
+/* Standard handheld right-handed frame: +X right, +Y up (away from USB), +Z out
+ * of the front face. On SF32, raw BMI270 +X points up, +Y points left, +Z points
+ * out of the front, so handheld = (-raw_y, raw_x, raw_z). */
+static void to_handheld_axes(int16_t out[3], const struct bmi2_sens_axes_data *raw)
 {
-    out[0] = raw->x == INT16_MIN ? INT16_MAX : -raw->x;
-    out[1] = raw->y == INT16_MIN ? INT16_MAX : -raw->y;
+    out[0] = raw->y == INT16_MIN ? INT16_MAX : (int16_t)(-raw->y);
+    out[1] = raw->x;
     out[2] = raw->z;
 }
 
@@ -252,9 +253,9 @@ bool board_imu_sample(int16_t axes[6])
     struct bmi2_sens_data data;
     if (bmi2_get_sensor_data(&data, &sensor) != BMI2_OK || !(data.status & BMI2_DRDY_ACC))
         return false;
-    to_sticks3_axes(axes, &data.acc);
+    to_handheld_axes(axes, &data.acc);
     if (with_gyro)
-        to_sticks3_axes(axes + 3, &data.gyr);
+        to_handheld_axes(axes + 3, &data.gyr);
     return true;
 }
 

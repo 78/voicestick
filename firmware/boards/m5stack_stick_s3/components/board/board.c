@@ -1,5 +1,7 @@
 #include "board.h"
 
+#include <limits.h>
+
 #include "bmi270.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
@@ -74,18 +76,40 @@ static bool set_imu_enabled(bool enabled, bool include_gyro, uint16_t rate_hz)
     return i2c_master_transmit(s_imu_sensor->i2c_handle, power, sizeof(power), BMI270_IO_TIMEOUT_MS) == ESP_OK;
 }
 
+/* Remap raw StickS3 BMI270 axes (+X toward USB, +Y right, +Z front) into the
+ * standard handheld right-handed frame (+X right, +Y up, +Z front): (y, -x, z). */
+static void remap_triplet_to_handheld(uint8_t *bytes)
+{
+    const int16_t raw_x = (int16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+    const int16_t raw_y = (int16_t)((uint16_t)bytes[2] | ((uint16_t)bytes[3] << 8));
+    const int16_t out_x = raw_y;
+    const int16_t out_y = raw_x == INT16_MIN ? INT16_MAX : (int16_t)(-raw_x);
+    bytes[0] = (uint8_t)((uint16_t)out_x & 0xffu);
+    bytes[1] = (uint8_t)(((uint16_t)out_x >> 8) & 0xffu);
+    bytes[2] = (uint8_t)((uint16_t)out_y & 0xffu);
+    bytes[3] = (uint8_t)(((uint16_t)out_y >> 8) & 0xffu);
+}
+
 static bool read_imu_samples(bool include_gyro, uint8_t *out_bytes)
 {
     const uint8_t acc_x_lsb = 0x0c;
     const size_t read_len = include_gyro ? 12 : 6;
-    return i2c_master_transmit_receive(s_imu_sensor->i2c_handle, &acc_x_lsb, 1, out_bytes, read_len,
-                                       BMI270_IO_TIMEOUT_MS) == ESP_OK;
+    if (i2c_master_transmit_receive(s_imu_sensor->i2c_handle, &acc_x_lsb, 1, out_bytes, read_len,
+                                    BMI270_IO_TIMEOUT_MS) != ESP_OK) {
+        return false;
+    }
+    remap_triplet_to_handheld(out_bytes);
+    if (include_gyro) {
+        remap_triplet_to_handheld(out_bytes + 6);
+    }
+    return true;
 }
 
 const board_imu_t *board_imu(void)
 {
     static const board_imu_t imu = {
         .has_gyro = true,
+        .coordinate_frame = "right_up_front",
         .accel_lsb_per_g = 8192,
         .gyro_lsb_per_dps = 16.384f,
         .max_rate_hz = 100,

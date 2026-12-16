@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -34,6 +35,24 @@ struct ImuStreamFrame {
     std::optional<std::int16_t> gx;
     std::optional<std::int16_t> gy;
     std::optional<std::int16_t> gz;
+
+    /// Converts legacy StickS3 raw axes (+X down toward USB, +Y right, +Z front)
+    /// into the standard handheld right-handed frame (+X right, +Y up, +Z front).
+    void NormalizeFromLegacyStickS3() {
+        auto negate = [](std::int16_t v) -> std::int16_t {
+            return v == std::numeric_limits<std::int16_t>::min()
+                ? std::numeric_limits<std::int16_t>::max()
+                : static_cast<std::int16_t>(-v);
+        };
+        const auto old_ax = ax;
+        ax = ay;
+        ay = negate(old_ax);
+        if (gx && gy) {
+            const auto old_gx = *gx;
+            *gx = *gy;
+            *gy = negate(old_gx);
+        }
+    }
 };
 
 struct InputStreamFrame {
@@ -52,6 +71,8 @@ struct DeviceBatteryStatus {
 };
 
 struct DeviceImuCapabilities {
+    static constexpr std::string_view kStandardCoordinateFrame = "right_up_front";
+
     std::uint32_t accel_lsb_per_g = 0;
     double gyro_lsb_per_dps = 0.0;
     std::uint32_t max_rate_hz = 0;
@@ -59,6 +80,9 @@ struct DeviceImuCapabilities {
     std::uint32_t max_lease_ms = 0;
     bool has_accel = true;
     bool has_gyro = false;
+    std::string coordinate_frame;
+
+    bool UsesStandardCoordinateFrame() const { return coordinate_frame == kStandardCoordinateFrame; }
 };
 
 struct DeviceOtaCapabilities {

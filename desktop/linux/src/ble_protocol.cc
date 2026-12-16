@@ -106,6 +106,7 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
             imu_caps.accel_lsb_per_g = ble_json::Unsigned<std::uint32_t>(imu, "accel_lsb_per_g").value_or(0);
             imu_caps.gyro_lsb_per_dps = ble_json::Double(imu, "gyro_lsb_per_dps").value_or(0.0);
             imu_caps.max_lease_ms = ble_json::Unsigned<std::uint32_t>(imu, "max_lease_ms").value_or(0);
+            imu_caps.coordinate_frame = ble_json::String(imu, "coordinate_frame");
             if (const auto* rates = ble_json::ChildArray(imu, "rates_hz")) {
                 for (const cJSON* item = rates->child; item; item = item->next) {
                     if (cJSON_IsNumber(item) && item->valuedouble > 0 &&

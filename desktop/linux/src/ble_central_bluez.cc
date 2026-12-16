@@ -1301,6 +1301,7 @@ struct BleCentralBluez::Impl {
                     } else if (payload[1] == BleProtocol::type_imu) {
                         if (auto frame = BleProtocol::ParseImuStreamFrame(payload)) {
                             bool accept = false;
+                            bool remap_legacy_axes = false;
                             {
                                 std::lock_guard lock(impl->mutex);
                                 auto it = impl->proto_states.find(dev_id);
@@ -1308,9 +1309,12 @@ struct BleCentralBluez::Impl {
                                     it->second.imu_stream_id != 0 &&
                                     it->second.imu_stream_id == frame->stream_id) {
                                     accept = true;
+                                    remap_legacy_axes = !(it->second.info && it->second.info->imu &&
+                                                          it->second.info->imu->UsesStandardCoordinateFrame());
                                 }
                             }
                             if (accept) {
+                                if (remap_legacy_axes) frame->NormalizeFromLegacyStickS3();
                                 RunOnUiThread([owner, dev_id, f = *frame] {
                                     if (owner->on_imu_frame) owner->on_imu_frame(dev_id, f);
                                 });

@@ -987,7 +987,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         case BleProtocol.typeImu:
             guard let frame = BleProtocol.parseImuStreamFrame(data),
                   session.imuStreamID == frame.streamID else { return }
-            onImuFrame?(peripheralID, frame)
+            let normalized = frame.normalizedToHandheld(
+                fromLegacyStickS3: session.info?.streams?.imu?.usesStandardCoordinateFrame != true
+            )
+            onImuFrame?(peripheralID, normalized)
         case BleProtocol.typeInput:
             guard let frame = BleProtocol.parseInputStreamFrame(data),
                   session.inputStreamID == frame.streamID,

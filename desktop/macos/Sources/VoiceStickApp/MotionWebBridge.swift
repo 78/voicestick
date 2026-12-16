@@ -359,6 +359,7 @@ final class MotionWebBridge {
                 "type": "welcome",
                 "protocol": 1,
                 "sampleRateHz": 100,
+                "imuCoordinateFrame": ImuCapabilities.standardCoordinateFrame,
                 "origin": origin,
                 "hostUptime": ProcessInfo.processInfo.systemUptime
             ])

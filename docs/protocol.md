@@ -157,13 +157,19 @@ struct ImuStreamFrame {
   uint16_t stream_id;     // stream ID allocated by stream.start
   uint16_t seq;           // wrapping sample sequence per stream
   uint32_t timestamp_ms;  // wrapping device sampling clock in ms
-  int16_t  samples[];     // board-axis order matching stream channels
+  int16_t  samples[];     // axes matching streams.imu.coordinate_frame (default right_up_front)
 }
 ```
 
 - When `channels = ["accel"]`: 3 signed `int16` values (`ax, ay, az`), `payload_len = 14`, total frame **18 bytes**.
 - When `channels = ["accel", "gyro"]`: 6 signed `int16` values (`ax, ay, az, gx, gy, gz`), `payload_len = 20`, total frame **24 bytes**.
-- Scale factors (`accel_lsb_per_g`, `gyro_lsb_per_dps`) are declared in `device.get_info` (e.g., StickS3 BMI270: `8192` LSB/g and `16.384` LSB/dps; MagiClick 2P5 LIS2DH12: accel-only).
+- **Standard handheld right-handed coordinate frame (`"coordinate_frame": "right_up_front"`)**:
+  - `+X`: right across the front face when held facing the user
+  - `+Y`: up toward the top of the stick, opposite the bottom USB port (`accel ≈ (0, +1g, 0)` when held upright)
+  - `+Z`: out of the front face toward the user (`X × Y = Z`, right-hand rule for gyroscope positive angular velocity)
+  - All new boards must remap their raw IMU axes in firmware to `right_up_front` and advertise `"coordinate_frame": "right_up_front"` in `device.get_info`.
+  - **Backward compatibility**: legacy firmware omitting `"coordinate_frame"` uses the original StickS3 raw BMI270 frame (`+X` down toward USB, `+Y` right, `+Z` front). Desktop hosts remap legacy frames via `(x, y, z) -> (y, -x, z)` so upper layers and `MotionWebBridge` clients always receive `right_up_front` (advertised in the WebSocket `welcome` message as `"imuCoordinateFrame": "right_up_front"`).
+- Scale factors (`accel_lsb_per_g`, `gyro_lsb_per_dps`) are declared in `device.get_info` (e.g., StickS3 / SF32 BMI270: `8192` LSB/g and `16.384` LSB/dps; MagiClick 2P5 LIS2DH12: accel-only).
 
 ### Input Stream Frame (`type = 0x04`)
 
@@ -261,6 +267,7 @@ Response (StickS3 example):
       },
       "imu": {
         "channels": ["accel", "gyro"],
+        "coordinate_frame": "right_up_front",
         "rates_hz": [50, 100],
         "accel_lsb_per_g": 8192,
         "gyro_lsb_per_dps": 16.384,

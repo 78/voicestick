@@ -459,6 +459,7 @@ std::string SerializeMotionWelcome(const std::string& origin, double host_uptime
     cJSON_AddStringToObject(root, "type", "welcome");
     cJSON_AddNumberToObject(root, "protocol", 1);
     cJSON_AddNumberToObject(root, "sampleRateHz", 100);
+    cJSON_AddStringToObject(root, "imuCoordinateFrame", "right_up_front");
     cJSON_AddStringToObject(root, "origin", origin.c_str());
     cJSON_AddNumberToObject(root, "hostUptime", host_uptime);
     return PrintJson(root);

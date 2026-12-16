@@ -265,7 +265,7 @@ static void dispatch(const char *text)
                "\"display\":%s,\"outputs\":{\"haptic\":{\"max_duration_ms\":2000,\"freq_hz\":[50,500]}},\"battery\":%s}", voice_ble_uuid(),
                (unsigned)VOICE_OTA_CHUNK_BYTES, (unsigned)VOICE_OTA_WINDOW_BYTES,
                board_button_count() == 4 ? ",\"prev\",\"next\"" : "",
-               board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],"
+               board_imu_ready() ? ",\"imu\":{\"channels\":[\"accel\",\"gyro\"],\"coordinate_frame\":\"right_up_front\","
                    "\"rates_hz\":[50,100],\"accel_lsb_per_g\":8192,\"gyro_lsb_per_dps\":16.384,"
                    "\"max_lease_ms\":5000}" : "",
                board_has_display() ? "{\"output\":\"rgb\",\"effects\":[\"breathe\"],\"scenes\":[\"idle\",\"recording\",\"busy\",\"error\"]}" : "null",

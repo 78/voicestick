@@ -20,6 +20,21 @@ struct ImuStreamFrame: Equatable {
 
     var hasGyro: Bool { samples.count >= 6 }
 
+    /// Converts legacy StickS3 raw axes (+X down toward USB, +Y right, +Z front)
+    /// into the standard handheld right-handed frame (+X right, +Y up, +Z front).
+    func normalizedToHandheld(fromLegacyStickS3: Bool) -> ImuStreamFrame {
+        guard fromLegacyStickS3, samples.count >= 3 else { return self }
+        var remapped = samples
+        func negate(_ v: Int16) -> Int16 { v == .min ? .max : -v }
+        remapped[0] = samples[1]
+        remapped[1] = negate(samples[0])
+        if samples.count >= 6 {
+            remapped[3] = samples[4]
+            remapped[4] = negate(samples[3])
+        }
+        return ImuStreamFrame(streamID: streamID, seq: seq, timestampMs: timestampMs, samples: remapped)
+    }
+
     /// Converts a 6-axis v2 IMU frame into the 20-byte local MotionWire sample format (`01 11 ...`).
     func toLegacyMotionFrame() -> Data? {
         guard samples.count >= 6 else { return nil }
@@ -65,7 +80,10 @@ struct ButtonInput: Equatable {
 }
 
 struct ImuCapabilities: Decodable, Equatable {
+    static let standardCoordinateFrame = "right_up_front"
+
     let channels: [String]
+    let coordinateFrame: String?
     let ratesHz: [Int]
     let accelLsbPerG: Double
     let gyroLsbPerDps: Double?
@@ -73,11 +91,13 @@ struct ImuCapabilities: Decodable, Equatable {
 
     var hasAccel: Bool { channels.contains("accel") }
     var hasGyro: Bool { channels.contains("gyro") && gyroLsbPerDps != nil }
+    var usesStandardCoordinateFrame: Bool { coordinateFrame == Self.standardCoordinateFrame }
     var supportsMotionGame: Bool { hasAccel && hasGyro && ratesHz.contains(100) }
     var supportsSwingProbe: Bool { hasAccel && hasGyro && (ratesHz.contains(50) || ratesHz.contains(100)) }
 
     enum CodingKeys: String, CodingKey {
         case channels
+        case coordinateFrame = "coordinate_frame"
         case ratesHz = "rates_hz"
         case accelLsbPerG = "accel_lsb_per_g"
         case gyroLsbPerDps = "gyro_lsb_per_dps"

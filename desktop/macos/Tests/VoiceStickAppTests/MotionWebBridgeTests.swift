@@ -27,6 +27,7 @@ final class MotionWebBridgeTests: XCTestCase {
 
         let welcomed = expectation(description: "received welcome with loopback origin")
         var receivedOrigin: String?
+        var receivedCoordinateFrame: String?
         client.stateUpdateHandler = { state in
             if case .ready = state {
                 client.receiveMessage { data, _, _, error in
@@ -35,6 +36,7 @@ final class MotionWebBridgeTests: XCTestCase {
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        obj["type"] as? String == "welcome" {
                         receivedOrigin = obj["origin"] as? String
+                        receivedCoordinateFrame = obj["imuCoordinateFrame"] as? String
                         welcomed.fulfill()
                     }
                 }
@@ -44,5 +46,32 @@ final class MotionWebBridgeTests: XCTestCase {
 
         wait(for: [welcomed], timeout: 5.0)
         XCTAssertEqual(receivedOrigin, "http://127.0.0.1:\(httpPort)")
+        XCTAssertEqual(receivedCoordinateFrame, ImuCapabilities.standardCoordinateFrame)
+    }
+
+    func testImuCoordinateFrameNormalizationAndCapabilityParsing() throws {
+        let standardJSON = """
+        {"channels":["accel","gyro"],"coordinate_frame":"right_up_front","rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}
+        """.data(using: .utf8)!
+        let standardCaps = try JSONDecoder().decode(ImuCapabilities.self, from: standardJSON)
+        XCTAssertTrue(standardCaps.usesStandardCoordinateFrame)
+
+        let legacyJSON = """
+        {"channels":["accel","gyro"],"rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}
+        """.data(using: .utf8)!
+        let legacyCaps = try JSONDecoder().decode(ImuCapabilities.self, from: legacyJSON)
+        XCTAssertFalse(legacyCaps.usesStandardCoordinateFrame)
+
+        let raw = ImuStreamFrame(
+            streamID: 7,
+            seq: 1,
+            timestampMs: 100,
+            samples: [-8192, 1200, 300, Int16.min, 500, -40]
+        )
+        let remapped = raw.normalizedToHandheld(fromLegacyStickS3: true)
+        XCTAssertEqual(remapped.samples, [1200, 8192, 300, 500, Int16.max, -40])
+
+        let passthrough = raw.normalizedToHandheld(fromLegacyStickS3: false)
+        XCTAssertEqual(passthrough.samples, raw.samples)
     }
 }

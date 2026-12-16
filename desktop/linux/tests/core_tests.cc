@@ -1250,9 +1250,27 @@ void TestBleProtocolOtaChunkSizeAndImuCapabilities() {
     const auto& info = *rpc->rpc_response.device_info;
     assert(info.ota && info.ota->max_chunk_bytes == 244 && info.ota->window_bytes == 4096);
     assert(info.imu && info.imu->has_accel && info.imu->has_gyro);
+    assert(!info.imu->UsesStandardCoordinateFrame());
     assert((info.imu->rates_hz == std::vector<std::uint32_t>{50, 100}));
     assert(info.imu->max_lease_ms == 5000);
     assert(info.battery && info.battery->percent == 82 && info.battery->charging);
+
+    const auto rpc_handheld = BleProtocol::ParseControlMessage(
+        R"({"id":2,"result":{"protocol_version":2,"hardware":"voicestick_sf32","firmware_version":"0.6.11",)"
+        R"("streams":{"imu":{"channels":["accel","gyro"],"coordinate_frame":"right_up_front","rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}}}})");
+    assert(rpc_handheld && rpc_handheld->rpc_response.device_info && rpc_handheld->rpc_response.device_info->imu);
+    assert(rpc_handheld->rpc_response.device_info->imu->UsesStandardCoordinateFrame());
+
+    ImuStreamFrame legacy_frame;
+    legacy_frame.ax = -8192;
+    legacy_frame.ay = 1200;
+    legacy_frame.az = 300;
+    legacy_frame.gx = std::numeric_limits<std::int16_t>::min();
+    legacy_frame.gy = 500;
+    legacy_frame.gz = -40;
+    legacy_frame.NormalizeFromLegacyStickS3();
+    assert(legacy_frame.ax == 1200 && legacy_frame.ay == 8192 && legacy_frame.az == 300);
+    assert(*legacy_frame.gx == 500 && *legacy_frame.gy == std::numeric_limits<std::int16_t>::max() && *legacy_frame.gz == -40);
 }
 
 void TestAppConfigConfirmationModesAndReminders() {
