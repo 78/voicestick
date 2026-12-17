@@ -27,7 +27,10 @@ final class MotionWebBridge {
     private var inFlightBinaryFrames = 0
 
     // Motion session state (mirrors MotionGameSession, driven on main queue)
+    private static let handoverGraceDuration: TimeInterval = 1.5
     private var heartbeat: Timer?
+    private var handoverGraceTimer: Timer?
+    private var handoverDeviceIDs = Set<UUID>()
     private var join: SwingJoin?
     private var probing = Set<UUID>()
     private var probeDetectors: [UUID: SwingProbeDetector] = [:]
@@ -39,6 +42,7 @@ final class MotionWebBridge {
     private var unavailableSince: [UUID: TimeInterval] = [:]
     private var claimArmed = false
     private var claimRole: MotionRole = .racket
+    private var claimKeepExisting = false
     private var suppressedPrimaryUpDeviceID: UUID?
     private var voiceBusy: (() -> Bool)?
     var onDeviceReleased: ((UUID) -> Void)?
@@ -86,7 +90,7 @@ final class MotionWebBridge {
             guard let self else { return }
             self.sessionAuthorizedOrigins.removeAll()
             if let origin = self.activeClientOrigin, !Self.isLoopbackOrigin(origin) {
-                self.disconnectClient()
+                self.disconnectClient(immediateRelease: true)
             }
         }
     }
@@ -109,13 +113,13 @@ final class MotionWebBridge {
         wsListener = nil
         isRunning = false
         DispatchQueue.main.async { [weak self] in
-            self?.disconnectClient()
+            self?.disconnectClient(immediateRelease: true)
         }
     }
 
     func releaseMotionClient() {
         DispatchQueue.main.async { [weak self] in
-            self?.disconnectClient()
+            self?.disconnectClient(immediateRelease: true)
         }
     }
 
@@ -183,6 +187,7 @@ final class MotionWebBridge {
         activeClient != nil &&
             claimArmed &&
             voiceBusy?() == false &&
+            bindings.role(for: id) == nil &&
             ble.motionInputs.contains(where: { $0.id == id })
     }
 
@@ -199,16 +204,40 @@ final class MotionWebBridge {
 
         if button.id == "primary" {
             if button.action == .down, willClaimPrimaryPress(from: id) {
+                let role = claimRole
+                let keepExisting = claimKeepExisting
                 claimArmed = false
+                claimKeepExisting = false
                 suppressedPrimaryUpDeviceID = id
                 join = nil
                 unavailable.removeAll()
-                let role = claimRole
-                if bindings.roles != [role] {
+
+                var nextRoles: [MotionRole] = [role]
+                var nextAssignments: [String: UUID] = [role.rawValue: id]
+                if keepExisting, !bindings.assignments.isEmpty {
+                    if role == .rightHand,
+                       let p1 = bindings.assignments[MotionRole.leftHand.rawValue] ?? bindings.assignments[MotionRole.racket.rawValue],
+                       p1 != id {
+                        nextRoles = [.leftHand, .rightHand]
+                        nextAssignments = [
+                            MotionRole.leftHand.rawValue: p1,
+                            MotionRole.rightHand.rawValue: id
+                        ]
+                    } else if role == .leftHand,
+                              let p2 = bindings.assignments[MotionRole.rightHand.rawValue],
+                              p2 != id {
+                        nextRoles = [.leftHand, .rightHand]
+                        nextAssignments = [
+                            MotionRole.leftHand.rawValue: id,
+                            MotionRole.rightHand.rawValue: p2
+                        ]
+                    }
+                }
+                if bindings.roles != nextRoles {
                     bindings = MotionBindings()
                 }
                 _ = bindings.apply(
-                    InputRequest(roles: [role], assignments: [role.rawValue: id]),
+                    InputRequest(roles: nextRoles, assignments: nextAssignments),
                     devices: ble.motionInputs
                 )
                 updateSession()
@@ -503,13 +532,18 @@ final class MotionWebBridge {
                 }
                 return
             case "arm_claim":
-                if !bindings.roles.isEmpty {
-                    _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
-                                       devices: ble.motionInputs)
+                let keepExisting = (json["keepExisting"] as? Bool) == true
+                if !keepExisting {
+                    if !bindings.roles.isEmpty {
+                        _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
+                                           devices: ble.motionInputs)
+                    }
+                    flushHandoverDevices()
                 }
                 join = nil
                 unavailable.removeAll()
                 claimArmed = true
+                claimKeepExisting = keepExisting
                 if let rawRole = json["role"] as? String, let parsed = MotionRole(rawValue: rawRole) {
                     claimRole = parsed
                 } else {
@@ -521,6 +555,7 @@ final class MotionWebBridge {
                 return
             case "release":
                 claimArmed = false
+                claimKeepExisting = false
                 suppressedPrimaryUpDeviceID = nil
                 if !bindings.roles.isEmpty {
                     _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
@@ -528,6 +563,7 @@ final class MotionWebBridge {
                 }
                 join = nil
                 unavailable.removeAll()
+                flushHandoverDevices()
                 updateSession()
                 return
             default:
@@ -539,6 +575,7 @@ final class MotionWebBridge {
         if let request = try? JSONDecoder().decode(InputRequest.self, from: data),
            bindings.apply(request, devices: ble.motionInputs) {
             claimArmed = false
+            claimKeepExisting = false
             suppressedPrimaryUpDeviceID = nil
             if request.swingToJoin == true {
                 join = SwingJoin(roles: request.roles)
@@ -597,8 +634,12 @@ final class MotionWebBridge {
         }
         for (id, seen) in lastFrame {
             let stallLimit = streaming.contains(id) ? 2.4 : 6.0
-            if !wanted.contains(id) || activeRoles[id] != bindings.role(for: id) {
+            if !wanted.contains(id) {
                 releaseDevice(id)
+            } else if activeRoles[id] != bindings.role(for: id) {
+                let role = bindings.role(for: id)
+                activeRoles[id] = role
+                ble.setDisplay(scene: "idle", text: Self.roleLabel(role), to: id)
             } else if now - seen >= stallLimit {
                 releaseDevice(id)
                 unavailable.insert(id)
@@ -611,6 +652,11 @@ final class MotionWebBridge {
         }
         if !busy {
             for id in wanted where lastFrame[id] == nil && !unavailable.contains(id) {
+                let wasHandover = handoverDeviceIDs.remove(id) != nil
+                if handoverDeviceIDs.isEmpty {
+                    handoverGraceTimer?.invalidate()
+                    handoverGraceTimer = nil
+                }
                 let role = bindings.role(for: id)
                 activeRoles[id] = role
                 lastFrame[id] = now
@@ -618,7 +664,9 @@ final class MotionWebBridge {
                 // Start 100 Hz IMU first so SF32 switches out of idle slave_latency (~1.86 s)
                 // into fast LINK_GAME (15 ms) immediately before stopAudioIn follows.
                 ble.startImu(includeGyro: true, rateHz: 100, leaseMs: 3000, to: id)
-                ble.stopAudioIn(for: id)
+                if !wasHandover {
+                    ble.stopAudioIn(for: id)
+                }
                 ble.setDisplay(scene: "idle", text: Self.roleLabel(role), to: id)
             }
         }
@@ -680,30 +728,66 @@ final class MotionWebBridge {
         onDeviceReleased?(id)
     }
 
-    private func disconnectClient(notifySuperseded: Bool = false) {
+    private func scheduleHandoverGrace(for ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        handoverDeviceIDs.formUnion(ids)
+        handoverGraceTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.handoverGraceDuration, repeats: false) { [weak self] _ in
+            self?.flushHandoverDevices()
+        }
+        handoverGraceTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func flushHandoverDevices() {
+        handoverGraceTimer?.invalidate()
+        handoverGraceTimer = nil
+        let pending = handoverDeviceIDs
+        handoverDeviceIDs.removeAll()
+        for id in pending where lastFrame[id] == nil && !probing.contains(id) {
+            ble.stopImu(for: id)
+            onDeviceReleased?(id)
+        }
+    }
+
+    private func disconnectClient(notifySuperseded: Bool = false, immediateRelease: Bool = false) {
         heartbeat?.invalidate()
         heartbeat = nil
-        let released = Set(lastFrame.keys).union(probing)
-        for id in Array(lastFrame.keys) {
-            ble.stopImu(for: id)
-            activeRoles.removeValue(forKey: id)
-            streaming.remove(id)
-            lastFrame.removeValue(forKey: id)
-        }
-        for id in probing { ble.stopImu(for: id) }
+        let ownedActive = Set(lastFrame.keys)
+        let probedOnly = probing.subtracting(ownedActive)
+        activeRoles.removeAll()
+        streaming.removeAll()
+        lastFrame.removeAll()
+        for id in probedOnly { ble.stopImu(for: id) }
         probing.removeAll()
         probeDetectors.removeAll()
         join = nil
         bindings = MotionBindings()
         unavailable.removeAll()
         claimArmed = false
+        claimKeepExisting = false
         suppressedPrimaryUpDeviceID = nil
         inFlightBinaryFrames = 0
         let old = activeClient
         activeClient = nil
         activeClientOrigin = nil
-        for id in released {
-            onDeviceReleased?(id)
+
+        if immediateRelease {
+            handoverGraceTimer?.invalidate()
+            handoverGraceTimer = nil
+            let allToRelease = ownedActive.union(probedOnly).union(handoverDeviceIDs)
+            handoverDeviceIDs.removeAll()
+            for id in allToRelease {
+                ble.stopImu(for: id)
+                onDeviceReleased?(id)
+            }
+        } else {
+            for id in probedOnly {
+                onDeviceReleased?(id)
+            }
+            // Keep the 100 Hz BLE IMU stream hot briefly across same-site navigation
+            // (e.g. Lobby -> Tennis) so the next page inherits it with zero BLE teardown thrash.
+            scheduleHandoverGrace(for: ownedActive)
         }
         if let old {
             if notifySuperseded, let data = try? JSONSerialization.data(withJSONObject: ["type": "superseded"]) {
