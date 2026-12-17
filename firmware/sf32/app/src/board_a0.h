@@ -8,6 +8,7 @@ void board_signal_work(void);
 
 #include <stdbool.h>
 #include <stdint.h>
+bool board_random_words(uint32_t *words, unsigned count);
 bool board_has_display(void);
 uint32_t board_led_color(void);
 void board_display_rgb(uint32_t rgb, uint32_t period_ms);

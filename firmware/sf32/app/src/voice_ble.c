@@ -125,20 +125,18 @@ static bool store_tag(uint8_t id, const void *data, uint8_t length, uint8_t upda
     return sifli_nvds_write_tag_value(tag) == NVDS_OK;
 }
 
-static bool fill_random_words(uint32_t *words, unsigned count)
+/* Override the SDK's rand()-based generator. Never derive a BLE identity
+ * key from libc PRNG state or overwrite an existing pairing identity. */
+ble_common_update_type_t ble_request_local_irk(ble_gap_sec_key_t *local_irk)
 {
-    RNG_HandleTypeDef rng = {.Instance = TRNG};
-    if (HAL_RNG_Init(&rng) != HAL_OK)
-        return false;
-    bool valid = true;
-    for (unsigned i = 0; valid && i < count; ++i)
-    {
-        uint32_t seed;
-        valid = HAL_RNG_Generate(&rng, &seed, 1) == HAL_OK &&
-                HAL_RNG_Generate(&rng, &words[i], 0) == HAL_OK;
-    }
-    HAL_RNG_DeInit(&rng);
-    return valid;
+    if (!local_irk || ble_get_local_irk(local_irk) == HL_ERR_NO_ERROR)
+        return BLE_UPDATE_NO_UPDATE;
+
+    uint32_t words[GAP_KEY_LEN / sizeof(uint32_t)];
+    if (!board_random_words(words, sizeof(words) / sizeof(words[0])))
+        return BLE_UPDATE_NO_UPDATE;
+    memcpy(local_irk->key, words, GAP_KEY_LEN);
+    return BLE_UPDATE_ONCE;
 }
 
 static bool migrated_default_mac;
@@ -174,7 +172,7 @@ ble_common_update_type_t ble_request_public_address(bd_addr_t *addr)
     else
     {
         uint32_t words[2];
-        if (!fill_random_words(words, 2))
+        if (!board_random_words(words, 2))
             return BLE_UPDATE_NO_UPDATE;
         memcpy(addr->addr, words, sizeof(addr->addr));
     }
@@ -190,7 +188,7 @@ static bool load_uuid(void)
     sifli_nvds_read_tag_t read = {.tag = UUID_TAG, .length = sizeof(words)};
     if (sifli_nvds_read_tag_value(&read, uuid) != NVDS_OK)
     {
-        if (!fill_random_words(words, 4))
+        if (!board_random_words(words, 4))
             return false;
         uuid[6] = (uuid[6] & 0x0f) | 0x40;
         uuid[8] = (uuid[8] & 0x3f) | 0x80;
@@ -685,6 +683,13 @@ void voice_ble_poll(void)
     if (power_on)
     {
         power_on = false;
+        /* The SDK pairing path assumes the NVDS read always succeeds. */
+        ble_gap_sec_key_t irk;
+        if (ble_get_local_irk(&irk) != HL_ERR_NO_ERROR)
+        {
+            rt_kprintf("VoiceStick BLE identity unavailable\n");
+            return;
+        }
         sifli_nvds_read_tag_t read = {.tag = OWNER_TAG, .length = sizeof(owner)};
         if (!load_uuid())
             rt_kprintf("VoiceStick UUID storage failed\n");

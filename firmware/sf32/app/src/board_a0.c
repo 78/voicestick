@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <rtthread.h>
 #include <rtdevice.h>
@@ -126,8 +127,31 @@ bool board_display_scene(const char *scene, const char *text)
     return true;
 }
 
+bool board_random_words(uint32_t *words, unsigned count)
+{
+    RNG_HandleTypeDef rng = {.Instance = TRNG};
+    if (HAL_RNG_Init(&rng) != HAL_OK)
+        return false;
+    bool valid = true;
+    for (unsigned i = 0; valid && i < count; ++i)
+    {
+        uint32_t seed;
+        valid = HAL_RNG_Generate(&rng, &seed, 1) == HAL_OK &&
+                HAL_RNG_Generate(&rng, &words[i], 0) == HAL_OK;
+    }
+    HAL_RNG_DeInit(&rng);
+    return valid;
+}
+
 void board_a0_init(void)
 {
+    /* Seed ordinary rand() users before starting application services. */
+    uint32_t seed;
+    if (board_random_words(&seed, 1))
+        srand(seed);
+    else
+        rt_kprintf("VoiceStick random seed unavailable\n");
+
     rt_event_init(&work, "vs_work", RT_IPC_FLAG_FIFO);
     /* Older installed bootloaders may hand off with MPI1 and PSRAM powered.
      * Only MPI2 (NOR flash) is used by the application. */
