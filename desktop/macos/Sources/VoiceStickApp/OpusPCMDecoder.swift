@@ -28,37 +28,61 @@ final class OpusPCMDecoder {
               let output = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: UInt32(framesPerPacket * 2))
         else { throw DecodeError.unavailable }
         self.converter = converter
-        self.input = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: 255)
+        self.input = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: 4_096)
         self.output = output
     }
 
     func decode(_ chunk: Data) throws -> Data {
-        // OggOpusMuxer emits whole pages, each with at most one packet.
         var pcm = Data()
+        for packet in try Self.extractPackets(from: chunk) {
+            if !packet.starts(with: "OpusHead".utf8), !packet.starts(with: "OpusTags".utf8) {
+                pcm.append(try decodePacket(packet))
+            }
+        }
+        return pcm
+    }
+
+    static func extractPackets(from chunk: Data) throws -> [Data] {
+        var packets: [Data] = []
+        var pending = Data()
         var index = chunk.startIndex
         while index < chunk.endIndex {
             let tableStart = index + 27
             guard tableStart <= chunk.endIndex, chunk[index..<(index + 4)].elementsEqual("OggS".utf8)
             else { throw DecodeError.invalidPage }
+            let headerType = chunk[index + 5]
+            let isContinuation = (headerType & 0x01) != 0
+            if !isContinuation && !pending.isEmpty {
+                pending.removeAll(keepingCapacity: true)
+            }
             let segmentCount = Int(chunk[index + 26])
+            let tableEnd = tableStart + segmentCount
+            guard tableEnd <= chunk.endIndex else { throw DecodeError.invalidPage }
             if segmentCount == 0 {
-                index = tableStart
+                index = tableEnd
                 continue
             }
-            guard segmentCount == 1, tableStart < chunk.endIndex else { throw DecodeError.invalidPage }
-            let packetStart = tableStart + 1
-            let packetEnd = packetStart + Int(chunk[tableStart])
-            guard packetStart < packetEnd, packetEnd <= chunk.endIndex else { throw DecodeError.invalidPage }
-            let packet = chunk[packetStart..<packetEnd]
-            if !packet.starts(with: "OpusHead".utf8), !packet.starts(with: "OpusTags".utf8) {
-                pcm.append(try decodePacket(packet))
+            var dataCursor = tableEnd
+            for segIdx in tableStart..<tableEnd {
+                let segLen = Int(chunk[segIdx])
+                let segEnd = dataCursor + segLen
+                guard segEnd <= chunk.endIndex else { throw DecodeError.invalidPage }
+                pending.append(chunk[dataCursor..<segEnd])
+                dataCursor = segEnd
+                if segLen < 255 {
+                    if !pending.isEmpty {
+                        packets.append(pending)
+                        pending = Data()
+                    }
+                }
             }
-            index = packetEnd
+            index = dataCursor
         }
-        return pcm
+        return packets
     }
 
     private func decodePacket(_ packet: Data) throws -> Data {
+        guard packet.count <= Int(input.maximumPacketSize) else { throw DecodeError.invalidPage }
         input.packetCount = 1
         input.byteLength = UInt32(packet.count)
         packet.copyBytes(to: input.data.assumingMemoryBound(to: UInt8.self), count: packet.count)
