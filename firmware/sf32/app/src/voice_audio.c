@@ -7,15 +7,16 @@
 #include "voice_rpc.h"
 #include "voice_audio.h"
 
-enum { SAMPLES = 960, PAYLOAD = 150, HEADER = 18 };
+enum { SAMPLES = 960, MIN_PAYLOAD = 150, MAX_PAYLOAD = 256, HEADER = 18 };
+enum { MIN_BITRATE = 20000, MAX_BITRATE = 28000 };
 enum { IMMEDIATE, HOLD, TOGGLE };
 static int trigger;
 static bool local_feedback;
 static uint32_t key, last_buttons, sequence, start_ms, end_ms, sample_position;
-static uint16_t stream_id, packet_size;
+static uint16_t stream_id, packet_size, payload_limit;
 static bool capturing, ending, closing, start_pending, fault;
 static OpusEncoder *encoder;
-static uint8_t packet[HEADER + PAYLOAD];
+static uint8_t packet[HEADER + MAX_PAYLOAD];
 static int16_t samples[SAMPLES];
 
 static uint32_t now_ms(void)
@@ -110,15 +111,28 @@ const char *voice_audio_open(uint16_t id, const cJSON *params, uint32_t buttons)
     if (stream_id)
         return trigger == requested_trigger && key == requested_key && local_feedback == requested_feedback
             ? NULL : "busy";
-    if (!voice_ble_stream_ready(sizeof(packet)))
+    uint16_t max_frame = voice_ble_stream_mtu();
+    if (max_frame < HEADER + MIN_PAYLOAD)
         return "busy";
+    uint16_t limit = max_frame - HEADER;
+    if (limit > MAX_PAYLOAD)
+        limit = MAX_PAYLOAD;
+    /* Leave ~10% headroom for constrained VBR bursts on plosive consonants. */
+    int32_t bitrate = (int32_t)((uint32_t)limit * 90u * 8u / 6u);
+    if (bitrate < MIN_BITRATE)
+        bitrate = MIN_BITRATE;
+    if (bitrate > MAX_BITRATE)
+        bitrate = MAX_BITRATE;
     int error;
     encoder = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &error);
     if (!encoder)
         return "internal";
-    opus_encoder_ctl(encoder, OPUS_SET_BITRATE(20000));
-    opus_encoder_ctl(encoder, OPUS_SET_VBR(0));
-    opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(2));
+    opus_encoder_ctl(encoder, OPUS_SET_BITRATE(bitrate));
+    opus_encoder_ctl(encoder, OPUS_SET_VBR(1));
+    opus_encoder_ctl(encoder, OPUS_SET_VBR_CONSTRAINT(1));
+    opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(6));
+    opus_encoder_ctl(encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    payload_limit = limit;
     trigger = requested_trigger;
     key = requested_key;
     local_feedback = requested_feedback;
@@ -150,7 +164,7 @@ void voice_audio_close(bool notify)
     }
     opus_encoder_destroy(encoder);
     encoder = NULL;
-    stream_id = packet_size = 0;
+    stream_id = packet_size = payload_limit = 0;
     start_pending = ending = closing = fault = false;
 }
 
@@ -186,8 +200,12 @@ void voice_audio_poll(void)
         unsigned count = recorder_stream_samples(samples, SAMPLES, ending);
         if (count)
         {
+            uint16_t max_frame = voice_ble_stream_mtu();
+            uint16_t limit = payload_limit;
+            if (max_frame > HEADER && max_frame - HEADER < limit)
+                limit = max_frame - HEADER;
             memset(samples + count, 0, (SAMPLES - count) * sizeof(*samples));
-            int len = opus_encode(encoder, samples, SAMPLES, packet + HEADER, PAYLOAD);
+            int len = opus_encode(encoder, samples, SAMPLES, packet + HEADER, limit);
             if (len > 0)
                 prepare(0, start_ms + sample_position / 16, len);
             else

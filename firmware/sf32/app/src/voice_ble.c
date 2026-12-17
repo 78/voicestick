@@ -344,6 +344,12 @@ bool voice_ble_stream_ready(uint16_t size)
     return connected != 0xff && stream_ccc && size <= link_mtu - 3;
 }
 
+uint16_t voice_ble_stream_mtu(void)
+{
+    uint16_t mtu = link_mtu;
+    return connected != 0xff && stream_ccc && mtu > 3 ? (uint16_t)(mtu - 3) : 0;
+}
+
 static bool notify(uint8_t index, uint16_t enabled, const uint8_t *frame, uint16_t length)
 {
     uint8_t link = connected;

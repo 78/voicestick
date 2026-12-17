@@ -17,6 +17,7 @@ bool voice_ble_notify_ota(const uint8_t *frame, uint16_t length);
 enum voice_wake_window { VOICE_WAKE_OFF, VOICE_WAKE_BUTTON, VOICE_WAKE_AUDIO_END };
 void voice_ble_wake_window(enum voice_wake_window window);
 bool voice_ble_stream_ready(uint16_t size);
+uint16_t voice_ble_stream_mtu(void);
 bool voice_ble_connected(void);
 bool voice_ble_advertising_idle(void);
 bool voice_ble_ready(void);
