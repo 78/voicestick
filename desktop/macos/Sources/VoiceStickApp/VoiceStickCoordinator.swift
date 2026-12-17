@@ -156,6 +156,7 @@ final class VoiceStickCoordinator {
     private let secondaryButtonClicks = SecondaryButtonClicks()
     private var buttonPresses: [UUID: [String: UInt64]] = [:]
     private var webOwnedButtonPresses: [UUID: Set<String>] = [:]
+    private var pendingVoiceRestorePeripherals: Set<UUID> = []
     private var nextUtteranceID: UInt32 = 1
     private var activeCaptureUtterance: [UUID: UInt32] = [:]
     private var activeCaptureAudioStreamID: [UUID: UInt16] = [:]
@@ -368,6 +369,7 @@ final class VoiceStickCoordinator {
         ble.onInputGap = { [weak self] peripheralID in
             self?.buttonPresses.removeValue(forKey: peripheralID)
             self?.webOwnedButtonPresses.removeValue(forKey: peripheralID)
+            self?.pendingVoiceRestorePeripherals.remove(peripheralID)
             self?.secondaryButtonClicks.cancelAll()
         }
 
@@ -388,6 +390,7 @@ final class VoiceStickCoordinator {
         secondaryButtonClicks.removeDisconnected(isConnected: ble.isConnected)
         buttonPresses = buttonPresses.filter { ble.isConnected($0.key) }
         webOwnedButtonPresses = webOwnedButtonPresses.filter { ble.isConnected($0.key) }
+        pendingVoiceRestorePeripherals = pendingVoiceRestorePeripherals.filter { ble.isConnected($0) }
         activeCaptureUtterance = activeCaptureUtterance.filter { ble.isConnected($0.key) }
         activeCaptureAudioStreamID = activeCaptureAudioStreamID.filter { ble.isConnected($0.key) }
         if let shakePeripheralID, !ble.isConnected(shakePeripheralID) {
@@ -725,6 +728,13 @@ final class VoiceStickCoordinator {
     private func restoreVoiceMode(for peripheralID: UUID) {
         guard ble.supportsProtocolV2(peripheralID),
               !motionWebBridge.ownsDevice(peripheralID) else { return }
+        // Never re-arm holdToTalk audio_in with start_if_held while the user is still
+        // releasing a primary click that belonged to a web game / lobby.
+        if webOwnedButtonPresses[peripheralID]?.contains("primary") == true {
+            pendingVoiceRestorePeripherals.insert(peripheralID)
+            return
+        }
+        pendingVoiceRestorePeripherals.remove(peripheralID)
         applyDisplayPower(for: peripheralID)
         if activePeripheralID == peripheralID, !pendingPasteState.isIdle {
             return
@@ -1197,6 +1207,10 @@ final class VoiceStickCoordinator {
         } else {
             let owned = motionWebBridge.handleButton(button, from: peripheralID)
             let wasOwnedOnDown = webOwnedButtonPresses[peripheralID]?.remove(button.id) != nil
+            if button.id == "primary", wasOwnedOnDown,
+               pendingVoiceRestorePeripherals.remove(peripheralID) != nil {
+                restoreVoiceMode(for: peripheralID)
+            }
             webOwnsButton = owned || wasOwnedOnDown
         }
         if button.id == "secondary", let heldFor, heldFor < 3_000 {
@@ -1378,7 +1392,8 @@ final class VoiceStickCoordinator {
             guard pendingPasteState.isIdle,
                   gestureTracker.phase != .radial,
                   !motionWebBridge.ownsDevice(peripheralID),
-                  !motionWebBridge.willClaimPrimaryPress(from: peripheralID) else { return }
+                  !motionWebBridge.willClaimPrimaryPress(from: peripheralID),
+                  webOwnedButtonPresses[peripheralID]?.contains("primary") != true else { return }
             let utteranceID = nextUtteranceID
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }
