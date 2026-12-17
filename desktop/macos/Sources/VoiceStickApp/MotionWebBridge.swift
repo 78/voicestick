@@ -117,15 +117,27 @@ final class MotionWebBridge {
     }
 
     func openInBrowser() {
-        let url: URL
+        let baseURL: URL
         if let custom = ProcessInfo.processInfo.environment["VOICESTICK_GAMES_URL"],
            !custom.isEmpty,
            let envURL = URL(string: custom) {
-            url = envURL
+            baseURL = envURL
         } else {
-            url = AppConfig.gamesURL
+            baseURL = AppConfig.gamesURL
         }
-        NSWorkspace.shared.open(url)
+        NSWorkspace.shared.open(Self.urlWithRemoteEnabled(baseURL))
+    }
+
+    static func urlWithRemoteEnabled(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = components.queryItems ?? []
+        if !items.contains(where: { $0.name == "remote" }) {
+            items.append(URLQueryItem(name: "remote", value: "1"))
+            components.queryItems = items
+        }
+        return components.url ?? url
     }
 
     // MARK: - BLE hooks (called on main queue from VoiceStickCoordinator)
@@ -448,8 +460,10 @@ final class MotionWebBridge {
                 }
                 return
             case "release":
-                _ = bindings.apply(InputRequest(roles: bindings.roles.isEmpty ? [.racket] : bindings.roles, assignments: [:]),
-                                   devices: ble.motionInputs)
+                if !bindings.roles.isEmpty {
+                    _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
+                                       devices: ble.motionInputs)
+                }
                 join = nil
                 unavailable.removeAll()
                 updateSession()

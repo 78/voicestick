@@ -132,6 +132,8 @@ private extension RadialGestureAction {
 
     var accentColor: NSColor {
         switch self {
+        case .openGames:
+            return NSColor(calibratedRed: 0.98, green: 0.56, blue: 0.24, alpha: 1)
         case .switchApp:
             return NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1)
         case .toggleTranslate:
@@ -140,6 +142,8 @@ private extension RadialGestureAction {
             return NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.14, alpha: 1)
         case .toggleRememberApp:
             return NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1)
+        case .openChrome:
+            return NSColor(calibratedRed: 0.28, green: 0.56, blue: 0.98, alpha: 1)
         }
     }
 }
@@ -160,7 +164,7 @@ private final class HorizontalDockCanvasView: NSView {
     private var targetOpenProgress: CGFloat = 0
     private var menuContext = GestureMenuContext()
 
-    // Symmetric slots around center Cancel: [0, 1] = left actions, [2] = Cancel, [3, 4] = right actions
+    // Symmetric slots around center Cancel: [0..<half] = left actions, [half] = Cancel, [half+1...] = right actions
     private var slotViews: [DockSlotTileView] = []
     private var slotScales: [CGFloat] = []
     private var slotAlphas: [CGFloat] = []

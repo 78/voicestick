@@ -153,24 +153,37 @@ final class GestureTrackerTests: XCTestCase {
     }
 
     func testLinearSlotHysteresisAndNormalizedAlignment() {
-        // Exact visual alignment for centerHalf=13, step=19, halfSlots=2 (4 actions + center Cancel)
-        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 0, centerHalfDeg: 13, stepDeg: 19, halfSlots: 2), 0.0, accuracy: 1e-4)
-        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 13, centerHalfDeg: 13, stepDeg: 19, halfSlots: 2), 0.25, accuracy: 1e-4)
-        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 22.5, centerHalfDeg: 13, stepDeg: 19, halfSlots: 2), 0.5, accuracy: 1e-4)
-        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 32, centerHalfDeg: 13, stepDeg: 19, halfSlots: 2), 0.75, accuracy: 1e-4)
-        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: -41.5, centerHalfDeg: 13, stepDeg: 19, halfSlots: 2), -1.0, accuracy: 1e-4)
+        // Exact visual alignment for centerHalf=13, step=19, halfSlots=3 (6 actions + center Cancel)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 0, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 0.0, accuracy: 1e-4)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 13, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 1.0 / 6.0, accuracy: 1e-4)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 22.5, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 1.0 / 3.0, accuracy: 1e-4)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 32, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 0.5, accuracy: 1e-4)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 51, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 5.0 / 6.0, accuracy: 1e-4)
+        XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: -60.5, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), -1.0, accuracy: 1e-4)
 
-        // From Cancel, 12.5° stays Cancel; 13.5° enters +1 (index 2: switchApp)
-        XCTAssertNil(GestureTracker.linearSlotIndex(degrees: 12.5, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: nil, count: 4))
-        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 13.5, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: nil, count: 4), 2)
+        // Default 6 actions: [0 openGames, 1 toggleRememberApp, 2 restoreLastInput, 3 switchApp, 4 toggleTranslate, 5 openChrome]
+        XCTAssertEqual(GestureTracker.defaultActions.count, 6)
+        XCTAssertEqual(GestureTracker.defaultActions.first, .openGames)
+        XCTAssertEqual(GestureTracker.defaultActions.last, .openChrome)
 
-        // From +1 (index 2), dipping to 10.0° stays on +1; pulling back to 8.8° returns to Cancel
-        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 10.0, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 2, count: 4), 2)
-        XCTAssertNil(GestureTracker.linearSlotIndex(degrees: 8.8, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 2, count: 4))
+        // From Cancel, 12.5° stays Cancel; 13.5° enters +1 (index 3: switchApp)
+        XCTAssertNil(GestureTracker.linearSlotIndex(degrees: 12.5, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: nil, count: 6))
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 13.5, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: nil, count: 6), 3)
 
-        // From +1 (index 2), pushing to 35.0° (< 32 + 3.8) stays +1; pushing to 36.2° steps to +2 (index 3: toggleTranslate)
-        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 35.0, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 2, count: 4), 2)
-        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 36.2, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 2, count: 4), 3)
+        // From +1 (index 3), dipping to 10.0° stays on +1; pulling back to 8.8° returns to Cancel
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 10.0, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 3, count: 6), 3)
+        XCTAssertNil(GestureTracker.linearSlotIndex(degrees: 8.8, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 3, count: 6))
+
+        // From +1 (index 3), pushing to 35.0° (< 32 + 3.8) stays +1; pushing to 36.2° steps to +2 (index 4: toggleTranslate)
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 35.0, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 3, count: 6), 3)
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 36.2, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 3, count: 6), 4)
+
+        // From +2 (index 4), pushing past 51 + 3.8 = 54.8° enters +3 (index 5: openChrome)
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 54.0, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 4, count: 6), 4)
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: 55.2, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 4, count: 6), 5)
+
+        // Mirror on left side: -55.2° reaches -3 (index 0: openGames)
+        XCTAssertEqual(GestureTracker.linearSlotIndex(degrees: -55.2, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: 1, count: 6), 0)
     }
 
     func testGestureConfigOptionsSurviveSaveAndLoad() throws {
@@ -189,5 +202,25 @@ final class GestureTrackerTests: XCTestCase {
         let reloaded = AppConfig.load(from: configURL)
         XCTAssertFalse(reloaded.voiceGestureMenu)
         XCTAssertTrue(reloaded.gestureDebugLog)
+    }
+
+    func testGamesURLAppendsRemoteQueryParameter() throws {
+        let base = try XCTUnwrap(URL(string: "https://78.github.io/voicestick-games/"))
+        XCTAssertEqual(
+            MotionWebBridge.urlWithRemoteEnabled(base).absoluteString,
+            "https://78.github.io/voicestick-games/?remote=1"
+        )
+
+        let withWS = try XCTUnwrap(URL(string: "http://127.0.0.1:8788/?ws=ws://127.0.0.1:47892"))
+        let resolvedWithWS = MotionWebBridge.urlWithRemoteEnabled(withWS)
+        let items = URLComponents(url: resolvedWithWS, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertTrue(items.contains(URLQueryItem(name: "ws", value: "ws://127.0.0.1:47892")))
+        XCTAssertTrue(items.contains(URLQueryItem(name: "remote", value: "1")))
+
+        let explicitOff = try XCTUnwrap(URL(string: "https://78.github.io/voicestick-games/?remote=0"))
+        XCTAssertEqual(
+            MotionWebBridge.urlWithRemoteEnabled(explicitOff).absoluteString,
+            "https://78.github.io/voicestick-games/?remote=0"
+        )
     }
 }

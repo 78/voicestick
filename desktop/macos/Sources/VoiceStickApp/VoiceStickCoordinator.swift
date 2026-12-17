@@ -155,6 +155,7 @@ final class VoiceStickCoordinator {
     private let firmwareManifestCacheDuration: TimeInterval = 24 * 60 * 60
     private let secondaryButtonClicks = SecondaryButtonClicks()
     private var buttonPresses: [UUID: [String: UInt64]] = [:]
+    private var webOwnedButtonPresses: [UUID: Set<String>] = [:]
     private var nextUtteranceID: UInt32 = 1
     private var activeCaptureUtterance: [UUID: UInt32] = [:]
     private var activeCaptureAudioStreamID: [UUID: UInt16] = [:]
@@ -304,15 +305,7 @@ final class VoiceStickCoordinator {
             NSLog("Failed to start MotionWebBridge: %@", error.localizedDescription)
         }
         statusController.onOpenGames = { [weak self] in
-            guard let self else { return }
-            do {
-                try self.motionWebBridge.start { [weak self] in
-                    self?.isVoiceBusy() ?? true
-                }
-                self.motionWebBridge.openInBrowser()
-            } catch {
-                NSAlert(error: error).runModal()
-            }
+            self?.openGames(peripheralID: nil)
         }
         ble.onImuFrame = { [weak self] id, frame in
             self?.handleImuFrame(frame, from: id)
@@ -374,6 +367,7 @@ final class VoiceStickCoordinator {
 
         ble.onInputGap = { [weak self] peripheralID in
             self?.buttonPresses.removeValue(forKey: peripheralID)
+            self?.webOwnedButtonPresses.removeValue(forKey: peripheralID)
             self?.secondaryButtonClicks.cancelAll()
         }
 
@@ -393,6 +387,7 @@ final class VoiceStickCoordinator {
     func handleConnectionChange(_ connectedDevices: [ConnectedVoiceStickDevice]) {
         secondaryButtonClicks.removeDisconnected(isConnected: ble.isConnected)
         buttonPresses = buttonPresses.filter { ble.isConnected($0.key) }
+        webOwnedButtonPresses = webOwnedButtonPresses.filter { ble.isConnected($0.key) }
         activeCaptureUtterance = activeCaptureUtterance.filter { ble.isConnected($0.key) }
         activeCaptureAudioStreamID = activeCaptureAudioStreamID.filter { ble.isConnected($0.key) }
         if let shakePeripheralID, !ble.isConnected(shakePeripheralID) {
@@ -1070,6 +1065,8 @@ final class VoiceStickCoordinator {
     private func executeRadialGestureAction(_ action: RadialGestureAction, peripheralID: UUID) {
         let devID = deviceID(for: peripheralID)
         switch action {
+        case .openGames:
+            openGames(peripheralID: peripheralID)
         case .switchApp:
             switchToNextSavedApp(peripheralID: peripheralID)
         case .toggleTranslate:
@@ -1080,7 +1077,44 @@ final class VoiceStickCoordinator {
             }
         case .toggleRememberApp:
             toggleRememberCurrentAppUnconditional(peripheralID: peripheralID)
+        case .openChrome:
+            openGoogleChrome(peripheralID: peripheralID)
         }
+    }
+
+    private func openGames(peripheralID: UUID?) {
+        do {
+            try motionWebBridge.start { [weak self] in
+                self?.isVoiceBusy() ?? true
+            }
+            motionWebBridge.openInBrowser()
+            if let peripheralID {
+                statusController.showBriefNotice("→ VoiceStick Games", deviceID: deviceID(for: peripheralID))
+            }
+        } catch {
+            if let peripheralID {
+                NSLog("Failed to open VoiceStick Games: %@", error.localizedDescription)
+                statusController.showBriefNotice("Games Failed to Start", deviceID: deviceID(for: peripheralID))
+            } else {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    private func openGoogleChrome(peripheralID: UUID) {
+        let devID = deviceID(for: peripheralID)
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            statusController.showBriefNotice("Chrome Not Installed", deviceID: devID)
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, error in
+            if let error {
+                NSLog("Failed to open Google Chrome: %@", error.localizedDescription)
+            }
+        }
+        statusController.showBriefNotice("→ Google Chrome", deviceID: devID)
     }
 
     private func toggleRememberCurrentAppUnconditional(peripheralID: UUID) {
@@ -1151,7 +1185,20 @@ final class VoiceStickCoordinator {
             heldFor = nil
         }
 
-        let webOwnsButton = motionWebBridge.handleButton(button, from: peripheralID)
+        let webOwnsButton: Bool
+        if button.action == .down {
+            let owned = motionWebBridge.handleButton(button, from: peripheralID)
+            if owned {
+                webOwnedButtonPresses[peripheralID, default: []].insert(button.id)
+            } else {
+                webOwnedButtonPresses[peripheralID]?.remove(button.id)
+            }
+            webOwnsButton = owned
+        } else {
+            let owned = motionWebBridge.handleButton(button, from: peripheralID)
+            let wasOwnedOnDown = webOwnedButtonPresses[peripheralID]?.remove(button.id) != nil
+            webOwnsButton = owned || wasOwnedOnDown
+        }
         if button.id == "secondary", let heldFor, heldFor < 3_000 {
             motionWebBridge.identify(peripheralID)
         }

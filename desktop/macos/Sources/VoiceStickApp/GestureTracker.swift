@@ -2,35 +2,43 @@ import CoreGraphics
 import Foundation
 
 enum RadialGestureAction: String, CaseIterable, Equatable {
+    case openGames
     case toggleRememberApp
     case restoreLastInput
     case switchApp
     case toggleTranslate
+    case openChrome
 
     var title: String {
         switch self {
+        case .openGames: return "Games"
         case .toggleRememberApp: return "Pin App"
         case .restoreLastInput: return "Restore Last"
         case .switchApp: return "Switch App"
         case .toggleTranslate: return "Translate"
+        case .openChrome: return "Chrome"
         }
     }
 
     var subtitle: String {
         switch self {
+        case .openGames: return "VoiceStick Games"
         case .toggleRememberApp: return "Save / Remove"
         case .restoreLastInput: return "Previous Draft"
         case .switchApp: return "Next Saved App"
         case .toggleTranslate: return "Toggle Translate"
+        case .openChrome: return "Google Chrome"
         }
     }
 
     var symbolName: String {
         switch self {
+        case .openGames: return "gamecontroller.fill"
         case .toggleRememberApp: return "pin.circle"
         case .restoreLastInput: return "arrow.uturn.backward.circle"
         case .switchApp: return "rectangle.2.swap"
         case .toggleTranslate: return "character.book.closed"
+        case .openChrome: return "globe"
         }
     }
 }
@@ -220,7 +228,7 @@ final class GestureTracker {
     }
 
     /// Default left-to-right action layout around center Cancel:
-    /// [-2 Pin App] [-1 Restore Last] (0 Cancel) [+1 Switch App] [+2 Translate]
+    /// [-3 Games] [-2 Pin App] [-1 Restore Last] (0 Cancel) [+1 Switch App] [+2 Translate] [+3 Chrome]
     static let defaultActions: [RadialGestureAction] = RadialGestureAction.allCases
 
     let actions: [RadialGestureAction]
