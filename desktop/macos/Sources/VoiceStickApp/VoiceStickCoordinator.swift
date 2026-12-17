@@ -157,6 +157,7 @@ final class VoiceStickCoordinator {
     private var buttonPresses: [UUID: [String: UInt64]] = [:]
     private var nextUtteranceID: UInt32 = 1
     private var activeCaptureUtterance: [UUID: UInt32] = [:]
+    private var activeCaptureAudioStreamID: [UUID: UInt16] = [:]
     private var shakePeripheralID: UUID?
     private var shakeDetector = ShakeDetector()
     private var shakeReadyAt: TimeInterval = 0
@@ -380,15 +381,8 @@ final class VoiceStickCoordinator {
             self?.handleAudioFrame(frame, peripheralID: peripheralID)
         }
 
-        ble.onStreamClosed = { [weak self] peripheralID, streamID, reason in
-            guard let self else { return }
-            NSLog("BLE stream closed id=\(streamID) reason=\(reason) dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown")")
-            if self.activeCaptureUtterance.removeValue(forKey: peripheralID) != nil {
-                self.handleCaptureStop(peripheralID: peripheralID, reason: "stream_closed")
-            }
-            if self.shakePeripheralID == peripheralID && reason != "ota" {
-                self.stopShakeConfirmation()
-            }
+        ble.onStreamClosed = { [weak self] peripheralID, streamID, kind, reason in
+            self?.handleStreamClosed(peripheralID: peripheralID, streamID: streamID, kind: kind, reason: reason)
         }
 
         ble.start()
@@ -400,6 +394,7 @@ final class VoiceStickCoordinator {
         secondaryButtonClicks.removeDisconnected(isConnected: ble.isConnected)
         buttonPresses = buttonPresses.filter { ble.isConnected($0.key) }
         activeCaptureUtterance = activeCaptureUtterance.filter { ble.isConnected($0.key) }
+        activeCaptureAudioStreamID = activeCaptureAudioStreamID.filter { ble.isConnected($0.key) }
         if let shakePeripheralID, !ble.isConnected(shakePeripheralID) {
             stopShakeConfirmation()
         }
@@ -444,6 +439,7 @@ final class VoiceStickCoordinator {
             subtitleCycles.removeAll()
             activeSubtitleSessions.removeAll()
             activeCaptureUtterance.removeAll()
+            activeCaptureAudioStreamID.removeAll()
             mainInputState = .ready
             pendingPasteState = .idle
             debugAudioRecorder.discard()
@@ -884,9 +880,41 @@ final class VoiceStickCoordinator {
         stopGestureImuOnly()
     }
 
+    func handleStreamClosed(
+        peripheralID: UUID,
+        streamID: UInt16,
+        kind: ClosedStreamKind,
+        reason: String
+    ) {
+        let dev = deviceID(for: peripheralID) ?? "unknown"
+        Logger(subsystem: "app.voicestick.mac", category: "connection")
+            .notice("BLE stream closed id=\(streamID, privacy: .public) kind=\(kind.rawValue, privacy: .public) reason=\(reason, privacy: .public) dev=VS-\(dev, privacy: .public)")
+        NSLog("BLE stream closed id=\(streamID) kind=\(kind.rawValue) reason=\(reason) dev=VS-\(dev)")
+
+        let isAudioStream = kind == .audioIn || activeCaptureAudioStreamID[peripheralID] == streamID
+        if isAudioStream, activeCaptureUtterance.removeValue(forKey: peripheralID) != nil {
+            activeCaptureAudioStreamID.removeValue(forKey: peripheralID)
+            handleCaptureStop(peripheralID: peripheralID, reason: "stream_closed")
+        }
+
+        if kind == .imu || (!isAudioStream && kind == .unknown) {
+            if gesturePeripheralID == peripheralID {
+                if gestureTracker.phase == .radial {
+                    abortGestureMonitoring(outcome: "imu_stream_closed")
+                } else {
+                    finishGestureMonitoringForVoice(outcome: "imu_stream_closed")
+                }
+            }
+            if shakePeripheralID == peripheralID && reason != "ota" {
+                stopShakeConfirmation()
+            }
+        }
+    }
+
     private func finishGestureMonitoringForVoice(outcome: String) {
-        guard gesturePeripheralID != nil else { return }
+        guard let id = gesturePeripheralID else { return }
         stopGestureImuOnly()
+        statusController.updateListeningGesturePull(offset: .zero, progress: 0, deviceID: deviceID(for: id))
         gestureDebugLogger.endSession(outcome: outcome, action: nil, partialCharCount: gesturePartialCharCount)
         gesturePeripheralID = nil
         pendingSelectionHaptic = nil
@@ -1002,6 +1030,7 @@ final class VoiceStickCoordinator {
 
     private func cancelVoiceForGesture(peripheralID: UUID) {
         activeCaptureUtterance.removeValue(forKey: peripheralID)
+        activeCaptureAudioStreamID.removeValue(forKey: peripheralID)
         cancelAudioEndTimeout()
         asr.cancel()
         debugAudioRecorder.discard()
@@ -1304,6 +1333,7 @@ final class VoiceStickCoordinator {
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }
             activeCaptureUtterance[peripheralID] = utteranceID
+            activeCaptureAudioStreamID[peripheralID] = frame.streamID
             handlePrimaryButtonDown(
                 sessionID: utteranceID, peripheralID: peripheralID, startTimestampMs: frame.timestampMs
             )
@@ -1315,6 +1345,7 @@ final class VoiceStickCoordinator {
         guard let utteranceID = activeCaptureUtterance[peripheralID] else { return }
         if frame.isEnd {
             activeCaptureUtterance.removeValue(forKey: peripheralID)
+            activeCaptureAudioStreamID.removeValue(forKey: peripheralID)
         }
 
         if subtitleCycle(peripheralID: peripheralID, sessionID: utteranceID) != nil {

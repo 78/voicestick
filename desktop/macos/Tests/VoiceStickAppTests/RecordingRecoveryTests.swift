@@ -133,6 +133,39 @@ final class RecordingRecoveryTests: XCTestCase {
         XCTAssertEqual(asr.startCount, 1)
     }
 
+    func testImuStreamClosedDuringRecordingDoesNotInterruptAudioCapture() {
+        let asr = RecordingASR()
+        let coordinator = makeCoordinator(asr: asr)
+        sendFrame(to: coordinator, seq: 0, at: 1_000, flags: BleProtocol.audioFlagStart)
+        sendFrame(to: coordinator, seq: 1, at: 1_060, payload: Data([1]))
+
+        // IMU stream (different stream ID) failing mid-utterance must never stop audio capture.
+        coordinator.handleStreamClosed(peripheralID: peripheralID, streamID: 2, kind: .imu, reason: "error")
+        coordinator.handleStreamClosed(peripheralID: peripheralID, streamID: 99, kind: .unknown, reason: "error")
+
+        sendFrame(to: coordinator, seq: 2, at: 1_600, payload: Data([2]))
+        XCTAssertEqual(asr.startCount, 1)
+        XCTAssertEqual(asr.finalChunkCount, 0)
+        XCTAssertEqual(asr.cancelCount, 0)
+
+        sendFrame(to: coordinator, seq: 3, at: 1_660, flags: BleProtocol.audioFlagEnd)
+        XCTAssertEqual(asr.finalChunkCount, 1)
+        XCTAssertEqual(asr.cancelCount, 0)
+    }
+
+    func testAudioStreamClosedDuringRecordingStopsCapture() {
+        let asr = RecordingASR()
+        let coordinator = makeCoordinator(asr: asr)
+        sendRecording(to: coordinator)
+        XCTAssertEqual(asr.startCount, 1)
+        XCTAssertEqual(asr.finalChunkCount, 0)
+
+        coordinator.handleStreamClosed(peripheralID: peripheralID, streamID: 1, kind: .audioIn, reason: "error")
+        // Further frames on the dead capture are ignored once closed.
+        sendFrame(to: coordinator, seq: 3, at: 1_700, flags: BleProtocol.audioFlagEnd)
+        XCTAssertEqual(asr.finalChunkCount, 0)
+    }
+
     private func makeCoordinator(target: OutputTarget = .focusedApp, asr: RecordingASR) -> VoiceStickCoordinator {
         var config = AppConfig.defaults
         config.pairedDeviceIDs = ["AAAA"]

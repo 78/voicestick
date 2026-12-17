@@ -19,6 +19,13 @@ struct FirmwareUpdateProgress {
     }
 }
 
+enum ClosedStreamKind: String {
+    case input
+    case audioIn = "audio_in"
+    case imu
+    case unknown
+}
+
 final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     enum FirmwareUpdateError: LocalizedError {
         case noConnectedDevice
@@ -162,7 +169,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     var onInputGap: ((UUID) -> Void)?
     var onAudioFrame: ((UUID, AudioStreamFrame) -> Void)?
     var onImuFrame: ((UUID, ImuStreamFrame) -> Void)?
-    var onStreamClosed: ((UUID, UInt16, String) -> Void)?
+    var onStreamClosed: ((UUID, UInt16, ClosedStreamKind, String) -> Void)?
 
     var motionInputs: [MotionDevice] {
         sessions.compactMap { id, session in
@@ -1119,16 +1126,29 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         case .batteryChanged(let status):
             onBatteryChanged?(peripheralID, status)
         case .streamClosed(let streamID, let reason):
-            if session.inputStreamID == streamID { session.inputStreamID = nil }
+            let closedInput = session.inputStreamID == streamID
+            if closedInput { session.inputStreamID = nil }
+            let closedAudio = session.audioInput?.streamID == streamID
             session.audioInput?.closed(streamID)
-            if session.imuStreamID == streamID {
+            let closedImu = session.imuStreamID == streamID
+            if closedImu {
                 session.imuStreamID = nil
                 session.imuIncludeGyro = false
                 session.imuRateHz = 0
                 session.imuIsButtonHold = false
                 session.imuHoldButton = ""
             }
-            onStreamClosed?(peripheralID, streamID, reason)
+            let kind: ClosedStreamKind
+            if closedAudio {
+                kind = .audioIn
+            } else if closedImu {
+                kind = .imu
+            } else if closedInput {
+                kind = .input
+            } else {
+                kind = .unknown
+            }
+            onStreamClosed?(peripheralID, streamID, kind, reason)
         case .unknownEvent:
             break
         }

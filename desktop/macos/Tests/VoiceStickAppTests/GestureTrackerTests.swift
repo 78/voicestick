@@ -41,12 +41,29 @@ final class GestureTrackerTests: XCTestCase {
             _ = tracker.pushSample(ax: 0, ay: 1, az: 0, gx: 0, gy: 0, gz: 0, deviceMs: devMs, now: t)
         }
 
+        // Small 1-2 cm nudge (gentle accel + mild gyro) must NOT open the menu
+        for i in 0..<8 {
+            t += 0.02
+            devMs &+= 20
+            let gy = i < 4 ? 175.0 : -130.0
+            let ax = i < 4 ? 0.65 : -0.65
+            let u = tracker.pushSample(ax: ax, ay: 1, az: 0, gx: 0, gy: gy, gz: 0, deviceMs: devMs, now: t)
+            XCTAssertEqual(u?.phase, .armed, "Small 1-2 cm hand nudge must not trigger horizontal shake")
+        }
+
+        // Wait past shake window before deliberate shake
+        for _ in 0..<25 {
+            t += 0.02
+            devMs &+= 20
+            _ = tracker.pushSample(ax: 0, ay: 1, az: 0, gx: 0, gy: 0, gz: 0, deviceMs: devMs, now: t)
+        }
+
         // Crisp left-right horizontal gyro shake opens centered at Cancel
         var entered = false
         for i in 0..<8 {
             t += 0.02
             devMs &+= 20
-            let gy = i < 4 ? 210.0 : -180.0
+            let gy = i < 4 ? 310.0 : -220.0
             let u = tracker.pushSample(ax: 0, ay: 1, az: 0, gx: 0, gy: gy, gz: 0, deviceMs: devMs, now: t)
             if u?.enteredRadial == true {
                 entered = true
@@ -96,7 +113,7 @@ final class GestureTrackerTests: XCTestCase {
         }
 
         var entered = false
-        let shakeAx: [Double] = [0.0, 0.95, 0.95, 0.1, -0.75, 0.0]
+        let shakeAx: [Double] = [0.0, 1.15, 1.15, 0.1, -1.10, 0.0]
         for ax in shakeAx {
             t += 0.02
             devMs &+= 20

@@ -81,83 +81,79 @@ struct OneEuroFilter {
 /// ignores vertical up/down lifts & nods while catching left-right shakes across any grip angle
 /// via horizontal-plane acceleration reversal and world-horizontal angular velocity reversal.
 struct HorizontalShakeDetector {
-    let minHorizAccelDeltaG: Double
+    private struct AccelPeak {
+        let deviceMs: UInt32
+        let ax: Double
+        let az: Double
+        let mag: Double
+    }
+
+    let minSideAccelG: Double
+    let minSwingAccelG: Double
     let gyroPeakDps: Double
     let gyroReverseDps: Double
-    let minTurnMs: UInt32
+    let minAccelTurnMs: UInt32
+    let minGyroTurnMs: UInt32
     let accelWindowMs: UInt32
     let gyroWindowMs: UInt32
 
-    private var hasPrevAccel = false
-    private var prevAhX = 0.0, prevAhY = 0.0, prevAhZ = 0.0
-    private var peakDx = 0.0, peakDy = 0.0, peakDz = 0.0
-    private var accelPeakArmed = false
-    private var accelStartedMs: UInt32 = 0
-    private var accelLastPeakMs: UInt32 = 0
-
+    private var recentAccelPeaks: [AccelPeak] = []
     private var gyroPosMs: UInt32?
     private var gyroNegMs: UInt32?
 
     init(
-        minHorizAccelDeltaG: Double = 0.60,
-        gyroPeakDps: Double = 160.0,
-        gyroReverseDps: Double = 100.0,
-        minTurnMs: UInt32 = 45,
-        accelWindowMs: UInt32 = 550,
-        gyroWindowMs: UInt32 = 450
+        minSideAccelG: Double = 0.90,
+        minSwingAccelG: Double = 2.05,
+        gyroPeakDps: Double = 275.0,
+        gyroReverseDps: Double = 190.0,
+        minAccelTurnMs: UInt32 = 45,
+        minGyroTurnMs: UInt32 = 55,
+        accelWindowMs: UInt32 = 420,
+        gyroWindowMs: UInt32 = 380
     ) {
-        self.minHorizAccelDeltaG = minHorizAccelDeltaG
+        self.minSideAccelG = minSideAccelG
+        self.minSwingAccelG = minSwingAccelG
         self.gyroPeakDps = gyroPeakDps
         self.gyroReverseDps = gyroReverseDps
-        self.minTurnMs = minTurnMs
+        self.minAccelTurnMs = minAccelTurnMs
+        self.minGyroTurnMs = minGyroTurnMs
         self.accelWindowMs = accelWindowMs
         self.gyroWindowMs = gyroWindowMs
     }
 
     mutating func reset() {
-        hasPrevAccel = false
-        accelPeakArmed = false
+        recentAccelPeaks.removeAll(keepingCapacity: true)
         gyroPosMs = nil
         gyroNegMs = nil
     }
 
     var isHalfwayArmed: Bool {
-        accelPeakArmed || gyroPosMs != nil || gyroNegMs != nil
+        !recentAccelPeaks.isEmpty || gyroPosMs != nil || gyroNegMs != nil
     }
 
-    /// Feeds horizontal-plane acceleration `ah` (gravity component removed) and world-horizontal
-    /// angular rate `horizDps`. Returns `"horiz_accel"` or `"horiz_gyro"` when a left-right shake completes.
+    /// Feeds world-horizontal linear acceleration `(awX, awZ)` (in g) and clean world-horizontal
+    /// angular rate `horizDps` (in deg/s). Returns `"horiz_accel"` or `"horiz_gyro"` on a deliberate shake.
     mutating func push(
-        ahX: Double, ahY: Double, ahZ: Double,
+        awX: Double, awZ: Double,
         horizDps: Double,
         deviceMs: UInt32
     ) -> String? {
-        if !hasPrevAccel {
-            hasPrevAccel = true
-            prevAhX = ahX; prevAhY = ahY; prevAhZ = ahZ
-        } else {
-            if accelPeakArmed, (deviceMs &- accelStartedMs) > accelWindowMs {
-                accelPeakArmed = false
-            }
-            let dx = ahX - prevAhX
-            let dy = ahY - prevAhY
-            let dz = ahZ - prevAhZ
-            prevAhX = ahX; prevAhY = ahY; prevAhZ = ahZ
-            let th2 = minHorizAccelDeltaG * minHorizAccelDeltaG
-            let d2 = dx * dx + dy * dy + dz * dz
-            if d2 >= th2 {
-                if !accelPeakArmed {
-                    peakDx = dx; peakDy = dy; peakDz = dz
-                    accelPeakArmed = true
-                    accelStartedMs = deviceMs
-                    accelLastPeakMs = deviceMs
-                } else if (deviceMs &- accelLastPeakMs) >= minTurnMs {
-                    let dot = dx * peakDx + dy * peakDy + dz * peakDz
-                    if dot < -0.5 * th2 {
+        recentAccelPeaks.removeAll { (deviceMs &- $0.deviceMs) > accelWindowMs }
+        let mag = hypot(awX, awZ)
+        if mag >= minSideAccelG {
+            for prior in recentAccelPeaks {
+                let dt = deviceMs &- prior.deviceMs
+                if dt >= minAccelTurnMs {
+                    let cosAngle = (awX * prior.ax + awZ * prior.az) / max(1e-6, mag * prior.mag)
+                    if cosAngle <= -0.35 && hypot(awX - prior.ax, awZ - prior.az) >= minSwingAccelG {
                         reset()
                         return "horiz_accel"
                     }
                 }
+            }
+            recentAccelPeaks.append(AccelPeak(deviceMs: deviceMs, ax: awX, az: awZ, mag: mag))
+            if recentAccelPeaks.count > 24 {
+                recentAccelPeaks.removeFirst(recentAccelPeaks.count - 24)
             }
         }
 
@@ -193,7 +189,7 @@ struct HorizontalShakeDetector {
     private func withinGyroWindow(_ now: UInt32, since prior: UInt32?) -> Bool {
         guard let prior else { return false }
         let dt = now &- prior
-        return dt >= minTurnMs && dt <= gyroWindowMs
+        return dt >= minGyroTurnMs && dt <= gyroWindowMs
     }
 }
 
@@ -389,24 +385,22 @@ final class GestureTracker {
         let gey = qw * qw - qx * qx + qy * qy - qz * qz
         let gez = 2.0 * (qy * qz - qw * qx)
 
-        // World-horizontal angular velocity (vertical pitch completely discarded)
+        // World-horizontal angular velocity without double-counting gz when held tilted (~45°)
         let yawWorld = gx * gex + gy * gey + gz * gez
         let uprightFactor = max(0.0, min(1.0, gey))
-        // Keep full upright roll assist for shake-to-open detection.
-        let shakeHoriz = yawWorld + 0.58 * uprightFactor * gz
-        // Avoid double-counting gz during menu selection when held tilted (~45° where |gez| is already large).
-        let selectHoriz = yawWorld + max(0.0, 0.35 - abs(gez)) * uprightFactor * gz
+        let horizDps = yawWorld + max(0.0, 0.35 - abs(gez)) * uprightFactor * gz
 
-        let fHoriz = filterX.filter(selectHoriz, dt: dt)
+        let fHoriz = filterX.filter(horizDps, dt: dt)
         let deadzone = 1.2
         let wx = abs(fHoriz) < deadzone ? 0.0 : (abs(fHoriz) - deadzone) * (fHoriz >= 0 ? 1.0 : -1.0)
         let rateX = -wx
 
-        // Horizontal-plane linear acceleration (gravity component removed)
-        let aDotG = ax * gex + ay * gey + az * gez
-        let ahX = ax - aDotG * gex
-        let ahY = ay - aDotG * gey
-        let ahZ = az - aDotG * gez
+        // World-horizontal linear acceleration (rotate body accel by q; gravity lies purely on world +Y)
+        let tx = 2.0 * (qy * az - qz * ay)
+        let ty = 2.0 * (qz * ax - qx * az)
+        let tz = 2.0 * (qx * ay - qy * ax)
+        let awX = ax + qw * tx + (qy * tz - qz * ty)
+        let awZ = az + qw * tz + (qx * ty - qy * tx)
 
         let elapsedMs = (now - armStartUptime) * 1000.0
         var enteredRadial = false
@@ -415,8 +409,8 @@ final class GestureTracker {
         if phase == .armed {
             if elapsedMs >= clickImpulseIgnoreMs, !speechLocked {
                 if let reason = shakeDetector.push(
-                    ahX: ahX, ahY: ahY, ahZ: ahZ,
-                    horizDps: shakeHoriz,
+                    awX: awX, awZ: awZ,
+                    horizDps: horizDps,
                     deviceMs: deviceMs
                 ) {
                     phase = .radial
