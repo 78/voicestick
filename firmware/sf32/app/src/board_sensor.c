@@ -145,7 +145,7 @@ void board_probe(void)
     if (ack == 1)
     {
         bus = rt_i2c_bus_device_find("i2c2");
-        struct rt_i2c_configuration config = {.max_hz = 400000, .timeout = 20};
+        struct rt_i2c_configuration config = {.max_hz = 400000, .timeout = 200};
         if (!bus || rt_device_open((rt_device_t)bus, RT_DEVICE_FLAG_RDWR) != RT_EOK)
             return;
         if (rt_i2c_configure(bus, &config) != RT_EOK)
@@ -191,7 +191,7 @@ static bool configure_imu(void)
 {
     if (needs_init)
     {
-        rt_thread_mdelay(3);
+        rt_thread_mdelay(5);
         HAL_PIN_Set(PAD_PA41, I2C2_SCL, PIN_PULLUP, 1);
         HAL_PIN_Set(PAD_PA42, I2C2_SDA, PIN_PULLUP, 1);
     }

@@ -401,7 +401,7 @@ bool voice_rpc_init(void)
     {
         rt_event_init(&imu_event, "vs_imue", RT_IPC_FLAG_FIFO);
         rt_thread_t thread = rt_thread_create("vs_imu", imu_worker, RT_NULL,
-                                              2048, RT_MAIN_THREAD_PRIORITY + 1, 10);
+                                              2048, RT_MAIN_THREAD_PRIORITY, 5);
         if (thread)
         {
             imu_worker_started = true;
