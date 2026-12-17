@@ -37,6 +37,9 @@ final class MotionWebBridge {
     private var streaming = Set<UUID>()
     private var unavailable = Set<UUID>()
     private var unavailableSince: [UUID: TimeInterval] = [:]
+    private var claimArmed = false
+    private var claimRole: MotionRole = .racket
+    private var suppressedPrimaryUpDeviceID: UUID?
     private var voiceBusy: (() -> Bool)?
     var onDeviceReleased: ((UUID) -> Void)?
 
@@ -176,6 +179,13 @@ final class MotionWebBridge {
         activeClient != nil && ((lastFrame[id] != nil && bindings.role(for: id) != nil) || probing.contains(id))
     }
 
+    func willClaimPrimaryPress(from id: UUID) -> Bool {
+        activeClient != nil &&
+            claimArmed &&
+            voiceBusy?() == false &&
+            ble.motionInputs.contains(where: { $0.id == id })
+    }
+
     func identify(_ id: UUID) {
         guard activeClient != nil, !bindings.roles.isEmpty,
               ble.motionInputs.contains(where: { $0.id == id }),
@@ -185,7 +195,40 @@ final class MotionWebBridge {
     }
 
     func handleButton(_ button: ButtonInput, from id: UUID) -> Bool {
-        guard activeClient != nil, lastFrame[id] != nil, bindings.role(for: id) != nil else { return false }
+        guard activeClient != nil else { return false }
+
+        if button.id == "primary" {
+            if button.action == .down, willClaimPrimaryPress(from: id) {
+                claimArmed = false
+                suppressedPrimaryUpDeviceID = id
+                join = nil
+                unavailable.removeAll()
+                let role = claimRole
+                if bindings.roles != [role] {
+                    bindings = MotionBindings()
+                }
+                _ = bindings.apply(
+                    InputRequest(roles: [role], assignments: [role.rawValue: id]),
+                    devices: ble.motionInputs
+                )
+                updateSession()
+                ble.triggerHaptic(intensity: 0.65, durationMs: 16, freqHz: 170, brake: 1, to: id)
+                let deviceName = ble.motionInputs.first(where: { $0.id == id })?.name ?? ""
+                sendJSONObject([
+                    "type": "claimed",
+                    "deviceId": id.uuidString,
+                    "deviceName": deviceName,
+                    "role": role.rawValue
+                ])
+                return true
+            }
+            if button.action == .up, suppressedPrimaryUpDeviceID == id {
+                suppressedPrimaryUpDeviceID = nil
+                return true
+            }
+        }
+
+        guard lastFrame[id] != nil, bindings.role(for: id) != nil else { return false }
         let payload: [String: Any] = [
             "type": "button",
             "deviceId": id.uuidString,
@@ -459,7 +502,26 @@ final class MotionWebBridge {
                     ble.triggerHaptic(intensity: intensity, durationMs: durationMs, freqHz: freqHz, brake: brake, to: id)
                 }
                 return
+            case "arm_claim":
+                if !bindings.roles.isEmpty {
+                    _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
+                                       devices: ble.motionInputs)
+                }
+                join = nil
+                unavailable.removeAll()
+                claimArmed = true
+                if let rawRole = json["role"] as? String, let parsed = MotionRole(rawValue: rawRole) {
+                    claimRole = parsed
+                } else {
+                    claimRole = .racket
+                }
+                suppressedPrimaryUpDeviceID = nil
+                updateSession()
+                sendJSONObject(["type": "claim_armed", "role": claimRole.rawValue])
+                return
             case "release":
+                claimArmed = false
+                suppressedPrimaryUpDeviceID = nil
                 if !bindings.roles.isEmpty {
                     _ = bindings.apply(InputRequest(roles: bindings.roles, assignments: [:]),
                                        devices: ble.motionInputs)
@@ -476,6 +538,8 @@ final class MotionWebBridge {
         // Standard InputRequest (same Codable format as MotionGameSession)
         if let request = try? JSONDecoder().decode(InputRequest.self, from: data),
            bindings.apply(request, devices: ble.motionInputs) {
+            claimArmed = false
+            suppressedPrimaryUpDeviceID = nil
             if request.swingToJoin == true {
                 join = SwingJoin(roles: request.roles)
                 unavailable.removeAll()
@@ -632,6 +696,8 @@ final class MotionWebBridge {
         join = nil
         bindings = MotionBindings()
         unavailable.removeAll()
+        claimArmed = false
+        suppressedPrimaryUpDeviceID = nil
         inFlightBinaryFrames = 0
         let old = activeClient
         activeClient = nil

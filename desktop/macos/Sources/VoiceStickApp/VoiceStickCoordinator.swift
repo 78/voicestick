@@ -1375,7 +1375,10 @@ final class VoiceStickCoordinator {
 
     func handleAudioFrame(_ frame: AudioStreamFrame, peripheralID: UUID) {
         if frame.isStart {
-            guard pendingPasteState.isIdle, gestureTracker.phase != .radial else { return }
+            guard pendingPasteState.isIdle,
+                  gestureTracker.phase != .radial,
+                  !motionWebBridge.ownsDevice(peripheralID),
+                  !motionWebBridge.willClaimPrimaryPress(from: peripheralID) else { return }
             let utteranceID = nextUtteranceID
             nextUtteranceID &+= 1
             if nextUtteranceID == 0 { nextUtteranceID = 1 }
