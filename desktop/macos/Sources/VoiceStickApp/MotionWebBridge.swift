@@ -551,9 +551,11 @@ final class MotionWebBridge {
                 activeRoles[id] = role
                 lastFrame[id] = now
                 probeDetectors.removeValue(forKey: id)
+                // Start 100 Hz IMU first so SF32 switches out of idle slave_latency (~1.86 s)
+                // into fast LINK_GAME (15 ms) immediately before stopAudioIn follows.
+                ble.startImu(includeGyro: true, rateHz: 100, leaseMs: 3000, to: id)
                 ble.stopAudioIn(for: id)
                 ble.setDisplay(scene: "idle", text: Self.roleLabel(role), to: id)
-                ble.startImu(includeGyro: true, rateHz: 100, leaseMs: 3000, to: id)
             }
         }
         publishRoster()

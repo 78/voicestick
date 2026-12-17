@@ -649,7 +649,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             )
             return
         }
-        if let existing = session.imuStreamID {
+        // SF32 firmware lets an immediate IMU stream.start supersede an idle armed
+        // button_hold stream directly, avoiding an extra ~1.86 s idle BLE latency round trip.
+        let supersededHoldStreamID: UInt16?
+        if let existing = session.imuStreamID, !session.imuIsButtonHold {
             session.imuInFlight = true
             session.imuStreamID = nil
             session.imuIncludeGyro = false
@@ -668,6 +671,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 self.drainPendingImuRequest(for: peripheralID)
             }
             return
+        } else {
+            supersededHoldStreamID = session.imuIsButtonHold ? session.imuStreamID : nil
         }
 
         session.imuInFlight = true
@@ -693,6 +698,20 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     completion?(false)
                 }
             case .failure(let error):
+                if let holdSid = supersededHoldStreamID,
+                   session.imuStreamID == holdSid,
+                   (error as? RpcError)?.code == "busy" {
+                    session.imuIsButtonHold = false
+                    session.imuHoldButton = ""
+                    self.startImu(
+                        includeGyro: includeGyro,
+                        rateHz: rateHz,
+                        leaseMs: leaseMs,
+                        to: peripheralID,
+                        completion: completion
+                    )
+                    return
+                }
                 NSLog("BLE startImu failed dev=VS-\(self.deviceID(for: peripheralID) ?? "unknown"): \(error.localizedDescription)")
                 completion?(false)
             }
