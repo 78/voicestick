@@ -17,9 +17,17 @@ final class MotionWebBridge {
     private let ble: BleCentral
     private let queue = DispatchQueue(label: "VoiceStickApp.MotionWebBridge")
 
+    private struct NativeClient {
+        let id: Int
+        let sendText: (String) -> Void
+        let sendBinary: (Data) -> Void
+        let onClosed: () -> Void
+    }
+
     private var httpListener: NWListener?
     private var wsListener: NWListener?
     private var activeClient: NWConnection?
+    private var nativeClient: NativeClient?
     private var activeClientOrigin: String?
     private var pendingOriginsByToken: [String: (origin: String, createdAt: TimeInterval)] = [:]
     private var sessionAuthorizedOrigins = Set<String>()
@@ -46,6 +54,7 @@ final class MotionWebBridge {
     private var suppressedPrimaryUpDeviceID: UUID?
     private var voiceBusy: (() -> Bool)?
     var onDeviceReleased: ((UUID) -> Void)?
+    var onCloseGameWindow: (() -> Void)?
 
     private(set) var isRunning = false
     let httpPort: UInt16
@@ -95,7 +104,7 @@ final class MotionWebBridge {
         }
     }
 
-    var hasActiveClient: Bool { activeClient != nil }
+    var hasActiveClient: Bool { activeClient != nil || nativeClient != nil }
 
     func start(voiceBusy: @escaping () -> Bool) throws {
         self.voiceBusy = voiceBusy
@@ -117,13 +126,58 @@ final class MotionWebBridge {
         }
     }
 
+    func attachNativeClient(
+        id: Int,
+        origin: String,
+        sendText: @escaping (String) -> Void,
+        sendBinary: @escaping (Data) -> Void,
+        onClosed: @escaping () -> Void
+    ) {
+        let normalized = Self.normalizeOrigin(origin)
+        // Only send `superseded` when displacing an external browser WS; same-window
+        // WKWebView navigation (Lobby -> Tennis) should hand over silently.
+        let displacingExternalBrowser = activeClient != nil
+        disconnectClient(notifySuperseded: displacingExternalBrowser, immediateRelease: false)
+        nativeClient = NativeClient(id: id, sendText: sendText, sendBinary: sendBinary, onClosed: onClosed)
+        activeClientOrigin = normalized
+        inFlightBinaryFrames = 0
+        startHeartbeat()
+        sendJSONObject([
+            "type": "welcome",
+            "protocol": 1,
+            "sampleRateHz": 100,
+            "imuCoordinateFrame": ImuCapabilities.standardCoordinateFrame,
+            "origin": normalized,
+            "hostUptime": ProcessInfo.processInfo.systemUptime
+        ])
+        updateSession()
+    }
+
+    func receiveNativeClientText(_ text: String, id: Int) {
+        guard nativeClient?.id == id else { return }
+        handleClientTextMessage(Data(text.utf8))
+    }
+
+    func detachNativeClient(id: Int, immediateRelease: Bool = false) {
+        guard nativeClient?.id == id else { return }
+        disconnectClient(immediateRelease: immediateRelease)
+    }
+
     func releaseMotionClient() {
         DispatchQueue.main.async { [weak self] in
             self?.disconnectClient(immediateRelease: true)
         }
     }
 
-    func openInBrowser() {
+    func trustOriginForSession(_ url: URL) {
+        let origin = Self.normalizeOrigin(url.absoluteString)
+        guard !origin.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.sessionAuthorizedOrigins.insert(origin)
+        }
+    }
+
+    func resolvedGamesURL() -> URL {
         let baseURL: URL
         if let custom = ProcessInfo.processInfo.environment["VOICESTICK_GAMES_URL"],
            !custom.isEmpty,
@@ -132,7 +186,11 @@ final class MotionWebBridge {
         } else {
             baseURL = AppConfig.gamesURL
         }
-        NSWorkspace.shared.open(Self.urlWithRemoteEnabled(baseURL))
+        return Self.urlWithRemoteEnabled(baseURL)
+    }
+
+    func openInBrowser() {
+        NSWorkspace.shared.open(resolvedGamesURL())
     }
 
     static func urlWithRemoteEnabled(_ url: URL) -> URL {
@@ -159,7 +217,7 @@ final class MotionWebBridge {
     }
 
     func receive(_ frame: ImuStreamFrame, from id: UUID) {
-        guard activeClient != nil else { return }
+        guard hasActiveClient else { return }
         if probing.contains(id), let join, voiceBusy?() == false, frame.hasGyro,
            let gyroScale = ble.deviceInfo(for: id)?.streams?.imu?.gyroLsbPerDps {
             var detector = probeDetectors[id] ?? SwingProbeDetector()
@@ -180,11 +238,11 @@ final class MotionWebBridge {
     }
 
     func ownsDevice(_ id: UUID) -> Bool {
-        activeClient != nil && ((lastFrame[id] != nil && bindings.role(for: id) != nil) || probing.contains(id))
+        hasActiveClient && ((lastFrame[id] != nil && bindings.role(for: id) != nil) || probing.contains(id))
     }
 
     func willClaimPrimaryPress(from id: UUID) -> Bool {
-        activeClient != nil &&
+        hasActiveClient &&
             claimArmed &&
             voiceBusy?() == false &&
             bindings.role(for: id) == nil &&
@@ -192,7 +250,7 @@ final class MotionWebBridge {
     }
 
     func identify(_ id: UUID) {
-        guard activeClient != nil, !bindings.roles.isEmpty,
+        guard hasActiveClient, !bindings.roles.isEmpty,
               ble.motionInputs.contains(where: { $0.id == id }),
               lastFrame[id] != nil || voiceBusy?() == false else { return }
         let payload: [String: Any] = ["type": "identify", "deviceId": id.uuidString]
@@ -200,7 +258,7 @@ final class MotionWebBridge {
     }
 
     func handleButton(_ button: ButtonInput, from id: UUID) -> Bool {
-        guard activeClient != nil else { return false }
+        guard hasActiveClient else { return false }
 
         if button.id == "primary" {
             if button.action == .down, willClaimPrimaryPress(from: id) {
@@ -270,7 +328,7 @@ final class MotionWebBridge {
     }
 
     func probeSwing(from id: UUID, token: Int) {
-        guard activeClient != nil, voiceBusy?() == false,
+        guard hasActiveClient, voiceBusy?() == false,
               join?.report(id: id, token: token, now: ProcessInfo.processInfo.systemUptime) == true else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + SwingJoin.settleTime) { [weak self] in
             guard self?.join?.token == token else { return }
@@ -553,6 +611,9 @@ final class MotionWebBridge {
                 updateSession()
                 sendJSONObject(["type": "claim_armed", "role": claimRole.rawValue])
                 return
+            case "close_game_window":
+                onCloseGameWindow?()
+                return
             case "release":
                 claimArmed = false
                 claimKeepExisting = false
@@ -600,7 +661,7 @@ final class MotionWebBridge {
     }
 
     private func updateSession() {
-        guard activeClient != nil else { return }
+        guard hasActiveClient else { return }
         let devices = ble.motionInputs
         bindings.discover(devices)
         let connected = Set(devices.map(\.id))
@@ -674,7 +735,7 @@ final class MotionWebBridge {
     }
 
     private func publishRoster() {
-        guard activeClient != nil else { return }
+        guard hasActiveClient else { return }
         var roster = InputRoster()
         roster.swingPrompt = join?.prompt
         roster.devices = ble.motionInputs
@@ -699,6 +760,10 @@ final class MotionWebBridge {
     }
 
     private func sendTextFrame(_ data: Data) {
+        if let native = nativeClient {
+            native.sendText(String(decoding: data, as: UTF8.self))
+            return
+        }
         guard let client = activeClient else { return }
         let meta = NWProtocolWebSocket.Metadata(opcode: .text)
         let ctx = NWConnection.ContentContext(identifier: "json", metadata: [meta])
@@ -706,6 +771,10 @@ final class MotionWebBridge {
     }
 
     private func sendBinarySample(_ data: Data) {
+        if let native = nativeClient {
+            native.sendBinary(data)
+            return
+        }
         guard let client = activeClient else { return }
         // Protect against tab throttling / backpressure buildup.
         guard inFlightBinaryFrames < 12 else { return }
@@ -769,7 +838,9 @@ final class MotionWebBridge {
         suppressedPrimaryUpDeviceID = nil
         inFlightBinaryFrames = 0
         let old = activeClient
+        let oldNative = nativeClient
         activeClient = nil
+        nativeClient = nil
         activeClientOrigin = nil
 
         if immediateRelease {
@@ -788,6 +859,12 @@ final class MotionWebBridge {
             // Keep the 100 Hz BLE IMU stream hot briefly across same-site navigation
             // (e.g. Lobby -> Tennis) so the next page inherits it with zero BLE teardown thrash.
             scheduleHandoverGrace(for: ownedActive)
+        }
+        if let oldNative {
+            if notifySuperseded {
+                oldNative.sendText("{\"type\":\"superseded\"}")
+            }
+            oldNative.onClosed()
         }
         if let old {
             if notifySuperseded, let data = try? JSONSerialization.data(withJSONObject: ["type": "superseded"]) {

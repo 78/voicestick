@@ -154,6 +154,28 @@ final class VoiceStickCoordinator {
     private let audioEndTimeout: TimeInterval = 1.0
     private let firmwareManifestCacheDuration: TimeInterval = 24 * 60 * 60
     private let secondaryButtonClicks = SecondaryButtonClicks()
+    private lazy var gameWindowController: GameWindowController = {
+        let controller = GameWindowController()
+        controller.onClose = { [weak self] in
+            self?.motionWebBridge.releaseMotionClient()
+        }
+        controller.onBridgeOpen = { [weak self] id, origin, sendText, sendBinary, onClosed in
+            self?.motionWebBridge.attachNativeClient(
+                id: id,
+                origin: origin,
+                sendText: sendText,
+                sendBinary: sendBinary,
+                onClosed: onClosed
+            )
+        }
+        controller.onBridgeSend = { [weak self] id, text in
+            self?.motionWebBridge.receiveNativeClientText(text, id: id)
+        }
+        controller.onBridgeClose = { [weak self] id in
+            self?.motionWebBridge.detachNativeClient(id: id, immediateRelease: false)
+        }
+        return controller
+    }()
     private var buttonPresses: [UUID: [String: UInt64]] = [:]
     private var webOwnedButtonPresses: [UUID: Set<String>] = [:]
     private var pendingVoiceRestorePeripherals: Set<UUID> = []
@@ -1097,7 +1119,12 @@ final class VoiceStickCoordinator {
             try motionWebBridge.start { [weak self] in
                 self?.isVoiceBusy() ?? true
             }
-            motionWebBridge.openInBrowser()
+            motionWebBridge.onCloseGameWindow = { [weak self] in
+                self?.gameWindowController.close()
+            }
+            let url = motionWebBridge.resolvedGamesURL()
+            motionWebBridge.trustOriginForSession(url)
+            gameWindowController.open(url: url)
             if let peripheralID {
                 statusController.showBriefNotice("→ VoiceStick Games", deviceID: deviceID(for: peripheralID))
             }
@@ -1237,6 +1264,12 @@ final class VoiceStickCoordinator {
                 handleCaptureStop(peripheralID: peripheralID, reason: "button_up", timestampMs: timestampMs)
             }
         case ("secondary", _):
+            if gameWindowController.isVisible && gameWindowController.isOnLobbyRoot {
+                if button.action == .down {
+                    gameWindowController.close()
+                }
+                return
+            }
             handleSecondaryButton(button, heldFor: heldFor, peripheralID: peripheralID)
         default:
             break
