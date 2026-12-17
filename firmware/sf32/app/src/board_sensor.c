@@ -228,36 +228,43 @@ void board_imu_power_down(void)
     board_i2c2_unlock();
 }
 
+static bool start_imu_locked(unsigned hz, bool gyro)
+{
+    if (needs_init && !configure_imu())
+        return false;
+    with_gyro = gyro;
+    uint8_t count = gyro ? 2 : 1;
+    struct bmi2_sens_config cfg[2] = {{.type = BMI2_ACCEL}, {.type = BMI2_GYRO}};
+    if (bmi2_set_adv_power_save(0, &sensor) != BMI2_OK ||
+        bmi270_get_sensor_config(cfg, count, &sensor) != BMI2_OK)
+        return false;
+    cfg[0].cfg.acc.range = BMI2_ACC_RANGE_4G;
+    cfg[0].cfg.acc.odr = hz == 50 ? BMI2_ACC_ODR_50HZ : BMI2_ACC_ODR_100HZ;
+    cfg[1].cfg.gyr.range = BMI2_GYR_RANGE_2000;
+    cfg[1].cfg.gyr.odr = hz == 50 ? BMI2_GYR_ODR_50HZ : BMI2_GYR_ODR_100HZ;
+    return bmi270_set_sensor_config(cfg, count, &sensor) == BMI2_OK &&
+           bmi270_sensor_enable(sensors, count, &sensor) == BMI2_OK;
+}
+
 bool board_imu_start(unsigned hz, bool gyro)
 {
     if (!ready)
         return false;
     board_set_imu_power(true);
     board_i2c2_lock();
-    if (needs_init && !configure_imu())
+    bool tried_reinit = needs_init;
+    bool ok = start_imu_locked(hz, gyro);
+    if (!ok && !tried_reinit)
     {
-        board_i2c2_unlock();
-        board_set_imu_power(false);
-        return false;
+        /* Recover from an unexpected BMI270 reset or transient I2C glitch. */
+        needs_init = true;
+        ok = start_imu_locked(hz, gyro);
     }
-    with_gyro = gyro;
-    uint8_t count = gyro ? 2 : 1;
-    struct bmi2_sens_config cfg[2] = {{.type = BMI2_ACCEL}, {.type = BMI2_GYRO}};
-    if (bmi2_set_adv_power_save(0, &sensor) != BMI2_OK ||
-        bmi270_get_sensor_config(cfg, count, &sensor) != BMI2_OK)
-        goto fail;
-    cfg[0].cfg.acc.range = BMI2_ACC_RANGE_4G;
-    cfg[0].cfg.acc.odr = hz == 50 ? BMI2_ACC_ODR_50HZ : BMI2_ACC_ODR_100HZ;
-    cfg[1].cfg.gyr.range = BMI2_GYR_RANGE_2000;
-    cfg[1].cfg.gyr.odr = hz == 50 ? BMI2_GYR_ODR_50HZ : BMI2_GYR_ODR_100HZ;
-    if (bmi270_set_sensor_config(cfg, count, &sensor) == BMI2_OK &&
-        bmi270_sensor_enable(sensors, count, &sensor) == BMI2_OK)
-    {
-        board_i2c2_unlock();
-        return true;
-    }
-fail:
+    if (!ok)
+        needs_init = true;
     board_i2c2_unlock();
+    if (ok)
+        return true;
     board_imu_stop();
     return false;
 }
@@ -291,8 +298,11 @@ void board_imu_stop(void)
     if (ready)
     {
         board_i2c2_lock();
-        bmi270_sensor_disable(sensors, 2, &sensor);
-        bmi2_set_adv_power_save(1, &sensor);
+        if (!needs_init)
+        {
+            bmi270_sensor_disable(sensors, 2, &sensor);
+            bmi2_set_adv_power_save(1, &sensor);
+        }
         board_i2c2_unlock();
     }
     board_set_imu_power(false);

@@ -75,6 +75,7 @@ static void imu_worker(void *arg)
     (void)arg;
     bool hw_on = false;
     uint32_t started_gen = 0;
+    uint32_t failed_gen = 0;
     while (1)
     {
         rt_uint32_t recved = 0;
@@ -88,7 +89,7 @@ static void imu_worker(void *arg)
             bool gyro = imu_want_gyro;
             uint32_t gen = imu_want_gen;
             bool need_stop = hw_on && (!want || gen != started_gen);
-            bool need_start = !hw_on && want;
+            bool need_start = !hw_on && want && gen != failed_gen;
             imu_worker_busy = need_stop || need_start;
             rt_hw_interrupt_enable(irq);
 
@@ -106,6 +107,11 @@ static void imu_worker(void *arg)
                 {
                     hw_on = true;
                     started_gen = gen;
+                    failed_gen = 0;
+                }
+                else
+                {
+                    failed_gen = gen;
                 }
                 irq = rt_hw_interrupt_disable();
                 bool still_current = imu_want_hw && imu_want_gen == gen;
@@ -149,7 +155,8 @@ static bool imu_begin_streaming(void)
     rt_base_t irq = rt_hw_interrupt_disable();
     imu_want_hz = imu_rate_hz;
     imu_want_gyro = imu_gyro;
-    ++imu_want_gen;
+    if (++imu_want_gen == 0)
+        ++imu_want_gen;
     imu_hw_running = false;
     imu_hw_failed = false;
     imu_want_hw = true;
@@ -174,7 +181,8 @@ static void imu_stop_streaming(void)
     imu_want_hw = false;
     imu_hw_running = false;
     imu_hw_failed = false;
-    ++imu_want_gen;
+    if (++imu_want_gen == 0)
+        ++imu_want_gen;
     imu_worker_busy = true;
     rt_hw_interrupt_enable(irq);
     rt_event_send(&imu_event, 1);

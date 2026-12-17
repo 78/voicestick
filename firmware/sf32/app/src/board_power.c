@@ -60,10 +60,24 @@ bool board_usb_powered(void)
 }
 
 /* VOUT2 supplies the probe, microphone, optional IMU and charger status pull-ups. */
+static struct rt_mutex power_mutex;
+static bool power_mutex_ready;
 static bool peripheral_powered = true;
 static bool mic_needs_power, imu_needs_power, haptic_needs_power;
 
-void board_refresh_peripheral_power(void)
+static void power_lock(void)
+{
+    if (power_mutex_ready)
+        rt_mutex_take(&power_mutex, RT_WAITING_FOREVER);
+}
+
+static void power_unlock(void)
+{
+    if (power_mutex_ready)
+        rt_mutex_release(&power_mutex);
+}
+
+static void refresh_peripheral_power_locked(void)
 {
     bool needed = mic_needs_power || imu_needs_power || haptic_needs_power || board_usb_powered();
     if (needed != peripheral_powered)
@@ -75,22 +89,35 @@ void board_refresh_peripheral_power(void)
     }
 }
 
+void board_refresh_peripheral_power(void)
+{
+    power_lock();
+    refresh_peripheral_power_locked();
+    power_unlock();
+}
+
 void board_set_imu_power(bool active)
 {
+    power_lock();
     imu_needs_power = active;
-    board_refresh_peripheral_power();
+    refresh_peripheral_power_locked();
+    power_unlock();
 }
 
 void board_set_mic_power(bool active)
 {
+    power_lock();
     mic_needs_power = active;
-    board_refresh_peripheral_power();
+    refresh_peripheral_power_locked();
+    power_unlock();
 }
 
 void board_set_haptic_power(bool active)
 {
+    power_lock();
     haptic_needs_power = active;
-    board_refresh_peripheral_power();
+    refresh_peripheral_power_locked();
+    power_unlock();
 }
 
 struct battery_state board_battery(void)
@@ -192,6 +219,8 @@ static void monitor(void *ctx)
 
 void board_power_init(void)
 {
+    if (!power_mutex_ready && rt_mutex_init(&power_mutex, "vs_pwr", RT_IPC_FLAG_PRIO) == RT_EOK)
+        power_mutex_ready = true;
     rt_event_init(&power_change, "vs_vbus", RT_IPC_FLAG_FIFO);
     rt_pm_notify_set(sleep_notify, NULL);
     HAL_PIN_Set(PAD_PA39, GPIO_A39, PIN_NOPULL, 1);
