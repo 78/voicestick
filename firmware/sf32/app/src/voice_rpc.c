@@ -88,8 +88,8 @@ static void imu_worker(void *arg)
             unsigned hz = imu_want_hz;
             bool gyro = imu_want_gyro;
             uint32_t gen = imu_want_gen;
-            bool need_stop = hw_on && (!want || gen != started_gen);
-            bool need_start = !hw_on && want && gen != failed_gen;
+            bool need_stop = hw_on && !want;
+            bool need_start = want && (!hw_on || gen != started_gen) && gen != failed_gen;
             imu_worker_busy = need_stop || need_start;
             rt_hw_interrupt_enable(irq);
 
@@ -111,6 +111,8 @@ static void imu_worker(void *arg)
                 }
                 else
                 {
+                    hw_on = false;
+                    started_gen = 0;
                     failed_gen = gen;
                 }
                 irq = rt_hw_interrupt_disable();
@@ -291,8 +293,9 @@ static const char *open_imu(uint16_t id, const cJSON *params)
             }
             return NULL;
         }
-        /* Allow an immediate game/shake IMU request to supersede an idle armed button_hold stream. */
-        if (imu_hold_mode && !imu_streaming && !requested_hold)
+        /* Allow an immediate game/shake IMU request to supersede a button_hold stream
+         * even if the user is currently holding the primary button to claim the device. */
+        if (imu_hold_mode && !requested_hold)
             close_imu();
         else
             return "busy";
