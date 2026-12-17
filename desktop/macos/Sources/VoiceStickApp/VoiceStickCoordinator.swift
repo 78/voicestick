@@ -157,6 +157,7 @@ final class VoiceStickCoordinator {
     private lazy var gameWindowController: GameWindowController = {
         let controller = GameWindowController()
         controller.onClose = { [weak self] in
+            self?.secondaryButtonClicks.cancelAll()
             self?.motionWebBridge.releaseMotionClient()
         }
         controller.onBridgeOpen = { [weak self] id, origin, sendText, sendBinary, onClosed in
@@ -1266,6 +1267,8 @@ final class VoiceStickCoordinator {
         case ("secondary", _):
             if gameWindowController.isVisible && gameWindowController.isOnLobbyRoot {
                 if button.action == .down {
+                    webOwnedButtonPresses[peripheralID, default: []].insert(button.id)
+                    secondaryButtonClicks.cancelAll()
                     gameWindowController.close()
                 }
                 return
