@@ -264,9 +264,9 @@ final class GestureTracker {
 
     init(
         actions: [RadialGestureAction] = GestureTracker.defaultActions,
-        centerHalfDegrees: Double = 13.0,
-        stepDegrees: Double = 19.0,
-        hysteresisDegrees: Double = 3.8,
+        centerHalfDegrees: Double = 11.0,
+        stepDegrees: Double = 15.5,
+        hysteresisDegrees: Double = 3.2,
         recoilIgnoreMs: Double = 280.0,
         sensitivity: Double = 1.0,
         clickImpulseIgnoreMs: Double = 40.0
