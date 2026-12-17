@@ -1,4 +1,5 @@
 #include <rtthread.h>
+#include <rthw.h>
 #include <string.h>
 #include <stdio.h>
 #include "cJSON.h"
@@ -34,6 +35,12 @@ static unsigned imu_rate_hz;
 static bool imu_gyro, imu_hold_mode, imu_streaming;
 static uint32_t imu_hold_key, imu_last_buttons;
 static rt_tick_t imu_sample_at;
+static struct rt_event imu_event;
+static bool imu_worker_started;
+static volatile bool imu_want_hw, imu_hw_running, imu_hw_failed, imu_worker_busy;
+static volatile unsigned imu_want_hz;
+static volatile bool imu_want_gyro;
+static volatile uint32_t imu_want_gen;
 static uint32_t audio_lease_ms, audio_renewed;
 enum { INPUT_SNAPSHOTS = 16 };
 static uint8_t input_frames[INPUT_SNAPSHOTS][16];
@@ -61,25 +68,116 @@ static uint32_t now_ms(void)
     return (uint64_t)rt_tick_get() * 1000 / RT_TICK_PER_SECOND;
 }
 
+/* Dedicated low-priority worker so BMI270 cold config upload (~300 ms on battery)
+ * never blocks voice_rpc_buttons(), AudioStreamFrame(START), or Opus encoding. */
+static void imu_worker(void *arg)
+{
+    (void)arg;
+    bool hw_on = false;
+    uint32_t started_gen = 0;
+    while (1)
+    {
+        rt_uint32_t recved = 0;
+        rt_event_recv(&imu_event, 1, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, RT_WAITING_FOREVER, &recved);
+
+        for (;;)
+        {
+            rt_base_t irq = rt_hw_interrupt_disable();
+            bool want = imu_want_hw;
+            unsigned hz = imu_want_hz;
+            bool gyro = imu_want_gyro;
+            uint32_t gen = imu_want_gen;
+            bool need_stop = hw_on && (!want || gen != started_gen);
+            bool need_start = !hw_on && want;
+            imu_worker_busy = need_stop || need_start;
+            rt_hw_interrupt_enable(irq);
+
+            if (need_stop)
+            {
+                board_imu_stop();
+                hw_on = false;
+                started_gen = 0;
+                continue;
+            }
+            if (need_start)
+            {
+                bool ok = board_imu_start(hz, gyro);
+                if (ok)
+                {
+                    hw_on = true;
+                    started_gen = gen;
+                }
+                irq = rt_hw_interrupt_disable();
+                bool still_current = imu_want_hw && imu_want_gen == gen;
+                if (ok && still_current)
+                {
+                    imu_hw_running = true;
+                    imu_hw_failed = false;
+                    imu_sample_at = imu_last = rt_tick_get();
+                }
+                else if (!ok && still_current)
+                {
+                    imu_hw_failed = true;
+                }
+                rt_hw_interrupt_enable(irq);
+                if (still_current)
+                    board_signal_work();
+                continue;
+            }
+            break;
+        }
+    }
+}
+
 static bool imu_begin_streaming(void)
 {
     if (imu_streaming)
         return true;
-    if (!board_imu_start(imu_rate_hz, imu_gyro))
-        return false;
     voice_ble_wake_window(VOICE_WAKE_OFF);
     imu_streaming = true;
     imu_sample_at = imu_last = rt_tick_get();
+    if (!imu_worker_started)
+    {
+        if (!board_imu_start(imu_rate_hz, imu_gyro))
+        {
+            imu_streaming = false;
+            return false;
+        }
+        imu_hw_running = true;
+        return true;
+    }
+    rt_base_t irq = rt_hw_interrupt_disable();
+    imu_want_hz = imu_rate_hz;
+    imu_want_gyro = imu_gyro;
+    ++imu_want_gen;
+    imu_hw_running = false;
+    imu_hw_failed = false;
+    imu_want_hw = true;
+    imu_worker_busy = true;
+    rt_hw_interrupt_enable(irq);
+    rt_event_send(&imu_event, 1);
     return true;
 }
 
 static void imu_stop_streaming(void)
 {
-    if (imu_streaming)
+    if (!imu_streaming)
+        return;
+    imu_streaming = false;
+    if (!imu_worker_started)
     {
+        imu_hw_running = false;
         board_imu_stop();
-        imu_streaming = false;
+        return;
     }
+    rt_base_t irq = rt_hw_interrupt_disable();
+    imu_want_hw = false;
+    imu_hw_running = false;
+    imu_hw_failed = false;
+    ++imu_want_gen;
+    imu_worker_busy = true;
+    rt_hw_interrupt_enable(irq);
+    rt_event_send(&imu_event, 1);
 }
 
 static void close_imu(void)
@@ -97,7 +195,7 @@ bool voice_rpc_game_imu_active(void)
 
 bool voice_rpc_imu_active(void)
 {
-    return imu_streaming;
+    return imu_streaming || imu_worker_busy;
 }
 
 /* Each hardware resource has at most one live stream. New opens wait for
@@ -254,6 +352,14 @@ static void poll_imu(void)
         close_imu();
         return;
     }
+    if (imu_hw_failed)
+    {
+        closed(imu_id, "error");
+        close_imu();
+        return;
+    }
+    if (!imu_hw_running)
+        return;
     if (tick - imu_last < imu_interval)
         return;
     imu_last = tick;
@@ -281,7 +387,20 @@ static void poll_imu(void)
 bool voice_rpc_init(void)
 {
     requests = rt_mq_create("vs_rpc", sizeof(struct request), 4, RT_IPC_FLAG_FIFO);
-    return requests != RT_NULL;
+    if (requests == RT_NULL)
+        return false;
+    if (!imu_worker_started)
+    {
+        rt_event_init(&imu_event, "vs_imue", RT_IPC_FLAG_FIFO);
+        rt_thread_t thread = rt_thread_create("vs_imu", imu_worker, RT_NULL,
+                                              2048, RT_MAIN_THREAD_PRIORITY + 1, 10);
+        if (thread)
+        {
+            imu_worker_started = true;
+            rt_thread_startup(thread);
+        }
+    }
+    return true;
 }
 
 /* Called serially by the BLE stack. Queue complete requests to the app thread. */
@@ -674,4 +793,5 @@ void voice_rpc_buttons(uint32_t mask)
     memcpy(frame + 8, &ms, 4);
     memcpy(frame + 12, &mask, 4);
     ++input_seq;
+    board_signal_work();
 }
