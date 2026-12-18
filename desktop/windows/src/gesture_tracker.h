@@ -25,16 +25,41 @@ class GestureTracker {
         Vector value;
     };
     std::deque<Peak> peaks_;
+    std::optional<Peak> previous_horizontal_;
+    bool single_swing_ = false;
     std::optional<uint32_t> positive_, negative_, first_, last_, opened_;
     Vector up_{0, 1, 0}, bias_{};
     double filtered_ = 0, derivative_ = 0, degrees_ = 0;
     int slot_ = 0;
-    int speech_ = 0;
+    double min_rate_ = 0, max_rate_ = 0, max_accel_ = 0;
 
     bool Shake(uint32_t ms, Vector horizontal, double rate) {
+        min_rate_ = std::min(min_rate_, rate);
+        max_rate_ = std::max(max_rate_, rate);
+        const double magnitude = horizontal.Length();
+        max_accel_ = std::max(max_accel_, magnitude);
+
+        // At 50 Hz a flick can peak in a single sample. For a lighter swing,
+        // require two consecutive samples moving in the same direction.
+        bool sustained = false;
+        if (previous_horizontal_ && magnitude >= .70) {
+            const auto& prior = *previous_horizontal_;
+            const auto dt = ms - prior.ms;
+            const double prior_magnitude = prior.value.Length();
+            sustained = dt >= 10 && dt <= 50 && prior_magnitude >= .70 &&
+                        std::max(magnitude, prior_magnitude) >= 1.05 &&
+                        horizontal.Dot(prior.value) >= .70 * magnitude * prior_magnitude;
+        }
+        previous_horizontal_ = Peak{ms, horizontal};
+        if (magnitude >= 1.80 || sustained) {
+            single_swing_ = true;
+            return true;
+        }
+
+        // Preserve the original back-and-forth acceleration and gyro triggers.
         while (!peaks_.empty() && ms - peaks_.front().ms > 420)
             peaks_.pop_front();
-        if (horizontal.Length() >= 0.90) {
+        if (magnitude >= 0.90) {
             for (auto& peak : peaks_) {
                 if (ms - peak.ms >= 45 && horizontal.Unit().Dot(peak.value.Unit()) <= -0.35 &&
                     (horizontal + peak.value * -1).Length() >= 2.05)
@@ -60,10 +85,10 @@ public:
         double a = std::abs(degrees_);
         return std::copysign(std::min(3., a <= 11 ? a / 22 : 0.5 + (a - 11) / 15.5), degrees_);
     }
-    bool Speech(double rms) {
-        speech_ = rms >= 1350 ? speech_ + 1 : std::max(0, speech_ - 1);
-        return speech_ >= 3;
-    }
+    bool SingleSwing() const { return single_swing_; }
+    double MaxAcceleration() const { return max_accel_; }
+    double MinRate() const { return min_rate_; }
+    double MaxRate() const { return max_rate_; }
     void Push(uint32_t ms, double ax, double ay, double az, double gx, double gy, double gz) {
         Vector a{ax, ay, az}, g{gx, gy, gz};
         const auto delta = last_ ? ms - *last_ : 0;

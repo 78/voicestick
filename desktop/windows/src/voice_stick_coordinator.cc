@@ -486,19 +486,28 @@ void VoiceStickCoordinator::CancelFirmwareUpdate() {
 }
 
 void VoiceStickCoordinator::ConfigureAsrCallbacks() {
-    asr_->on_partial = [this](std::string text) {
+    auto lockGestureForText = [this](std::string_view text) {
+        if (session_state_ != SessionState::kRecording || !gesture_device_ ||
+            gesture_device_ != active_device_id_ || text.find_first_not_of(" \t\r\n\f\v") == std::string_view::npos)
+            return;
+        LogCoordinatorLine("gesture lock reason=asr_text");
+        EndGesture();
+    };
+    asr_->on_partial = [this, lockGestureForText](std::string text) {
         if (session_state_ != SessionState::kRecording && !IsWaitingForFinalText()) return;
-        if (!text.empty() && gesture_device_) EndGesture();
+        lockGestureForText(text);
         ui_->ShowPartial(text, active_device_id_);
         if (ShouldSendPartialToDevice()) {
             SendUiStateForActiveDevice("thinking", text);
         }
     };
-    asr_->on_segment = [this](AsrSegment segment) {
+    asr_->on_segment = [this, lockGestureForText](AsrSegment segment) {
+        lockGestureForText(segment.text);
         HandleDefiniteSegment(segment);
     };
-    asr_->on_final = [this](AsrFinalResult result) {
+    asr_->on_final = [this, lockGestureForText](AsrFinalResult result) {
         if (gesture_.Visible()) return;
+        lockGestureForText(result.text);
         FinishWithFinalText(result);
     };
     asr_->on_error = [this](std::string message, std::string partial_text) {
@@ -890,11 +899,18 @@ void VoiceStickCoordinator::EndGesture(bool execute) {
     gesture_device_.reset();
     auto action = gesture_.Selected();
     bool visible = gesture_.Visible();
+    LogCoordinatorLine("gesture end dev=VS-" + id + (visible ? " opened" : " unopened") +
+                       (visible ? (gesture_.SingleSwing() ? " trigger=flick" : " trigger=reversal") : "") +
+                       " horizontal_mg=" + std::to_string(int(gesture_.MaxAcceleration() * 1000)) +
+                       " min_dps=" + std::to_string(int(gesture_.MinRate())) +
+                       " max_dps=" + std::to_string(int(gesture_.MaxRate())));
     gesture_ = {};
     if (!armed_hold_.contains(id) && (!motion_bridge_ || !motion_bridge_->OwnsDevice(id))) ble_->StopImu(id);
     if (!visible) return;
-    if (on_hide_gesture_menu) on_hide_gesture_menu();
-    if (is_shutdown_ || !ble_->IsConnected(id)) return;
+    const bool connected = !is_shutdown_ && ble_->IsConnected(id);
+    if (on_hide_gesture_menu)
+        on_hide_gesture_menu(connected && execute && action != GestureAction::Cancel);
+    if (!connected) return;
     ui_->SetStatus("Ready");
     SendDisplayState("ready", "", id);
     if (!execute) return;
@@ -918,7 +934,6 @@ void VoiceStickCoordinator::MeterAudio(const AudioStreamFrame& frame) {
     for (int i = 0; i < count; ++i) energy += double(pcm[i]) * pcm[i];
     const double rms = std::sqrt(energy/count);
     if (on_audio_level) on_audio_level(std::clamp((rms-620.)/2600., 0., 1.));
-    if (gesture_device_ && gesture_.Speech(rms)) EndGesture();
 }
 
 void VoiceStickCoordinator::HandleImuFrame(const ImuStreamFrame& frame, const std::string& device_id) {

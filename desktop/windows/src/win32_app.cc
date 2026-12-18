@@ -252,7 +252,7 @@ int Win32App::Run() {
         coordinator_->on_gesture_menu = [this](GestureAction action, double pointer) {
             gesture_menu_.Show(action, pointer, !gesture_menu_.Visible() && input_injector_.FrontmostSaved(config_.saved_apps));
         };
-        coordinator_->on_hide_gesture_menu = [this] { gesture_menu_.Hide(); };
+        coordinator_->on_hide_gesture_menu = [this](bool confirmed) { gesture_menu_.Dismiss(confirmed); };
         coordinator_->on_gesture_action = [this](GestureAction action, const std::string& id) {
             if (action == GestureAction::Games) OpenGames();
             if (action == GestureAction::Chrome &&

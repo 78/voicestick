@@ -181,7 +181,7 @@ public:
     }
     std::function<void(double)> on_audio_level;
     std::function<void(GestureAction, double)> on_gesture_menu;
-    std::function<void()> on_hide_gesture_menu;
+    std::function<void(bool confirmed)> on_hide_gesture_menu;
     std::function<void(GestureAction, const std::string&)> on_gesture_action;
     std::function<bool()> on_lobby_back;
     std::function<void(const std::string&)> on_toggle_saved_app;

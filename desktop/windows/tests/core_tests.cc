@@ -8,6 +8,7 @@
 #include "llm_translation_client.h"
 #include "motion_web_bridge_win.h"
 #include "dpi_util.h"
+#include "gesture_menu_animation.h"
 #include "ogg_opus_muxer.h"
 #include "openai_realtime_protocol.h"
 #include "voice_stick_coordinator.h"
@@ -1027,11 +1028,53 @@ void TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle() {
     assert(pending_timer && ui.paused_finals.size() == 1 && toggled_devices.size() == 1);
 }
 
+void TestGestureMenuAnimation() {
+    GestureMenuAnimation menu;
+    menu.Advance(1000.f / 60, GestureAction::Switch, 1);
+    assert(std::abs(menu.pointer - .36f) < .001f);
+    assert(menu.tiles[4].scale > menu.tiles[3].scale && menu.progress < 1);
+    menu.Advance(400, GestureAction::Switch, 1);
+    assert(std::abs(menu.tiles[4].scale - 1.18f) < .001f);
+    menu.closing = true;
+    auto cancel = menu;
+    cancel.Advance(120, GestureAction::Switch, 1);
+    assert(cancel.Finished() && cancel.tiles[4].scale < 1);
+    menu.confirmed = true;
+    menu.Advance(120, GestureAction::Switch, 1);
+    assert(!menu.Finished() && menu.tiles[4].scale > 1.18f && menu.tiles[4].alpha < .5f);
+    menu.Advance(80, GestureAction::Switch, 1);
+    assert(menu.Finished());
+}
+
 void TestGestureMenu() {
     auto hold = BleProtocol::RpcStreamStartImu(11, "6axis", 50, 0, true);
     assert(hold.find(R"("trigger":{"mode":"button_hold","button":"primary"})") != std::string::npos);
     assert(hold.find("lease_ms") == std::string::npos);
     assert(BleProtocol::RpcStreamStartImu(12, "6axis", 100, 3000).find("trigger") == std::string::npos);
+
+    for (int sign : {-1, 1}) {
+        GestureTracker flick;
+        flick.Push(0,0,1,0,0,0,0);
+        flick.Push(20,sign*2.1,1,0,0,0,0);
+        assert(!flick.Visible()); // Ignore the initial button impulse.
+        flick.Push(100,sign*1.9,1,0,0,0,0);
+        assert(flick.Visible() && flick.SingleSwing() && flick.Selected() == GestureAction::Cancel);
+
+        GestureTracker light;
+        light.Push(0,0,1,0,0,0,0);
+        light.Push(60,sign*.8,1,0,0,0,0);
+        assert(!light.Visible());
+        light.Push(80,sign*1.1,1,0,0,0,0);
+        assert(light.Visible() && light.SingleSwing());
+
+        GestureTracker reversal;
+        reversal.Push(0,0,1,0,0,0,0);
+        reversal.Push(60,sign*1.2,1,0,0,0,0);
+        reversal.Push(160,sign*1.2,1,0,0,0,0);
+        assert(!reversal.Visible());
+        reversal.Push(240,-sign*1.2,1,0,0,0,0);
+        assert(reversal.Visible() && !reversal.SingleSwing());
+    }
 
     GestureTracker tracker;
     tracker.Push(0,0,1,0,0,0,0);
@@ -1047,9 +1090,6 @@ void TestGestureMenu() {
     assert(tracker.Selected() == GestureAction::Translate);
     for (unsigned t=1000; t<2000; t+=20) tracker.Push(t,0,1,0,0,150,0);
     assert(tracker.Selected() == GestureAction::Games);
-    GestureTracker voice;
-    assert(!voice.Speech(1500) && !voice.Speech(1500) && !voice.Speech(200));
-    assert(!voice.Speech(1500) && voice.Speech(1500));
 
     auto config = AppConfig::Defaults();
     config.interaction_mode = InteractionMode::kHoldToTalk;
@@ -1058,10 +1098,13 @@ void TestGestureMenu() {
     device->connected_device_ids.insert("5A74");
     FakeUi ui;
     FakeInputInjector input;
-    VoiceStickCoordinator coordinator(config, std::move(ble), std::make_unique<FakeAsrClient>(), &ui, &input);
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* recognizer = asr.get();
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
     int shown = 0, hidden = 0, switches = 0;
     coordinator.on_gesture_menu = [&](GestureAction, double) { ++shown; };
-    coordinator.on_hide_gesture_menu = [&] { ++hidden; };
+    bool confirmed = false;
+    coordinator.on_hide_gesture_menu = [&](bool value) { ++hidden; confirmed = value; };
     coordinator.on_switch_app = [&](const auto& id) { assert(id == "5A74"); ++switches; };
     coordinator.Start();
     auto sample = [&](uint32_t t, int x, int yaw) {
@@ -1083,13 +1126,13 @@ void TestGestureMenu() {
     shake();
     assert(shown == 1 && coordinator.IsVoiceBusyForGames());
     device->on_button_event("5A74", "primary", false, 180);
-    assert(!coordinator.IsVoiceBusyForGames() && hidden == 1 && !switches);
+    assert(!coordinator.IsVoiceBusyForGames() && hidden == 1 && !confirmed && !switches);
     shake();
     for (unsigned t=420; t<600; t+=20) sample(t,0,-1600);
     device->on_button_event("5A74", "primary", false, 620);
-    assert(hidden == 2 && switches == 1 && input.pasted_text.empty());
+    assert(hidden == 2 && confirmed && switches == 1 && input.pasted_text.empty());
     assert(!coordinator.IsVoiceBusyForGames());
-    // Exercise the meter and speech lock with real 60 ms Opus packets.
+    // Loud Opus packets drive the waveform but cannot lock out gestures.
     int error = 0;
     auto encoder = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &error);
     assert(encoder && error == OPUS_OK);
@@ -1116,10 +1159,30 @@ void TestGestureMenu() {
     opus_encoder_destroy(encoder);
     assert(levels == 4 && loudest > 0.8);
     shown = 0;
-    sample(440,10000,0);
-    sample(520,-10000,0);
-    assert(!shown);
-    device->on_audio_frame("5A74", EmptyEndFrame(2,8,450));
+    recognizer->on_partial("");
+    recognizer->on_partial(" \t\n");
+    sample(440,-10000,0);
+    sample(520,10000,0);
+    assert(shown == 1);
+    device->on_button_event("5A74", "primary", false, 540);
+    assert(hidden == 3 && !confirmed);
+
+    // Once text arrives, even a valid shake must leave the recording alone.
+    for (int session : {3, 4}) {
+        shown = 0;
+        device->on_button_event("5A74", "primary", true, 0);
+        device->on_audio_frame("5A74", AudioStartFrame(session,0));
+        sample(0,0,0);
+        if (session == 3)
+            recognizer->on_partial("hello");
+        else
+            recognizer->on_segment(AsrSegment{"hello", true});
+        sample(60,10000,0);
+        sample(140,-10000,0);
+        assert(!shown && coordinator.IsVoiceBusyForGames());
+        device->on_button_event("5A74", "primary", false, 160);
+        device->on_audio_frame("5A74", EmptyEndFrame(session,1,160));
+    }
     config.voice_gesture_menu = false;
     coordinator.UpdateConfig(config);
     shown = 0;
@@ -1904,6 +1967,7 @@ int main() {
     TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle();
+    TestGestureMenuAnimation();
     TestGestureMenu();
     TestGameReleaseWhileHeld();
     TestSideButtonAppSwitching();
