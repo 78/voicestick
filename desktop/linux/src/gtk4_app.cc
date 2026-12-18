@@ -622,6 +622,10 @@ void Gtk4App::ShowListening(const std::optional<std::string>& device_id) {
     });
 }
 
+void Gtk4App::SetAudioLevel(double level, const std::optional<std::string>& device_id) {
+    RunOnUiThread([this, level, device_id] { OverlayFor(device_id).SetAudioLevel(level); });
+}
+
 void Gtk4App::ShowPartial(const std::string& text, const std::optional<std::string>& device_id) {
     RunOnUiThread([this, text, device_id] { OverlayFor(device_id).ShowPartial(text); });
 }

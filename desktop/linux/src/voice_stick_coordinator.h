@@ -26,6 +26,8 @@
 #include <thread>
 #include <vector>
 
+struct OpusDecoder;
+
 namespace voicestick {
 
 struct ConnectedDevice {
@@ -162,6 +164,10 @@ public:
     virtual void SetPairedDeviceIds(const std::vector<std::string>& ids) = 0;
     virtual void SetHasRecoverableInput(bool has_recoverable_input) = 0;
     virtual void ShowListening(const std::optional<std::string>& device_id) = 0;
+    virtual void SetAudioLevel(double level, const std::optional<std::string>& device_id) {
+        (void)level;
+        (void)device_id;
+    }
     virtual void ShowPartial(const std::string& text, const std::optional<std::string>& device_id) = 0;
     virtual void ShowFinalCountdown(const std::string& text,
                                     const std::optional<std::string>& device_id,
@@ -424,6 +430,7 @@ private:
     void EnterPausedConfirmation(const std::string& text, std::string_view reason);
     void EnterError(const std::string& message, std::string_view reason);
     void RefreshDeviceUiState(const std::string& device_id);
+    void MeterAudio(const AudioStreamFrame& frame, const std::string& device_id);
     void SendDisplayState(const std::string& state, const std::string& text,
                           const std::optional<std::string>& device_id);
     void SendUiStateForActiveDevice(const std::string& state, const std::string& text = "");
@@ -440,6 +447,7 @@ private:
     InputInjector* input_injector_;
     std::mutex audio_mutex_;
     OggOpusMuxer ogg_muxer_{16000, 1};
+    std::shared_ptr<OpusDecoder> meter_;
     DebugAudioRecorder debug_audio_recorder_;
     SessionState session_state_ = SessionState::kReady;
     std::optional<std::uint32_t> active_session_id_;

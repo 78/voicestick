@@ -156,9 +156,7 @@ struct OverlayWindow::Impl {
     static constexpr int kMiddleLogicalW = (kMinLogicalW + kMaxLogicalW) / 2;
     static constexpr int kMinBodyH = 112;
     static constexpr int kDefaultMaxBodyH = 560;
-    static constexpr int kIndicatorSize = 34;
     static constexpr int kHorizontalPad = 28;
-    static constexpr int kContentGap = 16;
     static constexpr int kConfirmFooterH = 54;
     static constexpr int kConfirmFailureFooterH = 78;
     static constexpr gint64 kFadeDurationUs = 120'000;
@@ -176,7 +174,7 @@ struct OverlayWindow::Impl {
     GtkWidget* battery_indicator = nullptr;
     GtkWidget* output_mode_label = nullptr;
     GtkWidget* body_box = nullptr;
-    GtkWidget* indicator = nullptr;
+    GtkWidget* wave_layer = nullptr;
     GtkWidget* text_box = nullptr;
     GtkWidget* preview_scroller = nullptr;
     GtkWidget* text_label = nullptr;
@@ -202,7 +200,12 @@ struct OverlayWindow::Impl {
     Phase phase = Phase::kPreview;
     IndicatorMode indicator_mode = IndicatorMode::kListening;
     double countdown_progress = 1.0;
-    double anim_phase = 0.0;
+    double target_level = 0.0;
+    double level = 0.0;
+    double wave_phase = 0.0;
+    double dock_progress = 0.0;
+    double target_dock_progress = 0.0;
+    double countdown_morph = 0.0;
     gint64 listening_since_us = 0;
 
     int canvas_w = kMaxLogicalW;
@@ -220,11 +223,10 @@ struct OverlayWindow::Impl {
 
     guint hide_timeout = 0;
     guint countdown_source = 0;
-    guint countdown_tick_id = 0;
     gint64 countdown_start_us = 0;
     gint64 countdown_duration_us = 0;
-    guint anim_tick_id = 0;
-    gint64 anim_start_us = 0;
+    guint wave_tick_id = 0;
+    gint64 wave_last_tick_us = 0;
     guint fade_tick_id = 0;
     gint64 fade_start_us = 0;
     double fade_from = 0.0;
@@ -427,79 +429,198 @@ struct OverlayWindow::Impl {
         }
     }
 
-    void DrawIndicator(cairo_t* cr, int width, int height) const {
-        const double size = std::min(width, height);
-        const double cx = width / 2.0;
-        const double cy = height / 2.0;
-        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.34);
+    void DrawWave(cairo_t* cr, int width, int height) const {
+        if (width <= 0 || height <= 0) return;
+        if (indicator_mode != IndicatorMode::kListening &&
+            indicator_mode != IndicatorMode::kCountdown &&
+            indicator_mode != IndicatorMode::kError) {
+            return;
+        }
+        if (phase == Phase::kConfirmation) return;
 
-        if (indicator_mode == IndicatorMode::kListening) {
-            const double bar_w = 4.0;
-            const double gap = 4.0;
-            const double base_h[3] = {12.0, 20.0, 15.0};
-            const double total_w = 3 * bar_w + 2 * gap;
-            const double start_x = cx - total_w / 2.0;
-            for (int i = 0; i < 3; ++i) {
-                const double wave = 0.8 + 0.35 * std::sin(anim_phase + i * 1.15);
-                const double h = std::max(4.0, base_h[i] * wave);
-                const double x = start_x + i * (bar_w + gap);
-                const double y = cy - h / 2.0;
-                const double r = 2.0;
-                cairo_new_sub_path(cr);
-                cairo_arc(cr, x + bar_w - r, y + r, r, -M_PI / 2.0, 0.0);
-                cairo_arc(cr, x + bar_w - r, y + h - r, r, 0.0, M_PI / 2.0);
-                cairo_arc(cr, x + r, y + h - r, r, M_PI / 2.0, M_PI);
-                cairo_arc(cr, x + r, y + r, r, M_PI, 3.0 * M_PI / 2.0);
-                cairo_close_path(cr);
-                cairo_fill(cr);
+        const double dock = std::clamp(dock_progress, 0.0, 1.0);
+        const double centered_span = 164.0;
+        const double docked_span = std::max(centered_span, static_cast<double>(width) - 56.0);
+        const double span = centered_span + (docked_span - centered_span) * dock;
+        const double left_x = (static_cast<double>(width) - span) * 0.5;
+        const double right_x = left_x + span;
+        const double centered_y = static_cast<double>(height) * 0.5;
+        const double docked_y = static_cast<double>(height) - 13.0;
+        const double mid_y = centered_y + (docked_y - centered_y) * dock;
+
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+        if (indicator_mode == IndicatorMode::kError) {
+            cairo_set_source_rgba(cr, 224.0 / 255.0, 71.0 / 255.0, 71.0 / 255.0, 173.0 / 255.0);
+            cairo_set_line_width(cr, 2.4);
+            cairo_move_to(cr, left_x, docked_y);
+            cairo_line_to(cr, right_x, docked_y);
+            cairo_stroke(cr);
+            return;
+        }
+
+        if (indicator_mode == IndicatorMode::kCountdown) {
+            const double morph = std::clamp(countdown_morph, 0.0, 1.0);
+            const double stroke = 1.8 + 0.6 * morph;
+            const double track_alpha = 0.14 * morph;
+            const double fill_alpha = 0.30 + 0.46 * morph;
+
+            if (track_alpha > 0.005) {
+                cairo_set_source_rgba(cr, 36.0 / 255.0, 138.0 / 255.0, 242.0 / 255.0, track_alpha);
+                cairo_set_line_width(cr, stroke);
+                cairo_move_to(cr, left_x, mid_y);
+                cairo_line_to(cr, right_x, mid_y);
+                cairo_stroke(cr);
+            }
+
+            const double remaining = std::clamp(countdown_progress, 0.0, 1.0);
+            const double active_span = span * remaining;
+            if (active_span > 0.5) {
+                const double residual_amp = level * 1.65 * (1.0 - 0.68 * dock) * (1.0 - morph) * 10.5;
+                cairo_set_source_rgba(cr, 36.0 / 255.0, 138.0 / 255.0, 242.0 / 255.0, fill_alpha);
+                cairo_set_line_width(cr, stroke);
+                if (residual_amp <= 0.15) {
+                    cairo_move_to(cr, left_x, mid_y);
+                    cairo_line_to(cr, left_x + active_span, mid_y);
+                    cairo_stroke(cr);
+                } else {
+                    for (int i = 0; i <= 120; ++i) {
+                        const double t = static_cast<double>(i) / 120.0;
+                        const double env = std::sin(t * M_PI);
+                        const double px = left_x + active_span * t;
+                        const double local_dp = (px - left_x) + 10.0;
+                        const double y = std::sin(local_dp * 0.055 - wave_phase) * residual_amp * env * env;
+                        if (i == 0) {
+                            cairo_move_to(cr, px, mid_y + y);
+                        } else {
+                            cairo_line_to(cr, px, mid_y + y);
+                        }
+                    }
+                    cairo_stroke(cr);
+                }
             }
             return;
         }
 
-        const double radius = std::max(4.0, size / 2.0 - 5.0);
-        cairo_set_line_width(cr, 3.0);
-        if (indicator_mode == IndicatorMode::kError) {
-            cairo_arc(cr, cx, cy, radius, 0.0, 2.0 * M_PI);
-            cairo_stroke(cr);
-            const double d = radius * 0.48;
-            cairo_move_to(cr, cx - d, cy - d);
-            cairo_line_to(cr, cx + d, cy + d);
-            cairo_move_to(cr, cx - d, cy + d);
-            cairo_line_to(cr, cx + d, cy - d);
+        const double idle_alpha = 0.45 * (1.0 - 0.36 * dock);
+        const double base_stroke = 2.4 * (1.0 - 0.30 * dock);
+        if (level <= 0.001) {
+            cairo_set_source_rgba(cr, 36.0 / 255.0, 138.0 / 255.0, 242.0 / 255.0, idle_alpha);
+            cairo_set_line_width(cr, base_stroke);
+            cairo_move_to(cr, left_x, mid_y);
+            cairo_line_to(cr, right_x, mid_y);
             cairo_stroke(cr);
             return;
         }
 
-        cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
-        const double frac = std::clamp(countdown_progress, 0.0, 1.0);
-        if (frac > 0.0) {
-            const double start_angle = -M_PI / 2.0;
-            const double end_angle = start_angle + 2.0 * M_PI * frac;
-            cairo_arc(cr, cx, cy, radius, start_angle, end_angle);
+        const double dock_amp_mul = 1.0 - 0.68 * dock;
+        const double dock_alpha_mul = 1.0 - 0.42 * dock;
+        const double amp_scale = level * 1.65 * dock_amp_mul;
+        const double reveal = std::min(1.0, level * 3.5);
+        struct WaveSpec {
+            double amp;
+            double freq;
+            double speed;
+            double phase;
+            double stroke;
+            double r;
+            double g;
+            double b;
+            double a;
+        };
+        const WaveSpec waves[] = {
+            {5.2 * amp_scale, 0.095, 0.78, 3.1, 1.6 * (1.0 - 0.30 * dock),
+             41.0 / 255.0, 194.0 / 255.0, 217.0 / 255.0, 0.42 * reveal * dock_alpha_mul},
+            {7.5 * amp_scale, 0.078, 1.28, 1.7, 2.2 * (1.0 - 0.32 * dock),
+             97.0 / 255.0, 117.0 / 255.0, 245.0 / 255.0, 0.55 * reveal * dock_alpha_mul},
+            {10.5 * amp_scale, 0.055, 1.0, 0.0, base_stroke + (0.6 * (1.0 - 0.5 * dock)) * reveal,
+             36.0 / 255.0, 138.0 / 255.0, 242.0 / 255.0, (0.45 + 0.47 * reveal) * dock_alpha_mul},
+        };
+        for (const auto& wave : waves) {
+            cairo_set_source_rgba(cr, wave.r, wave.g, wave.b, wave.a);
+            cairo_set_line_width(cr, wave.stroke);
+            for (int i = 0; i <= 160; ++i) {
+                const double t = static_cast<double>(i) / 160.0;
+                const double env = std::sin(t * M_PI);
+                const double px = left_x + span * t;
+                const double local_dp = (px - left_x) + 10.0;
+                const double y = std::sin(local_dp * wave.freq - wave_phase * wave.speed + wave.phase) *
+                                 wave.amp * env * env;
+                if (i == 0) {
+                    cairo_move_to(cr, px, mid_y + y);
+                } else {
+                    cairo_line_to(cr, px, mid_y + y);
+                }
+            }
             cairo_stroke(cr);
         }
     }
 
-    void StartListeningAnimation() {
-        if (anim_tick_id || !indicator) return;
-        anim_start_us = g_get_monotonic_time();
-        anim_tick_id = gtk_widget_add_tick_callback(
-            indicator,
+    void StartWaveAnimation() {
+        if (wave_tick_id || !wave_layer) return;
+        wave_last_tick_us = g_get_monotonic_time();
+        wave_tick_id = gtk_widget_add_tick_callback(
+            wave_layer,
             [](GtkWidget* w, GdkFrameClock*, gpointer data) -> gboolean {
                 auto* self = static_cast<Impl*>(data);
-                const double elapsed_s = (g_get_monotonic_time() - self->anim_start_us) / 1e6;
-                self->anim_phase = elapsed_s * 6.2;
+                if (self->indicator_mode != IndicatorMode::kListening &&
+                    self->indicator_mode != IndicatorMode::kCountdown) {
+                    self->wave_tick_id = 0;
+                    return G_SOURCE_REMOVE;
+                }
+                const gint64 now_us = g_get_monotonic_time();
+                const double dt = std::clamp(static_cast<double>(now_us - self->wave_last_tick_us) / 1e6, 0.0, 0.05);
+                self->wave_last_tick_us = now_us;
+                const double frames = dt * 60.0;
+
+                const double base_ease = self->target_level > self->level ? 0.36 : 0.20;
+                const double ease = 1.0 - std::pow(1.0 - base_ease, frames);
+                self->level += (self->target_level - self->level) * ease;
+                self->target_level *= std::pow(0.88, frames);
+                if (self->level < 0.008 && self->target_level < 0.008) {
+                    self->level = 0.0;
+                    self->target_level = 0.0;
+                }
+
+                const double dock_diff = self->target_dock_progress - self->dock_progress;
+                if (std::abs(dock_diff) > 0.004) {
+                    const double dock_ease = 1.0 - std::pow(1.0 - 0.22, frames);
+                    self->dock_progress += dock_diff * dock_ease;
+                } else {
+                    self->dock_progress = self->target_dock_progress;
+                }
+
+                if (self->indicator_mode == IndicatorMode::kListening) {
+                    if (self->level > 0.001) {
+                        self->wave_phase += dt * (2.6 + self->level * 4.4);
+                    }
+                } else if (self->indicator_mode == IndicatorMode::kCountdown) {
+                    if (self->countdown_morph < 1.0) {
+                        self->countdown_morph = std::min(1.0, self->countdown_morph + dt / 0.22);
+                    }
+                    if (self->level > 0.001) {
+                        self->wave_phase += dt * (2.6 + self->level * 4.4);
+                    }
+                    if (self->countdown_duration_us > 0) {
+                        const gint64 elapsed = std::max<gint64>(0, now_us - self->countdown_start_us);
+                        self->countdown_progress = std::clamp(
+                            1.0 - static_cast<double>(elapsed) / static_cast<double>(self->countdown_duration_us),
+                            0.0, 1.0);
+                    }
+                }
+
                 gtk_widget_queue_draw(w);
                 return G_SOURCE_CONTINUE;
             },
             this, nullptr);
     }
 
-    void StopListeningAnimation() {
-        if (anim_tick_id) {
-            if (indicator) gtk_widget_remove_tick_callback(indicator, anim_tick_id);
-            anim_tick_id = 0;
+    void StopWaveAnimation() {
+        if (wave_tick_id) {
+            if (wave_layer) gtk_widget_remove_tick_callback(wave_layer, wave_tick_id);
+            wave_tick_id = 0;
         }
     }
 
@@ -604,25 +725,26 @@ struct OverlayWindow::Impl {
         gtk_box_append(GTK_BOX(header_box), device_status_box);
         gtk_box_append(GTK_BOX(header_box), output_mode_label);
 
-        body_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, kContentGap);
+        body_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
         gtk_widget_set_valign(body_box, GTK_ALIGN_CENTER);
         gtk_widget_set_vexpand(body_box, TRUE);
         gtk_widget_set_margin_top(body_box, 22);
         gtk_widget_set_margin_bottom(body_box, 22);
-        gtk_widget_set_margin_start(body_box, 24);
-        gtk_widget_set_margin_end(body_box, 24);
+        gtk_widget_set_margin_start(body_box, kHorizontalPad);
+        gtk_widget_set_margin_end(body_box, kHorizontalPad);
 
-        indicator = gtk_drawing_area_new();
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(indicator), kIndicatorSize);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(indicator), kIndicatorSize);
-        gtk_widget_set_valign(indicator, GTK_ALIGN_CENTER);
+        wave_layer = gtk_drawing_area_new();
+        gtk_widget_set_halign(wave_layer, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(wave_layer, GTK_ALIGN_FILL);
+        gtk_widget_set_hexpand(wave_layer, TRUE);
+        gtk_widget_set_vexpand(wave_layer, TRUE);
+        gtk_widget_set_can_target(wave_layer, FALSE);
         gtk_drawing_area_set_draw_func(
-            GTK_DRAWING_AREA(indicator),
+            GTK_DRAWING_AREA(wave_layer),
             [](GtkDrawingArea*, cairo_t* cr, int w, int h, gpointer data) {
-                static_cast<Impl*>(data)->DrawIndicator(cr, w, h);
+                static_cast<Impl*>(data)->DrawWave(cr, w, h);
             },
             this, nullptr);
-        gtk_box_append(GTK_BOX(body_box), indicator);
 
         text_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_widget_set_hexpand(text_box, TRUE);
@@ -676,6 +798,7 @@ struct OverlayWindow::Impl {
         gtk_box_append(GTK_BOX(text_box), draft_scroller);
         gtk_box_append(GTK_BOX(body_box), text_box);
         gtk_overlay_set_child(GTK_OVERLAY(body_overlay), body_box);
+        gtk_overlay_add_overlay(GTK_OVERLAY(body_overlay), wave_layer);
         gtk_overlay_add_overlay(GTK_OVERLAY(body_overlay), header_box);
         gtk_box_append(GTK_BOX(card), body_overlay);
 
@@ -868,11 +991,18 @@ struct OverlayWindow::Impl {
     }
 
     void CompleteHideNow() {
+        StopWaveAnimation();
         StopResizeAnimation();
         StopFadeAnimation();
         ResetGeometry();
         phase = Phase::kPreview;
         use_current_field = false;
+        target_level = 0.0;
+        level = 0.0;
+        wave_phase = 0.0;
+        dock_progress = 0.0;
+        target_dock_progress = 0.0;
+        countdown_morph = 0.0;
         card_opacity = 0.0;
         if (card) gtk_widget_set_opacity(card, 0.0);
         if (window) {
@@ -1045,7 +1175,7 @@ struct OverlayWindow::Impl {
     bool ComputeDimensions(const std::string& value, bool keep_existing_body) {
         ApplyCanvasSize(false);
         const int max_w = canvas_w;
-        const int side_chrome = kHorizontalPad * 2 + kIndicatorSize + kContentGap;
+        const int side_chrome = kHorizontalPad * 2;
         const int prev_w = card_w;
         const int prev_total_h = total_h;
         const int prev_x = card_local_x;
@@ -1305,28 +1435,45 @@ struct OverlayWindow::Impl {
         }
         phase = (mode == IndicatorMode::kCountdown) ? Phase::kCountdown : Phase::kPreview;
         indicator_mode = mode;
-        text = value.empty() ? "Listening…" : value;
+        text = value;
         hint = hint_text;
         active_output_mode_text = show_output_mode ? output_mode_text : "";
         use_current_field = false;
 
+        if (mode == IndicatorMode::kListening) {
+            target_dock_progress = text.empty() ? 0.0 : 1.0;
+        } else if (mode == IndicatorMode::kCountdown) {
+            target_dock_progress = 1.0;
+        } else if (mode == IndicatorMode::kError) {
+            dock_progress = 1.0;
+            target_dock_progress = 1.0;
+        }
+
         gtk_widget_set_visible(confirm_footer, FALSE);
         gtk_widget_set_visible(confirm_failure_label, FALSE);
         gtk_widget_set_visible(draft_scroller, FALSE);
-        gtk_widget_set_visible(preview_scroller, TRUE);
+        gtk_widget_set_visible(preview_scroller, !text.empty());
         gtk_label_set_text(GTK_LABEL(text_label), text.c_str());
         gtk_label_set_text(GTK_LABEL(hint_label), hint.c_str());
         gtk_widget_set_visible(hint_label, !hint.empty());
+
+        const bool show_wave = (mode == IndicatorMode::kListening ||
+                                mode == IndicatorMode::kCountdown ||
+                                mode == IndicatorMode::kError);
+        if (wave_layer) {
+            gtk_widget_set_visible(wave_layer, show_wave);
+        }
 
         UpdateHeaderLabels();
         ComputeDimensions(text, false);
         ScrollPreviewToBottom();
 
-        if (mode == IndicatorMode::kListening) {
-            StartListeningAnimation();
+        if (mode == IndicatorMode::kListening || mode == IndicatorMode::kCountdown) {
+            StartWaveAnimation();
+            if (wave_layer) gtk_widget_queue_draw(wave_layer);
         } else {
-            StopListeningAnimation();
-            if (indicator) gtk_widget_queue_draw(indicator);
+            StopWaveAnimation();
+            if (wave_layer) gtk_widget_queue_draw(wave_layer);
         }
 
         if (!gtk_widget_get_realized(window)) {
@@ -1369,7 +1516,8 @@ struct OverlayWindow::Impl {
         }
         phase = Phase::kConfirmation;
         indicator_mode = IndicatorMode::kPaused;
-        StopListeningAnimation();
+        StopWaveAnimation();
+        if (wave_layer) gtk_widget_set_visible(wave_layer, FALSE);
 
         confirmation_id = id;
         shortcuts = next_shortcuts;
@@ -1395,7 +1543,6 @@ struct OverlayWindow::Impl {
         UpdateHeaderLabels();
         UpdateConfirmButtons();
         ComputeDimensions(value, keep_body);
-        if (indicator) gtk_widget_queue_draw(indicator);
 
         if (!gtk_widget_get_realized(window)) {
             gtk_widget_realize(window);
@@ -1419,7 +1566,7 @@ struct OverlayWindow::Impl {
 
     void HideWindow() {
         CancelTimers();
-        StopListeningAnimation();
+        StopWaveAnimation();
         if (!window || !gtk_widget_get_visible(window)) {
             CompleteHideNow();
             return;
@@ -1438,10 +1585,6 @@ struct OverlayWindow::Impl {
             g_source_remove(hide_timeout);
             hide_timeout = 0;
         }
-        if (countdown_tick_id) {
-            if (indicator) gtk_widget_remove_tick_callback(indicator, countdown_tick_id);
-            countdown_tick_id = 0;
-        }
         if (countdown_source) {
             g_source_remove(countdown_source);
             countdown_source = 0;
@@ -1459,7 +1602,7 @@ struct OverlayWindow::Impl {
 
     void Shutdown() {
         CancelTimers();
-        StopListeningAnimation();
+        StopWaveAnimation();
         StopResizeAnimation();
         StopFadeAnimation();
         if (window) {
@@ -1476,7 +1619,7 @@ struct OverlayWindow::Impl {
             battery_indicator = nullptr;
             output_mode_label = nullptr;
             body_box = nullptr;
-            indicator = nullptr;
+            wave_layer = nullptr;
             text_box = nullptr;
             preview_scroller = nullptr;
             text_label = nullptr;
@@ -1541,12 +1684,23 @@ void OverlayWindow::SetOutputMode(std::string mode_text) {
 void OverlayWindow::ShowListening() {
     impl_->CancelTimers();
     impl_->ResetGeometry();
-    impl_->ShowNonInteractive(Impl::IndicatorMode::kListening, "Listening…", "", true);
+    impl_->wave_phase = 0.0;
+    impl_->target_level = 0.0;
+    impl_->level = 0.0;
+    impl_->dock_progress = 0.0;
+    impl_->target_dock_progress = 0.0;
+    impl_->countdown_morph = 0.0;
+    impl_->wave_last_tick_us = g_get_monotonic_time();
+    impl_->ShowNonInteractive(Impl::IndicatorMode::kListening, "", "", true);
     impl_->listening_since_us = g_get_monotonic_time();
 }
 
+void OverlayWindow::SetAudioLevel(double level) {
+    impl_->target_level = std::clamp(level, 0.0, 1.0);
+}
+
 void OverlayWindow::ShowPartial(const std::string& text) {
-    impl_->pending_partial = text.empty() ? "Listening…" : text;
+    impl_->pending_partial = text;
     if (impl_->partial_source) return;
     impl_->partial_source = g_timeout_add(100, [](gpointer data) -> gboolean {
         auto* self = static_cast<OverlayWindow::Impl*>(data);
@@ -1559,9 +1713,24 @@ void OverlayWindow::ShowPartial(const std::string& text) {
 void OverlayWindow::ShowFinalCountdown(const std::string& text,
                                        int duration_ms,
                                        std::function<void()> on_complete) {
+    const bool from_listening = (impl_->indicator_mode == Impl::IndicatorMode::kListening &&
+                                 impl_->phase == Impl::Phase::kPreview &&
+                                 impl_->window && gtk_widget_get_visible(impl_->window));
     impl_->CancelTimers();
     impl_->on_complete = std::move(on_complete);
     impl_->countdown_progress = 1.0;
+    impl_->countdown_start_us = g_get_monotonic_time();
+    impl_->countdown_duration_us = static_cast<gint64>(std::max(0, duration_ms)) * 1000;
+    impl_->target_dock_progress = 1.0;
+    if (!from_listening) {
+        impl_->dock_progress = 1.0;
+        impl_->level = 0.0;
+        impl_->target_level = 0.0;
+    } else {
+        impl_->target_level = 0.0;
+    }
+    impl_->countdown_morph = 0.0;
+    impl_->wave_last_tick_us = impl_->countdown_start_us;
     impl_->ShowNonInteractive(Impl::IndicatorMode::kCountdown,
                               text.empty() ? "No speech" : text, "", false);
     if (duration_ms <= 0) {
@@ -1569,26 +1738,6 @@ void OverlayWindow::ShowFinalCountdown(const std::string& text,
         impl_->HideWindow();
         if (complete) complete();
         return;
-    }
-    impl_->countdown_start_us = g_get_monotonic_time();
-    impl_->countdown_duration_us = static_cast<gint64>(duration_ms) * 1000;
-    if (impl_->indicator) {
-        impl_->countdown_tick_id = gtk_widget_add_tick_callback(
-            impl_->indicator,
-            [](GtkWidget* w, GdkFrameClock*, gpointer data) -> gboolean {
-                auto* self = static_cast<Impl*>(data);
-                const gint64 elapsed = g_get_monotonic_time() - self->countdown_start_us;
-                const double frac = 1.0 - (static_cast<double>(elapsed) /
-                                           static_cast<double>(self->countdown_duration_us));
-                self->countdown_progress = std::clamp(frac, 0.0, 1.0);
-                gtk_widget_queue_draw(w);
-                if (elapsed >= self->countdown_duration_us) {
-                    self->countdown_tick_id = 0;
-                    return G_SOURCE_REMOVE;
-                }
-                return G_SOURCE_CONTINUE;
-            },
-            impl_.get(), nullptr);
     }
     impl_->countdown_source = g_timeout_add(
         static_cast<guint>(duration_ms),
@@ -1651,6 +1800,11 @@ void OverlayWindow::ShowOutputModeToast(const std::string& text) {
 
 void OverlayWindow::ShowError(const std::string& text, std::function<void()> on_complete) {
     impl_->CancelTimers();
+    impl_->dock_progress = 1.0;
+    impl_->target_dock_progress = 1.0;
+    impl_->level = 0.0;
+    impl_->target_level = 0.0;
+    impl_->countdown_morph = 0.0;
     impl_->on_complete = std::move(on_complete);
     impl_->ShowNonInteractive(Impl::IndicatorMode::kError,
                               text.empty() ? "Unknown ASR error" : text, "ASR Error", false);

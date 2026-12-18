@@ -47,7 +47,7 @@ target_include_directories(voicestick_core
     PUBLIC src ../shared third_party/cjson third_party/tomlplusplus
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 )
-target_link_libraries(voicestick_core PUBLIC PkgConfig::GIO PkgConfig::SOUP OpenSSL::Crypto EXPAT::EXPAT)
+target_link_libraries(voicestick_core PUBLIC PkgConfig::GIO PkgConfig::SOUP PkgConfig::OPUS OpenSSL::Crypto EXPAT::EXPAT)
 
 add_executable(VoiceStickApp
     src/main.cc

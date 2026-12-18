@@ -24,6 +24,7 @@ public:
     void SetDeviceStatus(std::string device_id, std::optional<DeviceBatteryStatus> battery_status);
     void SetOutputMode(std::string mode_text);
     void ShowListening();
+    void SetAudioLevel(double level);
     void ShowPartial(const std::string& text);
     void ShowFinalCountdown(const std::string& text, int duration_ms, std::function<void()> on_complete);
     void ShowPausedFinal(const std::string& text);

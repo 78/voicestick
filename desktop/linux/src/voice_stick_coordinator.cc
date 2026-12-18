@@ -4,8 +4,11 @@
 #include "ui_dispatch.h"
 #include "version.h"
 
+#include <opus/opus.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <tuple>
 #include <utility>
 
@@ -837,6 +840,7 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t>
         pending_paste_state_ = {};
         is_showing_asr_error_ = false;
         ogg_muxer_.Reset();
+        meter_.reset(opus_decoder_create(16000, 1, nullptr), opus_decoder_destroy);
         debug_audio_recorder_.Start(device_id, session_id);
         SetSessionState(SessionState::kRecording, "primary_down");
     }
@@ -868,6 +872,26 @@ void VoiceStickCoordinator::HandleCaptureStop(std::uint32_t session_id, const st
     } else {
         BeginWaitingForAudioEnd(reason);
     }
+}
+
+void VoiceStickCoordinator::MeterAudio(const AudioStreamFrame& frame, const std::string& device_id) {
+    if (!meter_ || !ui_) return;
+    opus_int16 pcm[1920];
+    const int count = opus_decode(
+        meter_.get(),
+        frame.payload.data(),
+        static_cast<opus_int32>(frame.payload.size()),
+        pcm,
+        1920,
+        0);
+    if (count <= 0 || received_audio_frames_ <= 3) return;
+    double energy = 0.0;
+    for (int i = 0; i < count; ++i) {
+        const double sample = static_cast<double>(pcm[i]);
+        energy += sample * sample;
+    }
+    const double rms = std::sqrt(energy / static_cast<double>(count));
+    ui_->SetAudioLevel(std::clamp((rms - 620.0) / 2600.0, 0.0, 1.0), device_id);
 }
 
 void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id) {
@@ -915,6 +939,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     }
     last_audio_seq_ = frame.seq;
     ++received_audio_frames_;
+    MeterAudio(frame, device_id);
     auto ogg_chunk = ogg_muxer_.Append(frame.payload, frame.IsEnd());
     debug_audio_recorder_.Append(ogg_chunk);
     const double duration = capture_clock_.Seconds();
