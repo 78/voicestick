@@ -1065,6 +1065,8 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
     const auto device_id = pending->device_id;
     auto session = std::make_shared<DeviceSession>();
     session->device = ConnectedDevice{device_id, local_name.empty() ? "VS-" + device_id : local_name};
+    session->bluetooth_address = bluetooth_address;
+    session->address_kind = address_kind;
 
     auto detach_device_handlers = [device_id](std::shared_ptr<DeviceSession> s) {
         if (!s || !s->ble_device) return;
@@ -2253,6 +2255,8 @@ void BleCentralWin::FinishFirmwareUpdate(std::shared_ptr<FirmwareUpdateSession> 
 void BleCentralWin::HandleDeviceDisconnected(const std::string& device_id,
                                               std::shared_ptr<DeviceSession> session) {
     std::shared_ptr<DeviceSession> removed;
+    std::shared_ptr<FirmwareUpdateSession> update_session;
+    std::shared_ptr<PendingConnection> reconnect;
     {
         std::lock_guard lock(mutex_);
         auto it = sessions_by_device_id_.find(device_id);
@@ -2260,12 +2264,17 @@ void BleCentralWin::HandleDeviceDisconnected(const std::string& device_id,
         if (session && it->second != session) return;
         removed = std::move(it->second);
         sessions_by_device_id_.erase(it);
-    }
-    std::shared_ptr<FirmwareUpdateSession> update_session;
-    {
-        std::lock_guard lock(mutex_);
         if (firmware_update_session_ && firmware_update_session_->device_id == device_id) {
             update_session = firmware_update_session_;
+        }
+        // Windows may miss the reconnect advertisement after a peripheral reboots.
+        // Use the last connected address and let the existing retry path bypass the GATT cache.
+        if (removed->bluetooth_address != 0 && !shutting_down_ && !pairing_dialog_open_ &&
+            !firmware_update_session_ && paired_device_ids_.contains(device_id) &&
+            !pending_connections_.contains(removed->bluetooth_address)) {
+            reconnect = std::make_shared<PendingConnection>(PendingConnection{device_id});
+            reconnect->waiting_for_retry = true;
+            pending_connections_.emplace(removed->bluetooth_address, reconnect);
         }
     }
     if (update_session) {
@@ -2274,7 +2283,12 @@ void BleCentralWin::HandleDeviceDisconnected(const std::string& device_id,
                    "/" + std::to_string(update_session->image.size()));
         FinishFirmwareUpdate(update_session, false, "Device disconnected during firmware update.");
     }
-    if (removed) CloseSession(std::move(removed));
+    CloseSession(removed);
+    if (reconnect) {
+        LogBleLine("scheduling bonded reconnect VS-" + device_id + " after disconnect");
+        RetryConnectionAsync(weak_from_this(), removed->bluetooth_address, removed->address_kind,
+                             removed->device.name, std::move(reconnect), 1);
+    }
     LogBleLine("device disconnected VS-" + device_id + "; restarting scan for reconnection");
     DispatchToUiThread([this, restart_scan = !update_session] {
         PublishConnections();

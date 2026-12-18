@@ -77,6 +77,8 @@ private:
 
     struct DeviceSession {
         ConnectedDevice device;
+        std::uint64_t bluetooth_address = 0;
+        BluetoothAddressKind address_kind = BluetoothAddressKind::kUnspecified;
         winrt::Windows::Devices::Bluetooth::BluetoothLEDevice ble_device{nullptr};
         winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession gatt_session{nullptr};
         winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService service{nullptr};
