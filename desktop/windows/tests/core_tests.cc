@@ -1060,6 +1060,16 @@ void TestGestureMenu() {
         flick.Push(100,sign*1.9,1,0,0,0,0);
         assert(flick.Visible() && flick.SingleSwing() && flick.Selected() == GestureAction::Cancel);
 
+        // After recoil, a 100 deg/s turn crosses 9, 24.6 and 37.6 degrees in either direction.
+        flick.Push(360,0,1,0,0,0,0);
+        for (int i = 1; i <= 22; ++i) {
+            flick.Push(360 + 20*i,0,1,0,0,-sign*100,0);
+            const int slot = i < 5 ? 0 : i < 13 ? 1 : i < 20 ? 2 : 3;
+            assert(static_cast<int>(flick.Selected()) == sign * slot);
+            if (i == 20) assert(sign * flick.Pointer() > 2.5 && sign * flick.Pointer() < 3);
+        }
+        assert(flick.Pointer() == sign * 3);
+
         GestureTracker light;
         light.Push(0,0,1,0,0,0,0);
         light.Push(60,sign*.8,1,0,0,0,0);

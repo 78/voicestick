@@ -11,6 +11,12 @@ namespace voicestick {
 enum class GestureAction { Games = -3, Chrome, Restore, Cancel, Switch, Pin, Translate };
 
 class GestureTracker {
+    // Match the Linux menu's angular range and selection thresholds.
+    static constexpr double kCenterHalf = 9.0;
+    static constexpr double kStep = 13.0;
+    static constexpr double kHysteresis = 2.6;
+    static constexpr double kMaxAngle = 45.0;
+
     struct Vector {
         double x, y, z;
         double Dot(Vector b) const { return x * b.x + y * b.y + z * b.z; }
@@ -83,7 +89,8 @@ public:
     GestureAction Selected() const { return static_cast<GestureAction>(slot_); }
     double Pointer() const {
         double a = std::abs(degrees_);
-        return std::copysign(std::min(3., a <= 11 ? a / 22 : 0.5 + (a - 11) / 15.5), degrees_);
+        const double position = a <= kCenterHalf ? a / (2 * kCenterHalf) : 0.5 + (a - kCenterHalf) / kStep;
+        return std::copysign(std::min(3., position), degrees_);
     }
     bool SingleSwing() const { return single_swing_; }
     double MaxAcceleration() const { return max_accel_; }
@@ -117,16 +124,16 @@ public:
         }
         if (ms - *opened_ < 280)
             return;
-        // One Euro filter followed by the same angular dead zone and hysteresis as macOS.
+        // One Euro filter followed by an angular velocity dead zone.
         auto alpha = [dt](double hz) { return 1. / (1. + 1. / (6.283185307 * dt * hz)); };
         derivative_ += alpha(1) * ((rate - filtered_) / std::max(0.002, dt) - derivative_);
         filtered_ += alpha(2.2 + 0.05 * std::abs(derivative_)) * (rate - filtered_);
         degrees_ = std::clamp(degrees_ - dt * std::copysign(std::max(0., std::abs(filtered_) - 1.2), filtered_),
-                              -54.4, 54.4);
-        auto upper = [](int s) { return s >= 0 ? 11 + s * 15.5 : -11 + (s + 1) * 15.5; };
-        while (slot_ < 3 && degrees_ > upper(slot_) + (slot_ ? 3.2 : 0.))
+                              -kMaxAngle, kMaxAngle);
+        auto upper = [](int s) { return s >= 0 ? kCenterHalf + s * kStep : -kCenterHalf + (s + 1) * kStep; };
+        while (slot_ < 3 && degrees_ > upper(slot_) + (slot_ ? kHysteresis : 0.))
             ++slot_;
-        while (slot_ > -3 && degrees_ < -upper(-slot_) - (slot_ ? 3.2 : 0.))
+        while (slot_ > -3 && degrees_ < -upper(-slot_) - (slot_ ? kHysteresis : 0.))
             --slot_;
     }
 };
