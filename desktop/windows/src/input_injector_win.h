@@ -17,6 +17,7 @@ public:
     bool PasteConfirmation(const std::string& text, bool press_enter, bool use_current_field,
                            const std::function<void()>& conceal) override;
     void CaptureForegroundTarget();
+    bool FrontmostSaved(const std::vector<AppConfig::SavedApp>& apps) const;
     std::optional<AppConfig::SavedApp> CaptureApp();
     void ForgetApp(const std::string& path);
     std::optional<std::string> SwitchApp(const std::vector<AppConfig::SavedApp>& apps);

@@ -594,14 +594,14 @@ void BleCentralWin::SendAudioRequest(const std::string& id, std::shared_ptr<Devi
 void BleCentralWin::StartImu(const std::string& device_id,
                              const std::string& axes,
                              int rate_hz,
-                             int lease_ms) {
+                             int lease_ms, bool hold) {
     std::shared_ptr<DeviceSession> session;
     {
         std::lock_guard lock(mutex_);
         auto it = sessions_by_device_id_.find(device_id);
         if (it == sessions_by_device_id_.end() || !it->second->ready || !it->second->initialized) return;
         session = it->second;
-        session->requested_imu = ImuRequest{axes, rate_hz, lease_ms};
+        session->requested_imu = ImuRequest{axes, rate_hz, lease_ms, hold};
     }
     UpdateImuStream(device_id, std::move(session));
 }
@@ -616,8 +616,10 @@ void BleCentralWin::UpdateImuStream(const std::string& device_id, std::shared_pt
         if (!session->imu_stream_id && !session->requested_imu) return;
         session->imu_rpc_pending = true;
         old_stream = std::exchange(session->imu_stream_id, 0);
-        session->running_imu.reset();
         request = session->requested_imu;
+        // New SF32 firmware supersedes button_hold directly for a game or confirmation.
+        if (request && !request->hold && session->running_imu && session->running_imu->hold) old_stream = 0;
+        session->running_imu.reset();
     }
     if (old_stream) {
         SendRpc(device_id, session, [old_stream](std::uint32_t rpc_id) {
@@ -631,7 +633,7 @@ void BleCentralWin::UpdateImuStream(const std::string& device_id, std::shared_pt
         });
     } else {
         SendRpc(device_id, session, [request](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartImu(rpc_id, request->axes, request->rate_hz, request->lease_ms);
+            return BleProtocol::RpcStreamStartImu(rpc_id, request->axes, request->rate_hz, request->lease_ms, request->hold);
         }, [this, device_id, session, request](std::optional<ControlRpcResponse> response) {
             const bool started = response && !response->is_error && response->stream_id.has_value();
             bool changed;
@@ -1903,16 +1905,21 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
     if (ev.event == "battery.changed" && ev.battery) {
         if (on_battery_changed) on_battery_changed(device_id, *ev.battery);
     } else if (ev.event == "stream.closed" && ev.stream_id) {
+        bool audio_closed = false;
+        bool imu_closed = false;
         {
             std::lock_guard lock(mutex_);
+            audio_closed = session->audio_input.id() == *ev.stream_id;
             session->audio_input.Closed(*ev.stream_id);
             if (session->imu_stream_id == *ev.stream_id) {
+                imu_closed = true;
                 session->imu_stream_id = 0;
                 session->running_imu.reset();
             }
             if (session->input_stream_id == *ev.stream_id) session->input_stream_id = 0;
         }
-        if (on_stream_closed) on_stream_closed(device_id, *ev.stream_id, ev.reason);
+        if (imu_closed && on_imu_closed) on_imu_closed(device_id);
+        if (audio_closed && on_stream_closed) on_stream_closed(device_id, *ev.stream_id, ev.reason);
     }
 }
 

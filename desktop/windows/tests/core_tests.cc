@@ -13,6 +13,8 @@
 #include "../../shared/shake_detector.h"
 
 #include <algorithm>
+#include <cmath>
+#include <opus.h>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -98,7 +100,7 @@ public:
     void StartImu(const std::string& device_id,
                   const std::string& axes,
                   int rate_hz,
-                  int lease_ms) override {
+                  int lease_ms, bool hold = false) override {
         started_imu.push_back(device_id + ":" + axes + ":" + std::to_string(rate_hz) + ":" + std::to_string(lease_ms));
     }
     void RenewImu(const std::string&, int) override {}
@@ -389,9 +391,11 @@ void TestBatteryAndControlEventsV2() {
 
     auto rpc_handheld = BleProtocol::ParseControlMessage(
         R"({"id":2,"result":{"protocol_version":2,"hardware":"voicestick_sf32","firmware_version":"0.6.11",)"
-        R"("streams":{"imu":{"channels":["accel","gyro"],"coordinate_frame":"right_up_front","rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}}}})");
+        R"("streams":{"imu":{"channels":["accel","gyro"],"coordinate_frame":"right_up_front","triggers":["immediate","button_hold"],"rates_hz":[50,100],"accel_lsb_per_g":8192,"gyro_lsb_per_dps":16.384,"max_lease_ms":5000}}}})");
     assert(rpc_handheld && rpc_handheld->rpc_response.device_info && rpc_handheld->rpc_response.device_info->imu);
     assert(rpc_handheld->rpc_response.device_info->imu->UsesStandardCoordinateFrame());
+    assert(rpc_handheld->rpc_response.device_info->imu->button_hold);
+    assert(!rpc->rpc_response.device_info->imu->button_hold);
 
     ImuStreamFrame legacy_frame;
     legacy_frame.ax = -8192;
@@ -413,10 +417,10 @@ void TestBatteryAndControlEventsV2() {
     const std::string legacy_json =
         R"({"event":"device_info","hardware":"voicestick_c3","firmware_version":"0.4.0",)"
         R"("device_uuid":"5a8f3b0e-2c71-4e6b-9d12-7f84b06d3ac1"})";
-    ByteVector legacy_frame = {1, 0x10};
-    AppendLe16(legacy_frame, static_cast<std::uint16_t>(legacy_json.size()));
-    AppendAscii(legacy_frame, legacy_json);
-    auto legacy = BleProtocol::ParseLegacyDeviceInfo(legacy_frame);
+    ByteVector legacy_info_frame = {1, 0x10};
+    AppendLe16(legacy_info_frame, static_cast<std::uint16_t>(legacy_json.size()));
+    AppendAscii(legacy_info_frame, legacy_json);
+    auto legacy = BleProtocol::ParseLegacyDeviceInfo(legacy_info_frame);
     assert(legacy && legacy->hardware == "voicestick_c3" && legacy->firmware_version == "0.4.0");
     assert(legacy->device_uuid == "5A8F3B0E-2C71-4E6B-9D12-7F84B06D3AC1");
 
@@ -1014,6 +1018,134 @@ void TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle() {
     tap(3100);
     invalidated_timer();
     assert(pending_timer && ui.paused_finals.size() == 1 && toggled_devices.size() == 1);
+}
+
+void TestGestureMenu() {
+    auto hold = BleProtocol::RpcStreamStartImu(11, "6axis", 50, 0, true);
+    assert(hold.find(R"("trigger":{"mode":"button_hold","button":"primary"})") != std::string::npos);
+    assert(hold.find("lease_ms") == std::string::npos);
+    assert(BleProtocol::RpcStreamStartImu(12, "6axis", 100, 3000).find("trigger") == std::string::npos);
+
+    GestureTracker tracker;
+    tracker.Push(0,0,1,0,0,0,0);
+    tracker.Push(60,0,2.5,0,0,0,0);
+    tracker.Push(140,0,-1,0,0,0,0);
+    assert(!tracker.Visible());
+    tracker.Push(200,0,1,0,0,300,0);
+    tracker.Push(280,0,1,0,0,-210,0);
+    assert(tracker.Visible() && tracker.Selected() == GestureAction::Cancel);
+    tracker.Push(420,0,1,0,0,-400,0);
+    assert(tracker.Pointer() == 0);
+    for (unsigned t=560; t<1000; t+=20) tracker.Push(t,0,1,0,0,-150,0);
+    assert(tracker.Selected() == GestureAction::Translate);
+    for (unsigned t=1000; t<2000; t+=20) tracker.Push(t,0,1,0,0,150,0);
+    assert(tracker.Selected() == GestureAction::Games);
+    GestureTracker voice;
+    assert(!voice.Speech(1500) && !voice.Speech(1500) && !voice.Speech(200));
+    assert(!voice.Speech(1500) && voice.Speech(1500));
+
+    auto config = AppConfig::Defaults();
+    config.interaction_mode = InteractionMode::kHoldToTalk;
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* device = ble.get();
+    device->connected_device_ids.insert("5A74");
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::make_unique<FakeAsrClient>(), &ui, &input);
+    int shown = 0, hidden = 0, switches = 0;
+    coordinator.on_gesture_menu = [&](GestureAction, double) { ++shown; };
+    coordinator.on_hide_gesture_menu = [&] { ++hidden; };
+    coordinator.on_switch_app = [&](const auto& id) { assert(id == "5A74"); ++switches; };
+    coordinator.Start();
+    auto sample = [&](uint32_t t, int x, int yaw) {
+        ImuStreamFrame f{};
+        f.timestamp_ms = t;
+        f.ax = x;
+        f.ay = 8192;
+        f.gx = f.gz = 0;
+        f.gy = yaw;
+        device->on_imu_frame("5A74", f);
+    };
+    auto shake = [&] {
+        device->on_button_event("5A74", "primary", true, 0);
+        device->on_audio_frame("5A74", AudioStartFrame(1,0));
+        sample(0,0,0);
+        sample(60,10000,0);
+        sample(140,-10000,0);
+    };
+    shake();
+    assert(shown == 1 && coordinator.IsVoiceBusyForGames());
+    device->on_button_event("5A74", "primary", false, 180);
+    assert(!coordinator.IsVoiceBusyForGames() && hidden == 1 && !switches);
+    shake();
+    for (unsigned t=420; t<600; t+=20) sample(t,0,-1600);
+    device->on_button_event("5A74", "primary", false, 620);
+    assert(hidden == 2 && switches == 1 && input.pasted_text.empty());
+    assert(!coordinator.IsVoiceBusyForGames());
+    // Exercise the meter and speech lock with real 60 ms Opus packets.
+    int error = 0;
+    auto encoder = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &error);
+    assert(encoder && error == OPUS_OK);
+    int levels = 0;
+    double loudest = 0;
+    coordinator.on_audio_level = [&](double level) {
+        ++levels;
+        loudest = std::max(loudest, level);
+    };
+    device->on_button_event("5A74", "primary", true, 0);
+    device->on_audio_frame("5A74", AudioStartFrame(2,0));
+    sample(0,0,0);
+    for (unsigned i=1; i<=7; ++i) {
+        opus_int16 samples[960];
+        for (int j=0; j<960; ++j)
+            samples[j] = static_cast<opus_int16>(12000*std::sin(2*3.14159265*400*j/16000));
+        auto audio = AudioDataFrame(2,i,i*60);
+        audio.payload.resize(1275);
+        int bytes = opus_encode(encoder,samples,960,audio.payload.data(),1275);
+        assert(bytes > 0);
+        audio.payload.resize(bytes);
+        device->on_audio_frame("5A74", audio);
+    }
+    opus_encoder_destroy(encoder);
+    assert(levels == 4 && loudest > 0.8);
+    shown = 0;
+    sample(440,10000,0);
+    sample(520,-10000,0);
+    assert(!shown);
+    device->on_audio_frame("5A74", EmptyEndFrame(2,8,450));
+    config.voice_gesture_menu = false;
+    coordinator.UpdateConfig(config);
+    shown = 0;
+    shake();
+    assert(!shown);
+}
+
+void TestGameReleaseWhileHeld() {
+    struct Bridge : MotionBridge {
+        bool owned = true;
+        bool OwnsDevice(const std::string&) const override { return owned; }
+        void ReceiveImuFrame(const std::string&, const ImuStreamFrame&) override {}
+        bool HandleButton(const std::string&, const std::string&, bool, uint32_t) override { return owned; }
+        void Identify(const std::string&) override {}
+        void NotifyDevicesChanged() override {}
+    } bridge;
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* device = ble.get();
+    device->connected_device_ids.insert("5A74");
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(AppConfig::Defaults(), std::move(ble), std::make_unique<FakeAsrClient>(), &ui, &input);
+    coordinator.SetMotionBridge(&bridge);
+    coordinator.Start();
+    device->on_button_event("5A74", "primary", true, 10);
+    bridge.owned = false;
+    bridge.on_device_released("5A74");
+    assert(device->started_audio_in.empty());
+    device->on_audio_frame("5A74", AudioStartFrame(1,0));
+    assert(!coordinator.IsVoiceBusyForGames());
+    device->on_button_event("5A74", "primary", false, 70);
+    assert(device->started_audio_in.size() == 1);
+    coordinator.SetMotionBridge(nullptr);
 }
 
 void TestSideButtonAppSwitching() {
@@ -1671,6 +1803,11 @@ void TestGamesWebSocket() {
         send_text(socket.get(), R"({"action":"haptic"})");
         send_text(socket.get(), R"({"action":"ping","clientTime":43})");
         read_until(socket.get(), "pong", "\"clientTime\":43");
+        send_text(socket.get(), R"({"action":"arm_claim","role":"racket"})");
+        read_until(socket.get(), "claim_armed");
+        read_until(socket.get(), "claimed", "Test VoiceStick");
+        send_text(socket.get(), R"({"action":"release"})");
+        read_until(socket.get(), "roster");
         auto next_game = open(origin);
         read_until(next_game.get(), "welcome");
         read_until(next_game.get(), "roster");
@@ -1685,6 +1822,10 @@ void TestGamesWebSocket() {
         MSG message{};
         while (PeekMessageW(&message, window, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
         bridge.Tick();
+        if (bridge.AwaitingClaim()) {
+            RequireGamesTest(bridge.HandleButton("5A74", "primary", true, 320), "claim primary down");
+            RequireGamesTest(bridge.HandleButton("5A74", "primary", false, 390), "consume claim release");
+        }
         if (!swung && !ble.started_imu.empty() && ble.started_imu.back() == "5A74:6axis:50:3000") {
             swung = true;
             ImuStreamFrame frame{};
@@ -1721,13 +1862,13 @@ void TestGamesWebSocket() {
     client.get();
     RequireGamesTest(prompts == 2, "remember Allow Once for the desktop session");
     const std::vector<std::string> expected_streams{
-        "5A74:6axis:100:3000", "5A74:6axis:50:3000", "5A74:6axis:100:3000"};
+        "5A74:6axis:100:3000", "5A74:6axis:100:3000", "5A74:6axis:50:3000", "5A74:6axis:100:3000"};
     RequireGamesTest(ble.started_imu == expected_streams, "claim directly and by swinging");
-    RequireGamesTest(ble.stopped_imu == std::vector<std::string>(2, "5A74"), "stop streaming after release and close");
-    RequireGamesTest(ble.stopped_audio_in.size() == 2 && ble.started_audio_in.size() == 2,
+    RequireGamesTest(ble.stopped_imu == std::vector<std::string>(3, "5A74"), "stop streaming after release and close");
+    RequireGamesTest(ble.stopped_audio_in.size() == 3 && ble.started_audio_in.size() == 3,
                      "restore voice input after each game");
     const std::vector<std::pair<std::string, HapticPulse>> expected_haptics{
-        {"5A74", {1.0, 2000, 50, 0}}, {"5A74", {0.8, 6, 440, 1}}, {"5A74", {}},
+        {"5A74", {1.0, 2000, 50, 0}}, {"5A74", {0.8, 6, 440, 1}}, {"5A74", {}}, {"5A74", {0.65, 16, 170, 1}},
     };
     RequireGamesTest(ble.haptics == expected_haptics, "send bounded feedback only to claimed devices");
     bridge.Stop();
@@ -1756,6 +1897,8 @@ int main() {
     TestCoordinatorRecoversWhenAudioEndIsMissing();
     TestCoordinatorSecondaryCancelsFinalizing();
     TestCoordinatorSecondaryDoubleClickTogglesTranslationWhenIdle();
+    TestGestureMenu();
+    TestGameReleaseWhileHeld();
     TestSideButtonAppSwitching();
     TestCoordinatorAcceptsAudioFramesUntilEnd();
     TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();

@@ -29,6 +29,9 @@ public:
     void HandleSocketMessage(WPARAM socket, LPARAM event);
     void Tick();
     void ReleaseDevices();
+    std::function<void()> on_close_game;
+    bool AwaitingClaim() const { return claim_.has_value(); }
+    void CloseGameClient() { if (active_ && active_->origin == "https://78.github.io") Disconnect(); }
     void RevokeAuthorizations();
     bool IsAwaitingAuthorization(ClientId id) const;
     void CompleteAuthorization(ClientId id, Authorization decision);
@@ -74,6 +77,10 @@ private:
     std::optional<Connection> active_;
     std::set<std::string> session_authorizations_;
     MotionBindings bindings_;
+    std::optional<MotionRole> claim_;
+    bool keep_existing_ = false;
+    std::set<std::string> claimed_presses_;
+    bool Claim(const std::string& device_id);
     std::optional<SwingJoin> join_;
     std::map<std::string, Stream> streams_;
     std::map<std::string, double> unavailable_since_;

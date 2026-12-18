@@ -43,13 +43,28 @@ a single click still cancels the current operation.
 window. Focus the intended editor, then click **Paste Here** or press the
 main button. This pastes without pressing Return, including on retries.
 
+## Gesture menu and voice level
+
+Enable **Hold to Talk** and **Shake Menu (Hold to Talk)** in the tray menu.
+With a six-axis device, hold the main button and shake left and right before
+speaking. Rotate horizontally to select Games, Chrome, Restore Last, Cancel,
+Switch App, Pin/Unpin App or Translate. Release to confirm. The menu opens
+on Cancel. Speech locks out gestures for that recording. Subtitle and
+Click to Talk modes do not use this menu.
+
+The listening overlay uses decoded Opus audio levels. It ignores the first
+three frames to avoid displaying the microphone startup transient.
+
 ## Games
 
-Open **Games** from the system tray to launch the lobby. Authorize the website
+Open **Games** from the system tray to launch the full-screen WebView2 lobby.
+The Microsoft Edge WebView2 Runtime must be installed. Close with Ctrl+W or
+the top-right hover button. In the lobby, Esc and the side button also close
+the window. Inside a game, Esc stays available to the game. Authorize the website
 in VoiceStick when prompted. Web games use the local WebSocket bridge at
 `ws://127.0.0.1:47892` for six-axis motion and buttons from supported devices.
 Browsing the lobby leaves voice input available. A game that claims a device
-pauses voice input on that device until it is released or the tab disconnects.
+pauses voice input on that device until it is released or the page disconnects.
 Use **Settings → Games → Manage Website Access** to revoke site permissions.
 Games can also send haptic feedback to a claimed SF32 device with compatible
 firmware and a vibration motor.

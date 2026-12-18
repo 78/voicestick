@@ -24,6 +24,7 @@ public:
     ~OverlayWindow();
 
     void ShowListening(std::string output_mode);
+    void SetAudioLevel(double level) { target_level_ = level; }
     void ShowPartial(const std::string& text, std::string output_mode);
     void ShowOutputModeToast(const std::string& text);
     void ShowFinalCountdown(const std::string& text, int duration_ms, std::function<void()> on_complete);
@@ -108,6 +109,9 @@ private:
     RECT draft_area_{};
     bool retrying_paste_ = false;
     Mode mode_ = Mode::kHidden;
+    double target_level_ = 0, level_ = 0, wave_phase_ = 0;
+    ULONGLONG wave_tick_ = 0;
+    void PaintWave(Gdiplus::Graphics& graphics, int width, int height);
     std::wstring text_;
     std::wstring output_mode_;
     std::string device_id_;

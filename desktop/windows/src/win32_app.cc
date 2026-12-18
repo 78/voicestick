@@ -1,4 +1,5 @@
 #include "win32_app.h"
+#include "game_window.h"
 
 #include "asr_client_win.h"
 #include "ble_central_win.h"
@@ -45,6 +46,7 @@ constexpr UINT kMenuOutputSubtitle = 1013;
 constexpr UINT kMenuConfirmationBase = 1014;
 constexpr UINT kMenuGames = 1030;
 constexpr UINT kMenuIdleRestore = 1031;
+constexpr UINT kMenuGesture = 1034;
 constexpr UINT kMenuIdleSwitch = 1032;
 constexpr UINT kMenuClearApps = 1033;
 constexpr UINT kMenuRemoveAppBase = 6000;
@@ -244,6 +246,24 @@ int Win32App::Run() {
                 action();
             }
         });
+        coordinator_->on_audio_level = [this](double level) {
+            if (overlay_) overlay_->SetAudioLevel(level);
+        };
+        coordinator_->on_gesture_menu = [this](GestureAction action, double pointer) {
+            gesture_menu_.Show(action, pointer, !gesture_menu_.Visible() && input_injector_.FrontmostSaved(config_.saved_apps));
+        };
+        coordinator_->on_hide_gesture_menu = [this] { gesture_menu_.Hide(); };
+        coordinator_->on_gesture_action = [this](GestureAction action, const std::string& id) {
+            if (action == GestureAction::Games) OpenGames();
+            if (action == GestureAction::Chrome &&
+                reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"chrome.exe", nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                ShowSideButtonNotice(id, "Chrome unavailable");
+        };
+        coordinator_->on_lobby_back = [this] {
+            if (!game_window_ || !game_window_->InLobby()) return false;
+            PostMessageW(game_window_->Window(), WM_CLOSE, 0, 0);
+            return true;
+        };
         coordinator_->on_toggle_saved_app = [this](const std::string& device_id) {
             if (!is_tray_menu_open_) ToggleSavedApp(device_id);
         };
@@ -399,6 +419,12 @@ void Win32App::HandlePairingCompleted(const std::string& device_id, std::optiona
             pending_pairing_entry_->firmware_version = info->firmware_version;
         }
         config_.SavePairedDevice(*pending_pairing_entry_);
+        try {
+            config_.Save();
+        } catch (const std::exception& error) {
+            LogLine(std::string("Failed to persist paired device: ") + error.what());
+            ShowNotification("VoiceStick connected", "Could not save this device for the next launch.");
+        }
         pending_pairing_entry_.reset();
         paired_device_ids_ = config_.paired_device_ids;
         if (coordinator_) coordinator_->ConfirmPairedDeviceIds(config_.paired_device_ids, device_id);
@@ -752,6 +778,10 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
         break;
     case WM_COMMAND:
         switch (LOWORD(w_param)) {
+        case kMenuGesture:
+            config_.voice_gesture_menu = !config_.voice_gesture_menu;
+            SaveInputOptions();
+            return 0;
         case kMenuIdleRestore:
         case kMenuIdleSwitch: {
             auto updated = config_;
@@ -915,6 +945,8 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
 void Win32App::ShutdownAndQuit() {
     if (is_shutting_down_) return;
     is_shutting_down_ = true;
+    if (game_window_) game_window_->Close();
+    gesture_menu_.Hide();
     if (pair_device_dialog_) pair_device_dialog_->Close();
     pair_device_dialog_.reset();
     StopGamesBridge();
@@ -1142,6 +1174,8 @@ void Win32App::ShowTrayMenu() {
                 L"Click to Talk");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(interaction_menu), L"Interaction");
 
+    AppendMenuW(menu, MF_STRING | (config_.voice_gesture_menu ? MF_CHECKED : 0),
+                kMenuGesture, L"Shake Menu (Hold to Talk)");
     HMENU side = CreatePopupMenu();
     AppendMenuW(side, MF_STRING, kMenuIdleRestore, L"Restore Last Input");
     AppendMenuW(side, MF_STRING, kMenuIdleSwitch, L"Switch Apps");
@@ -1441,6 +1475,9 @@ bool Win32App::StartGamesBridge(std::string& error) {
         motion_bridge_->on_request_authorization = [this](auto id, std::string origin) {
             PostToUi([this, id, origin = std::move(origin)] { PromptGamesAuthorization(id, origin); });
         };
+        motion_bridge_->on_close_game = [this] {
+            if (game_window_ && game_window_->Window()) PostMessageW(game_window_->Window(), WM_CLOSE, 0, 0);
+        };
         coordinator_->SetMotionBridge(motion_bridge_.get());
     }
     if (!motion_bridge_->Start(hwnd_, kGamesSocketMessage, error)) return false;
@@ -1464,11 +1501,13 @@ void Win32App::OpenGames() {
         MessageBoxW(hwnd_, Utf16(error).c_str(), L"Unable to Start Games", MB_OK | MB_ICONERROR);
         return;
     }
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", AppConfig::games_url,
-                                                nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
-        MessageBoxW(hwnd_, L"Could not open the Games lobby in your browser.",
-                    L"Unable to Open Games", MB_OK | MB_ICONERROR);
+    if (!game_window_) {
+        game_window_ = std::make_shared<GameWindow>();
+        game_window_->on_close = [this] {
+            if (motion_bridge_) motion_bridge_->CloseGameClient();
+        };
     }
+    game_window_->Open();
 }
 
 void Win32App::PromptGamesAuthorization(MotionWebBridgeWin::ClientId id, const std::string& origin) {
@@ -1484,7 +1523,8 @@ void Win32App::PromptGamesAuthorization(MotionWebBridgeWin::ClientId id, const s
         const auto heading = L"Allow " + Utf16(origin) + L" to use VoiceStick?";
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
-        dialog.hwndParent = settings_dialog_ && IsWindowVisible(settings_dialog_->hwnd())
+        dialog.hwndParent = game_window_ && game_window_->Window() ? game_window_->Window() :
+                            settings_dialog_ && IsWindowVisible(settings_dialog_->hwnd())
                                 ? settings_dialog_->hwnd() : hwnd_;
         dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
         dialog.pszWindowTitle = L"VoiceStick Games";

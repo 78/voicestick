@@ -1,6 +1,8 @@
 #pragma once
 
 #include "app_config.h"
+#include "gesture_tracker.h"
+struct OpusDecoder;
 #include "asr_protocol.h"
 #include "ble_protocol.h"
 #include "debug_audio_recorder.h"
@@ -18,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -72,7 +75,7 @@ public:
     virtual void StartImu(const std::string& device_id,
                           const std::string& axes,
                           int rate_hz,
-                          int lease_ms) = 0;
+                          int lease_ms, bool hold = false) = 0;
     virtual void RenewImu(const std::string& device_id, int lease_ms) = 0;
     virtual void StopImu(const std::string& device_id) = 0;
     virtual std::vector<std::string> ConnectedReadyDeviceIds() const = 0;
@@ -96,6 +99,7 @@ public:
     std::function<void(std::string)> on_input_gap;
     std::function<void(std::string, AudioStreamFrame)> on_audio_frame;
     std::function<void(std::string, ImuStreamFrame)> on_imu_frame;
+    std::function<void(std::string)> on_imu_closed;
     std::function<void(std::string, std::uint16_t, std::string)> on_stream_closed;
 };
 
@@ -175,6 +179,11 @@ public:
         secondary_clicks_.CancelAll();
         config_.switch_apps_on_idle = enabled;
     }
+    std::function<void(double)> on_audio_level;
+    std::function<void(GestureAction, double)> on_gesture_menu;
+    std::function<void()> on_hide_gesture_menu;
+    std::function<void(GestureAction, const std::string&)> on_gesture_action;
+    std::function<bool()> on_lobby_back;
     std::function<void(const std::string&)> on_toggle_saved_app;
     std::function<void(const std::string&)> on_switch_app;
     void SetSendConfirmationDuration(int duration_ms) { config_.send_confirmation_ms = duration_ms; }
@@ -393,6 +402,17 @@ private:
     std::vector<std::string> paired_device_ids_;
     std::map<std::string, std::uint32_t> secondary_down_ms_;
     SecondaryButtonClicks secondary_clicks_;
+    std::shared_ptr<OpusDecoder> meter_;
+    GestureTracker gesture_;
+    std::optional<std::string> gesture_device_;
+    std::set<std::string> armed_hold_;
+    std::set<std::string> game_primary_down_;
+    uint32_t gesture_renew_ms_ = 0;
+    bool CanArmGesture(const std::string& id) const;
+    void SyncGesture(const std::string& id);
+    void ArmGesture(const std::string& id);
+    void EndGesture(bool execute = false);
+    void MeterAudio(const AudioStreamFrame& frame);
     std::map<std::string, std::uint32_t> active_capture_utterance_;
     std::uint32_t next_utterance_id_ = 1;
     std::map<std::string, DeviceImuCapabilities> device_imu_caps_;

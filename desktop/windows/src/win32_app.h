@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_config.h"
+#include "gesture_menu.h"
 #include "firmware_update_dialog.h"
 #include "input_injector_win.h"
 #include "motion_web_bridge_win.h"
@@ -22,6 +23,7 @@
 
 namespace voicestick {
 
+class GameWindow;
 class Win32App : public VoiceStickUi {
 public:
     explicit Win32App(HINSTANCE instance);
@@ -76,6 +78,8 @@ private:
     bool StartGamesBridge(std::string& error);
     void StopGamesBridge();
     void OpenGames();
+    GestureMenu gesture_menu_;
+    std::shared_ptr<GameWindow> game_window_;
     void PromptGamesAuthorization(MotionWebBridgeWin::ClientId id, const std::string& origin);
     void SaveInputOptions();
     void SaveDeviceThemeColor(const std::string& device_id, OverlayThemeColor color);

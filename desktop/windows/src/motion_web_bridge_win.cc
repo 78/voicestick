@@ -166,6 +166,7 @@ void MotionWebBridgeWin::Disconnect(bool superseded) {
 }
 
 void MotionWebBridgeWin::ReleaseDevices() {
+    claim_.reset();
     auto streams = std::move(streams_);
     streams_.clear();
     for (const auto& [_, stream] : streams) StopStream(stream);
@@ -182,7 +183,16 @@ void MotionWebBridgeWin::HandleMessage(std::string_view text) {
     if (const auto* action = cJSON_GetObjectItemCaseSensitive(json.get(), "action");
         cJSON_IsString(action) && action->valuestring) {
         const std::string_view value(action->valuestring);
-        if (value == "release") {
+        if (value == "arm_claim") {
+            keep_existing_ = ble_json::Bool(json.get(), "keepExisting").value_or(false);
+            if (!keep_existing_) ReleaseDevices();
+            join_.reset();
+            unavailable_since_.clear();
+            claim_ = MotionRoleFromName(ble_json::String(json.get(), "role")).value_or(MotionRole::kRacket);
+            SendText("{\"type\":\"claim_armed\",\"role\":\"" + MotionRoleName(*claim_) + "\"}");
+        } else if (value == "close_game_window") {
+            if (active_ && active_->origin == "https://78.github.io" && on_close_game) on_close_game();
+        } else if (value == "release") {
             ReleaseDevices();
         } else if (value == "ping") {
             const auto* time = cJSON_GetObjectItemCaseSensitive(json.get(), "clientTime");
@@ -193,6 +203,7 @@ void MotionWebBridgeWin::HandleMessage(std::string_view text) {
         return;
     }
     if (const auto request = ParseMotionInputRequest(text); request && bindings_.Apply(*request, roster_)) {
+        claim_.reset();
         if (request->swing_to_join.value_or(false)) {
             join_.emplace(request->roles);
             unavailable_since_.clear();
@@ -291,9 +302,9 @@ void MotionWebBridgeWin::UpdateSession(bool renew) {
             if (renew) ble_.RenewImu(device.device_id, kLeaseMs);
         } else if (!busy) {
             streams_.insert_or_assign(device.device_id, Stream{device, role, now});
+            ble_.StartImu(device.device_id, "6axis", role ? 100 : 50, kLeaseMs);
             if (role) ble_.StopAudioIn(device.device_id);
             ble_.SetDisplay("idle", role ? MotionRoleDisplayLabel(role) : "Swing to join", device.device_id);
-            ble_.StartImu(device.device_id, "6axis", role ? 100 : 50, kLeaseMs);
         }
     }
     PublishRoster();
@@ -350,8 +361,50 @@ void MotionWebBridgeWin::ReceiveImuFrame(const std::string& device_id, const Imu
     server_.SendBinary(active_->id, *bytes);
 }
 
+bool MotionWebBridgeWin::Claim(const std::string& id) {
+    if (!active_ || !claim_ || busy_() || OwnsDevice(id)) return false;
+    auto it = std::ranges::find(roster_, id, &MotionDevice::device_id);
+    if (it == roster_.end()) return false;
+    const auto device = *it;
+    const auto role = *claim_;
+    const auto key = MotionRoleName(role);
+    std::vector<MotionRole> roles{role};
+    std::map<std::string, std::string> assignments{{key, device.uuid.text}};
+    if (keep_existing_ && role != MotionRole::kRacket) {
+        const auto& existing = bindings_.Assignments();
+        const auto other = role == MotionRole::kRightHand ? "leftHand" : "rightHand";
+        auto previous = existing.find(other);
+        if (previous == existing.end() && role == MotionRole::kRightHand) previous = existing.find("racket");
+        if (previous != existing.end() && previous->second != device.uuid.text) {
+            roles = {MotionRole::kLeftHand, MotionRole::kRightHand};
+            assignments[other] = previous->second;
+        }
+    }
+    MotionBindings next;
+    if (!next.Apply({roles, std::nullopt, assignments}, roster_)) return false;
+    bindings_ = std::move(next);
+    claim_.reset();
+    claimed_presses_.insert(id);
+    UpdateSession();
+    ble_.TriggerHaptic(id, {0.65,16,170,1});
+    ble_json::Object result(cJSON_CreateObject(), cJSON_Delete);
+    cJSON_AddStringToObject(result.get(), "type", "claimed");
+    cJSON_AddStringToObject(result.get(), "deviceId", device.uuid.text.c_str());
+    cJSON_AddStringToObject(result.get(), "deviceName", device.name.c_str());
+    cJSON_AddStringToObject(result.get(), "role", key.c_str());
+    if (auto text = cJSON_PrintUnformatted(result.get())) {
+        SendText(text);
+        cJSON_free(text);
+    }
+    return true;
+}
+
 bool MotionWebBridgeWin::HandleButton(const std::string& device_id, const std::string& button,
                                        bool is_down, std::uint32_t timestamp_ms) {
+    if (button == "primary") {
+        if (!is_down && claimed_presses_.erase(device_id)) return true;
+        if (is_down && Claim(device_id)) return true;
+    }
     if (!OwnsDevice(device_id)) return false;
     if (button == "primary" || button == "secondary") {
         SendText(SerializeMotionButtonEvent(streams_.at(device_id).device.uuid.text, button, is_down, timestamp_ms));

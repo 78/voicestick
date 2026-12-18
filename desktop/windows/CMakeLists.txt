@@ -66,7 +66,16 @@ target_compile_definitions(voicestick_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(voicestick_core PUBLIC winhttp)
 target_link_libraries(voicestick_core PUBLIC bcrypt PRIVATE Opus::opus crypt32)
 
+FetchContent_Declare(webview2
+    URL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3537.50/microsoft.web.webview2.1.0.3537.50.nupkg
+    URL_HASH SHA256=5ea526bbd728adda0da4d31219267e96460494a427e4894c4e09d9f320f4b9aa
+    DOWNLOAD_NAME webview2.zip
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(webview2)
+
 add_executable(VoiceStickApp WIN32
+    src/game_window.cc
+    src/gesture_menu.cc
     src/main.cc
     src/win32_app.cc
     src/asr_client_win.cc
@@ -84,7 +93,7 @@ add_executable(VoiceStickApp WIN32
     resources/VoiceStick.rc
 )
 
-target_include_directories(VoiceStickApp PRIVATE resources ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(VoiceStickApp PRIVATE resources ${webview2_SOURCE_DIR}/build/native/include ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(VoiceStickApp PRIVATE
     VOICESTICK_APPCAST_URL="https://78.github.io/voicestick/appcast.xml"
 )
@@ -102,6 +111,9 @@ target_link_libraries(VoiceStickApp PRIVATE
     dwrite
     gdi32
     gdiplus
+    "${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib"
+    shlwapi
+    version
     windowscodecs
     comctl32
     ole32
@@ -122,7 +134,7 @@ add_executable(voicestick_windows_tests
     src/websocket_server_win.cc
 )
 
-target_link_libraries(voicestick_windows_tests PRIVATE voicestick_core websocket ws2_32 user32)
+target_link_libraries(voicestick_windows_tests PRIVATE voicestick_core Opus::opus websocket ws2_32 user32)
 
 enable_testing()
 add_test(NAME voicestick_windows_tests COMMAND voicestick_windows_tests)

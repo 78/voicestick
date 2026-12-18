@@ -340,11 +340,13 @@ OverlayWindow::~OverlayWindow() {
 }
 
 void OverlayWindow::ShowListening(std::string output_mode) {
-    Show(Mode::kListening, "Listening...", output_mode);
+    wave_phase_ = target_level_ = level_ = 0;
+    wave_tick_ = GetTickCount64();
+    Show(Mode::kListening, "", output_mode);
 }
 
 void OverlayWindow::ShowPartial(const std::string& text, std::string output_mode) {
-    Show(Mode::kListening, text.empty() ? "Listening..." : text, output_mode, true);
+    Show(Mode::kListening, text, output_mode, true);
 }
 
 void OverlayWindow::ShowOutputModeToast(const std::string& text) {
@@ -830,6 +832,15 @@ void OverlayWindow::OnTimer(UINT_PTR timer_id) {
         Hide(std::move(pending_callback_));
     } else if (timer_id == kAnimationTimerId) {
         if (mode_ == Mode::kListening || mode_ == Mode::kCountdown) {
+            if (mode_ == Mode::kListening) {
+                auto now = GetTickCount64();
+                double dt = std::min(0.05, (now-wave_tick_)/1000.);
+                wave_tick_ = now;
+                level_ += (target_level_-level_)*(target_level_ > level_ ? 0.36 : 0.16);
+                target_level_ *= 0.88;
+                if (level_ < 0.008 && target_level_ < 0.008) level_ = target_level_ = 0;
+                wave_phase_ += dt*(2.6+level_*4.4);
+            }
             if (!AdvancePreviewSize()) InvalidateRect(hwnd_, nullptr, FALSE);
         } else {
             KillTimer(hwnd_, kAnimationTimerId);
@@ -1096,7 +1107,8 @@ void OverlayWindow::PaintBody(HDC dc, int width, int height) {
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         const int indicator = Dp(kIndicatorSize);
-        PaintIndicator(graphics, Dp(kHorizontalPadding), (height - indicator) / 2, indicator);
+        if (mode_ == Mode::kListening && text_.empty()) PaintWave(graphics, width, height);
+        else PaintIndicator(graphics, Dp(kHorizontalPadding), (height - indicator) / 2, indicator);
     }
     BitBlt(dc, 0, 0, width, height, frame_dc_, 0, 0, SRCCOPY);
 }
@@ -1299,6 +1311,29 @@ void OverlayWindow::PaintStatusHeader(Gdiplus::Graphics& graphics, int width) co
     }
 }
 
+void OverlayWindow::PaintWave(Gdiplus::Graphics& graphics, int width, int height) {
+    struct Wave { double amp, freq, speed, phase, stroke; Gdiplus::Color color; };
+    const double reveal = std::min(1., level_*3.5);
+    const Wave waves[] = {
+        {5.2,.095,.78,3.1,1.6,Gdiplus::Color(BYTE(165*reveal),154,103,251)},
+        {7.5,.078,1.28,1.7,2.2,Gdiplus::Color(BYTE(192*reveal),14,192,211)},
+        {10.5,.055,1.,0.,2.4+.6*reveal,Gdiplus::Color(255,36,138,253)}
+    };
+    for (auto& wave : waves) {
+        Gdiplus::PointF points[161];
+        for (int i = 0; i <= 160; ++i) {
+            double t = i/160., envelope = std::sin(t*3.14159265);
+            double y = std::sin((10+240*t)*wave.freq-wave_phase_*wave.speed+wave.phase) *
+                       wave.amp*level_*1.65*envelope*envelope;
+            points[i] = {width*.5f+DpF(240)*float(t-.5),height*.5f+DpF(1)*float(y)};
+        }
+        Gdiplus::Pen pen(wave.color, DpF(1)*float(wave.stroke));
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        graphics.DrawLines(&pen,points,161);
+    }
+}
+
 void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, int size) {
     // Blend the indicator directly in sRGB channel values.
     graphics.SetCompositingQuality(Gdiplus::CompositingQualityAssumeLinear);
@@ -1319,7 +1354,7 @@ void OverlayWindow::PaintIndicator(Gdiplus::Graphics& graphics, int x, int y, in
         bar_pen.SetEndCap(Gdiplus::LineCapRound);
         for (int i = 0; i < num_bars; ++i) {
             const double phase = elapsed * 5.5 + i * 0.85;
-            const int bar_h = Dp(9) + static_cast<int>(Dp(10) * (0.5 + 0.5 * std::sin(phase)));
+            const int bar_h = Dp(9) + static_cast<int>(Dp(17) * level_ * (0.5 + 0.5 * std::sin(phase)));
             const float bar_x = start_x + i * (bar_width + spacing);
             const float half_stroke_length = bar_h / 2.0f - radius;
             graphics.DrawLine(&bar_pen, bar_x, cy - half_stroke_length,

@@ -98,6 +98,11 @@ Microsoft::WRL::ComPtr<IUIAutomationElement> FindSavedField(
 
 } // namespace
 
+bool InputInjectorWin::FrontmostSaved(const std::vector<AppConfig::SavedApp>& apps) const {
+    auto path = AppPath(GetForegroundWindow());
+    return std::ranges::any_of(apps, [&](const auto& app) { return app.path == path; });
+}
+
 std::optional<AppConfig::SavedApp> InputInjectorWin::CaptureApp() {
     auto target = ForegroundTarget();
     auto path = AppPath(target.window);
