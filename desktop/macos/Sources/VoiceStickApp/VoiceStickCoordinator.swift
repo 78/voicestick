@@ -540,11 +540,18 @@ final class VoiceStickCoordinator {
         }
 
         asr.onSegment = { [weak self] segment in
-            self?.handleDefiniteSegment(segment)
+            guard let self else { return }
+            if !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.lockGestureForSpeech(reason: "asr_segment")
+            }
+            self.handleDefiniteSegment(segment)
         }
 
         asr.onFinal = { [weak self] result in
             guard let self, self.asrStarted else { return }
+            if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.lockGestureForSpeech(reason: "asr_final")
+            }
             self.finishWithFinalText(result)
         }
 
@@ -1206,9 +1213,6 @@ final class VoiceStickCoordinator {
             peak: peak,
             speechFrames: gestureSpeechFrameCount
         )
-        if !isPowerUpPopWindow && gestureSpeechFrameCount >= 3 {
-            lockGestureForSpeech(reason: "audio_rms", rms: rms)
-        }
     }
 
     func handleButton(_ button: ButtonInput, peripheralID: UUID) {
