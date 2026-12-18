@@ -1315,9 +1315,9 @@ void OverlayWindow::PaintWave(Gdiplus::Graphics& graphics, int width, int height
     struct Wave { double amp, freq, speed, phase, stroke; Gdiplus::Color color; };
     const double reveal = std::min(1., level_*3.5);
     const Wave waves[] = {
-        {5.2,.095,.78,3.1,1.6,Gdiplus::Color(BYTE(165*reveal),154,103,251)},
-        {7.5,.078,1.28,1.7,2.2,Gdiplus::Color(BYTE(192*reveal),14,192,211)},
-        {10.5,.055,1.,0.,2.4+.6*reveal,Gdiplus::Color(255,36,138,253)}
+        {5.2,.095,.78,3.1,1.6,Gdiplus::Color(BYTE(107*reveal),41,194,217)},
+        {7.5,.078,1.28,1.7,2.2,Gdiplus::Color(BYTE(140*reveal),97,117,245)},
+        {10.5,.055,1.,0.,2.4+.6*reveal,Gdiplus::Color(BYTE(115+120*reveal),36,138,242)}
     };
     for (auto& wave : waves) {
         Gdiplus::PointF points[161];
