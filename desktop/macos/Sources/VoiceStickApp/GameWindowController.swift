@@ -21,6 +21,9 @@ final class GameWindowController: NSObject, WKScriptMessageHandler, WKNavigation
     private var keyMonitor: Any?
     private var trackingArea: NSTrackingArea?
     private var pendingBinaryEvaluations = 0
+    private var queuedBinaryFrames: [String] = []
+    private var queuedBinarySocketID: Int = 0
+    private var binaryFlushScheduled = false
 
     var isVisible: Bool {
         window?.isVisible == true
@@ -74,6 +77,21 @@ final class GameWindowController: NSObject, WKScriptMessageHandler, WKNavigation
               const BRIDGE_PREFIX = 'ws://127.0.0.1:47892';
               const sockets = new Map();
               let nextId = Math.floor(Math.random() * 1000000) * 1000 + 1;
+
+              window.__voicestickWSDispatchBatch = function(id, payloads) {
+                const ws = sockets.get(id);
+                if (!ws || !Array.isArray(payloads)) return;
+                for (let k = 0; k < payloads.length; k++) {
+                  const raw = atob(payloads[k]);
+                  const buf = new ArrayBuffer(raw.length);
+                  const view = new Uint8Array(buf);
+                  for (let i = 0; i < raw.length; i++) view[i] = raw.charCodeAt(i);
+                  const data = ws.binaryType === 'blob' ? new Blob([buf]) : buf;
+                  const ev = new MessageEvent('message', { data });
+                  if (typeof ws.onmessage === 'function') ws.onmessage(ev);
+                  ws.dispatchEvent(ev);
+                }
+              };
 
               window.__voicestickWSDispatch = function(id, kind, payload) {
                 const ws = sockets.get(id);
@@ -251,6 +269,9 @@ final class GameWindowController: NSObject, WKScriptMessageHandler, WKNavigation
             DispatchQueue.main.async { [weak self] in
                 guard let self, let webView = self.webView else { return }
                 self.pendingBinaryEvaluations = 0
+                self.queuedBinaryFrames.removeAll(keepingCapacity: true)
+                self.queuedBinarySocketID = id
+                self.binaryFlushScheduled = false
                 webView.evaluateJavaScript("window.__voicestickWSDispatch(\(id), 'open', null);", completionHandler: nil)
                 self.onBridgeOpen?(
                     id,
@@ -263,12 +284,16 @@ final class GameWindowController: NSObject, WKScriptMessageHandler, WKNavigation
                         webView.evaluateJavaScript("window.__voicestickWSDispatch(\(id), 'text', \(jsStringLiteral));", completionHandler: nil)
                     },
                     { [weak self, weak webView] data in
-                        guard let self, let webView, self.pendingBinaryEvaluations < 6 else { return }
-                        self.pendingBinaryEvaluations += 1
-                        let b64 = data.base64EncodedString()
-                        webView.evaluateJavaScript("window.__voicestickWSDispatch(\(id), 'bin', '\(b64)');") { [weak self] _, _ in
-                            self?.pendingBinaryEvaluations = max(0, (self?.pendingBinaryEvaluations ?? 1) - 1)
+                        guard let self, webView != nil else { return }
+                        if self.queuedBinarySocketID != id {
+                            self.queuedBinaryFrames.removeAll(keepingCapacity: true)
+                            self.queuedBinarySocketID = id
                         }
+                        if self.queuedBinaryFrames.count >= 24 {
+                            self.queuedBinaryFrames.removeFirst(self.queuedBinaryFrames.count - 23)
+                        }
+                        self.queuedBinaryFrames.append(data.base64EncodedString())
+                        self.scheduleBinaryFlush()
                     },
                     { [weak webView] in
                         webView?.evaluateJavaScript("window.__voicestickWSDispatch(\(id), 'close', null);", completionHandler: nil)
@@ -315,6 +340,37 @@ final class GameWindowController: NSObject, WKScriptMessageHandler, WKNavigation
     }
 
     // MARK: - Helpers
+
+    private func scheduleBinaryFlush() {
+        guard !binaryFlushScheduled else { return }
+        binaryFlushScheduled = true
+        // Coalesce 100-200 Hz IMU frames (1P/2P) into ~100 Hz / 10 ms single JS IPC batches
+        // so 2P split-screen WebGL never drops IMU frames or truncates swing peaks.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.010) { [weak self] in
+            self?.flushQueuedBinaryFrames()
+        }
+    }
+
+    private func flushQueuedBinaryFrames() {
+        binaryFlushScheduled = false
+        guard let webView, !queuedBinaryFrames.isEmpty else { return }
+        if pendingBinaryEvaluations >= 4 {
+            scheduleBinaryFlush()
+            return
+        }
+        let id = queuedBinarySocketID
+        let batch = queuedBinaryFrames
+        queuedBinaryFrames.removeAll(keepingCapacity: true)
+        let joined = batch.map { "'\($0)'" }.joined(separator: ",")
+        pendingBinaryEvaluations += 1
+        webView.evaluateJavaScript("window.__voicestickWSDispatchBatch(\(id), [\(joined)]);") { [weak self] _, _ in
+            guard let self else { return }
+            self.pendingBinaryEvaluations = max(0, self.pendingBinaryEvaluations - 1)
+            if !self.queuedBinaryFrames.isEmpty {
+                self.scheduleBinaryFlush()
+            }
+        }
+    }
 
     private func makeCloseButton(in size: NSSize) -> NSButton {
         let btn = NSButton(frame: NSRect(x: size.width - 54, y: size.height - 54, width: 36, height: 36))
