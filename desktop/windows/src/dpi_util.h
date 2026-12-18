@@ -22,8 +22,9 @@ inline int ScalePx(int px, UINT dpi) {
     return MulDiv(px, static_cast<int>(dpi), 96);
 }
 
-inline float ScaleF(int px, UINT dpi) {
-    return static_cast<float>(ScalePx(px, dpi));
+// Drawing uses ScaleF(1, dpi) as a multiplier, so retain fractional pixels.
+inline constexpr float ScaleF(int px, UINT dpi) {
+    return static_cast<float>(px) * (static_cast<float>(dpi) / 96.0f);
 }
 
 // Per-Monitor DPI-aware work area for the monitor that contains `hwnd`.

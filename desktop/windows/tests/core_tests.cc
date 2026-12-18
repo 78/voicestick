@@ -7,6 +7,7 @@
 #include "firmware_manifest.h"
 #include "llm_translation_client.h"
 #include "motion_web_bridge_win.h"
+#include "dpi_util.h"
 #include "ogg_opus_muxer.h"
 #include "openai_realtime_protocol.h"
 #include "voice_stick_coordinator.h"
@@ -31,6 +32,12 @@
 #include <vector>
 
 using namespace voicestick;
+
+static_assert(ScaleF(1, 96) == 1.0f);
+static_assert(ScaleF(1, 120) == 1.25f);
+static_assert(ScaleF(1, 144) * 3.0f == 4.5f);
+static_assert(ScaleF(1, 168) == 1.75f);
+static_assert(ScaleF(1, 192) == 2.0f);
 
 namespace {
 
