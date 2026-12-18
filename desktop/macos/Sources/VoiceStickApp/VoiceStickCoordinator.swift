@@ -2212,7 +2212,7 @@ final class VoiceStickCoordinator {
             self.isSendingConfirmation = false
             guard let destination,
                   self.inputInjector.paste(
-                    text: text, pressEnter: !useCurrentField && self.config.autoEnter, target: destination
+                    text: text, pressEnter: self.config.autoEnter, target: destination
                   )
             else {
                 overlay.showPasteHere()
