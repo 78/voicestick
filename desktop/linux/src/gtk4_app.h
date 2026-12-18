@@ -5,6 +5,7 @@
 #include "ble_central_bluez.h"
 #include "firmware_requirement_dialog.h"
 #include "firmware_update_dialog.h"
+#include "gesture_menu.h"
 #include "input_injector_linux.h"
 #include "motion_web_bridge_linux.h"
 #include "onboarding_dialog.h"
@@ -109,6 +110,9 @@ private:
     void ShowPair();
     void ShowPreferences();
     void OpenGames();
+    void OpenChrome();
+    void SwitchSavedApp(const std::string& device_id);
+    void ToggleSavedApp(const std::string& device_id);
     void PromptMotionOriginAuthorization(const std::string& origin,
                                          std::function<void(MotionWebBridgeLinux::AuthDecision)> respond);
     bool ShowOnboardingIfNeeded();
@@ -132,6 +136,7 @@ private:
     std::unique_ptr<FirmwareUpdateDialog> firmware_dialog_;
     std::map<std::string, std::unique_ptr<FirmwareRequirementDialog>> firmware_requirement_dialogs_;
     std::map<std::string, std::unique_ptr<OverlayWindow>> overlays_;
+    GestureMenu gesture_menu_;
     SubtitleWindow subtitles_;
     std::vector<std::string> paired_device_ids_;
     std::vector<ConnectedDevice> connected_devices_;

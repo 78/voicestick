@@ -345,6 +345,7 @@ struct BleCentralBluez::Impl {
         std::uint16_t imu_stream_id = 0;
         bool imu_in_flight = false;
         bool imu_include_gyro = false;
+        bool imu_hold = false;
         int imu_rate_hz = 0;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
@@ -1882,7 +1883,7 @@ void BleCentralBluez::StopAudioIn(const std::string& id) {
     impl_->SetAudioInput(id, std::nullopt);
 }
 
-void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) {
+void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms, bool hold) {
     std::uint16_t previous_stream_id = 0;
     std::uint16_t renew_stream_id = 0;
     {
@@ -1894,11 +1895,14 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
         }
         if (it->second.imu_stream_id != 0 &&
             it->second.imu_include_gyro == include_gyro &&
+            it->second.imu_hold == hold &&
             it->second.imu_rate_hz == rate_hz) {
+            if (hold) return;
             renew_stream_id = it->second.imu_stream_id;
         } else {
             if (it->second.imu_in_flight &&
                 it->second.imu_include_gyro == include_gyro &&
+                it->second.imu_hold == hold &&
                 it->second.imu_rate_hz == rate_hz) {
                 return;
             }
@@ -1906,6 +1910,7 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
             it->second.imu_stream_id = 0;
             it->second.imu_in_flight = true;
             it->second.imu_include_gyro = include_gyro;
+            it->second.imu_hold = hold;
             it->second.imu_rate_hz = rate_hz;
         }
     }
@@ -1914,9 +1919,9 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
         return;
     }
     const std::string axes = include_gyro ? "6axis" : "3axis";
-    auto start_new = [this, device_id, axes, rate_hz, lease_ms] {
-        impl_->SendRpc(device_id, [axes, rate_hz, lease_ms](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms);
+    auto start_new = [this, device_id, axes, rate_hz, lease_ms, hold] {
+        impl_->SendRpc(device_id, [axes, rate_hz, lease_ms, hold](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms, hold);
         }, [this, device_id](std::optional<ControlRpcResponse> resp) {
             if (!impl_->alive) return;
             std::uint16_t stale_id = 0;
@@ -1977,6 +1982,7 @@ void BleCentralBluez::StopImu(const std::string& device_id) {
         it->second.imu_stream_id = 0;
         it->second.imu_in_flight = false;
         it->second.imu_include_gyro = false;
+        it->second.imu_hold = false;
         it->second.imu_rate_hz = 0;
     }
     if (stream_id != 0) {

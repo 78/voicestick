@@ -5,6 +5,7 @@
 #include "ble_protocol.h"
 #include "debug_audio_recorder.h"
 #include "firmware_manifest.h"
+#include "gesture_tracker.h"
 #include "llm_translation_client.h"
 #include "motion_input.h"
 #include "ogg_opus_muxer.h"
@@ -78,11 +79,13 @@ public:
     virtual void ConsumeConfirmationPress(const std::string& device_id) = 0;
     virtual void StartAudioIn(const std::string& device_id, InteractionMode mode) = 0;
     virtual void StopAudioIn(const std::string& device_id) = 0;
-    virtual void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) {
+    virtual void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms,
+                          bool hold = false) {
         (void)device_id;
         (void)include_gyro;
         (void)rate_hz;
         (void)lease_ms;
+        (void)hold;
     }
     virtual void RenewImu(const std::string& device_id) { (void)device_id; }
     virtual void StopImu(const std::string& device_id) { (void)device_id; }
@@ -262,6 +265,11 @@ public:
     void CancelFirmwareUpdate();
 
     std::function<void(const std::string&)> on_toggle_translation_mode;
+    std::function<void(GestureAction, double)> on_gesture_menu;
+    std::function<void(bool)> on_hide_gesture_menu;
+    std::function<void(GestureAction, const std::string&)> on_gesture_action;
+    std::function<void(const std::string&)> on_switch_app;
+    std::function<void(const std::string&)> on_toggle_saved_app;
 
 private:
     enum class PendingPasteKind {
@@ -431,6 +439,10 @@ private:
     void EnterError(const std::string& message, std::string_view reason);
     void RefreshDeviceUiState(const std::string& device_id);
     void MeterAudio(const AudioStreamFrame& frame, const std::string& device_id);
+    bool CanArmGesture(const std::string& device_id) const;
+    void SyncGesture(const std::string& device_id);
+    void ArmGesture(const std::string& device_id);
+    void EndGesture(bool execute = false);
     void SendDisplayState(const std::string& state, const std::string& text,
                           const std::optional<std::string>& device_id);
     void SendUiStateForActiveDevice(const std::string& state, const std::string& text = "");
@@ -476,6 +488,10 @@ private:
     ShakeDetector shake_detector_;
     std::optional<std::string> shake_device_id_;
     std::atomic_uint64_t shake_generation_{0};
+    GestureTracker gesture_;
+    std::optional<std::string> gesture_device_;
+    std::set<std::string> armed_hold_;
+    std::uint32_t gesture_renew_ms_ = 0;
     std::map<std::string, std::uint32_t> active_capture_utterance_;
     std::uint32_t next_utterance_id_ = 1;
     std::map<std::string, DeviceFirmwareInfo> firmware_info_by_device_id_;

@@ -74,6 +74,7 @@ private:
     void PublishRoster();
     void ProbeSwing(const std::string& uuid, int token);
     void ReleaseDeviceByUuid(const std::string& uuid);
+    bool ClaimDevice(const std::string& device_id);
     void DisconnectClient(bool notify_superseded);
     void SendText(const std::string& json);
     void SendBinary(const ByteVector& data);
@@ -95,6 +96,9 @@ private:
     guint heartbeat_source_ = 0;
 
     std::optional<SwingJoin> join_;
+    std::optional<MotionRole> claim_role_;
+    bool claim_keep_existing_ = false;
+    std::set<std::string> claimed_presses_;
     std::set<std::string> probing_uuids_;
     std::map<std::string, SwingProbeDetector> probe_detectors_;
     MotionBindings bindings_;

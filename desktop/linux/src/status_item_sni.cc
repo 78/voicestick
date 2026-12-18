@@ -81,6 +81,7 @@ struct StatusItemSni::Impl {
     bool has_recoverable = false;
     InteractionMode interaction_mode = InteractionMode::kHoldToTalk;
     bool auto_enter = true;
+    bool gesture_menu = true;
     OutputTarget output_target = OutputTarget::kFocusedApp;
     int confirmation_countdown_ms = 1000;
     std::vector<DeviceRow> devices;
@@ -343,6 +344,12 @@ struct StatusItemSni::Impl {
             .toggle_type = "checkmark",
             .toggle_state = auto_enter ? 1 : 0,
         });
+        add_child(0, "check:gesture_menu", {
+            .label = "Shake Menu (Hold to Talk)",
+            .action = "gesture_menu",
+            .toggle_type = "checkmark",
+            .toggle_state = gesture_menu ? 1 : 0,
+        });
         const int interaction_menu = add_child(0, "submenu:interaction", {.label = "Interaction"});
         add_child(interaction_menu, "radio:interaction:hold_to_talk", {
             .label = "Hold to Talk",
@@ -449,6 +456,8 @@ struct StatusItemSni::Impl {
             owner->on_output_target(OutputTargetFromName(payload));
         } else if (action == "auto_enter" && owner->on_auto_enter) {
             owner->on_auto_enter(!auto_enter);
+        } else if (action == "gesture_menu" && owner->on_gesture_menu_toggle) {
+            owner->on_gesture_menu_toggle(!gesture_menu);
         } else if (action == "interaction" && owner->on_interaction) {
             owner->on_interaction(InteractionModeFromName(payload));
         } else if (action == "countdown" && owner->on_countdown) {
@@ -820,10 +829,12 @@ void StatusItemSni::SetHasRecoverableInput(bool value) {
 void StatusItemSni::SetInputOptions(InteractionMode mode,
                                     bool auto_enter,
                                     OutputTarget output,
-                                    int countdown_ms) {
+                                    int countdown_ms,
+                                    bool gesture_menu) {
     std::lock_guard lock(impl_->mutex);
     impl_->interaction_mode = mode;
     impl_->auto_enter = auto_enter;
+    impl_->gesture_menu = gesture_menu;
     impl_->output_target = output;
     impl_->confirmation_countdown_ms = countdown_ms;
     impl_->RebuildMenu();

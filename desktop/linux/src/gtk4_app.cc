@@ -7,15 +7,132 @@
 #include "ui_dispatch.h"
 
 #include <gtk/gtk.h>
+#include <gdk/x11/gdkx.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 #include <algorithm>
+#include <cctype>
 
 namespace voicestick {
+
+namespace {
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Display* GetX11Display() {
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return nullptr;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    if (!GDK_IS_X11_DISPLAY(display)) return nullptr;
+    return gdk_x11_display_get_xdisplay(display);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+std::string X11WindowClass(Display* dpy, Window win) {
+    if (!dpy || win == None) return {};
+    XClassHint hint{};
+    if (!XGetClassHint(dpy, win, &hint)) return {};
+    std::string cls;
+    if (hint.res_class && hint.res_class[0] != '\0') {
+        cls = hint.res_class;
+    } else if (hint.res_name && hint.res_name[0] != '\0') {
+        cls = hint.res_name;
+    }
+    if (hint.res_name) XFree(hint.res_name);
+    if (hint.res_class) XFree(hint.res_class);
+    return cls;
+}
+
+std::string FrontmostX11AppClass() {
+    Display* dpy = GetX11Display();
+    if (!dpy) return {};
+    const Atom active_atom = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", True);
+    if (active_atom == None) return {};
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* prop = nullptr;
+    if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), active_atom, 0, 1, False, XA_WINDOW,
+                           &actual_type, &actual_format, &nitems, &bytes_after, &prop) != Success ||
+        !prop) {
+        return {};
+    }
+    Window active = None;
+    if (nitems >= 1 && actual_format == 32) {
+        active = *reinterpret_cast<Window*>(prop);
+    }
+    XFree(prop);
+    const std::string cls = X11WindowClass(dpy, active);
+    if (EqualsIgnoreCase(cls, "voicestick")) return {};
+    return cls;
+}
+
+bool ActivateX11WindowByClass(std::string_view target_class) {
+    Display* dpy = GetX11Display();
+    if (!dpy || target_class.empty()) return false;
+    Atom list_atom = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", True);
+    if (list_atom == None) list_atom = XInternAtom(dpy, "_NET_CLIENT_LIST", True);
+    const Atom active_atom = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    if (list_atom == None || active_atom == None) return false;
+
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* prop = nullptr;
+    if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), list_atom, 0, 4096, False, XA_WINDOW,
+                           &actual_type, &actual_format, &nitems, &bytes_after, &prop) != Success ||
+        !prop) {
+        return false;
+    }
+    auto* windows = reinterpret_cast<Window*>(prop);
+    Window match = None;
+    // Iterate from top of stack downwards to pick the most recently used matching window.
+    for (unsigned long i = nitems; i > 0; --i) {
+        const Window w = windows[i - 1];
+        const std::string cls = X11WindowClass(dpy, w);
+        if (EqualsIgnoreCase(cls, target_class)) {
+            match = w;
+            break;
+        }
+    }
+    XFree(prop);
+    if (match == None) return false;
+
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = match;
+    ev.xclient.message_type = active_atom;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = 2; // pager / app switcher source
+    ev.xclient.data.l[1] = CurrentTime;
+    ev.xclient.data.l[2] = 0;
+    XSendEvent(dpy, DefaultRootWindow(dpy), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    XMapRaised(dpy, match);
+    XFlush(dpy);
+    return true;
+}
+
+} // namespace
 
 Gtk4App::Gtk4App(AdwApplication* application)
     : application_(application),
       config_(AppConfig::Load()),
-      input_injector_(GTK_APPLICATION(application)) {
+      input_injector_(GTK_APPLICATION(application)),
+      gesture_menu_(GTK_APPLICATION(application)) {
     paired_device_ids_ = config_.paired_device_ids;
 }
 
@@ -58,6 +175,10 @@ int Gtk4App::Run(int argc, char** argv) {
         };
         self->tray_.on_auto_enter = [self](bool value) {
             self->config_.auto_enter = value;
+            self->PersistConfig();
+        };
+        self->tray_.on_gesture_menu_toggle = [self](bool value) {
+            self->config_.voice_gesture_menu = value;
             self->PersistConfig();
         };
         self->tray_.on_interaction = [self](InteractionMode mode) {
@@ -162,6 +283,34 @@ void Gtk4App::StartCoordinator() {
             ShowOutputModeToast(OutputModeToastTextFor(profile), device_id);
         });
     };
+    coordinator_->on_gesture_menu = [this](GestureAction action, double pointer) {
+        bool pinned = false;
+        if (!gesture_menu_.Visible()) {
+            const std::string front = FrontmostX11AppClass();
+            pinned = !front.empty() &&
+                     std::any_of(config_.saved_apps.begin(), config_.saved_apps.end(),
+                                 [&](const std::string& s) { return EqualsIgnoreCase(s, front); });
+        }
+        gesture_menu_.Show(action, pointer, pinned);
+    };
+    coordinator_->on_hide_gesture_menu = [this](bool confirmed) {
+        RunOnUiThread([this, confirmed] { gesture_menu_.Dismiss(confirmed); });
+    };
+    coordinator_->on_gesture_action = [this](GestureAction action, const std::string&) {
+        RunOnUiThread([this, action] {
+            if (action == GestureAction::Games) {
+                OpenGames();
+            } else if (action == GestureAction::Chrome) {
+                OpenChrome();
+            }
+        });
+    };
+    coordinator_->on_switch_app = [this](const std::string& device_id) {
+        RunOnUiThread([this, device_id] { SwitchSavedApp(device_id); });
+    };
+    coordinator_->on_toggle_saved_app = [this](const std::string& device_id) {
+        RunOnUiThread([this, device_id] { ToggleSavedApp(device_id); });
+    };
     motion_bridge_ = std::make_unique<MotionWebBridgeLinux>(ble_ptr_);
     motion_bridge_->on_request_authorization =
         [this](std::string origin, std::function<void(MotionWebBridgeLinux::AuthDecision)> respond) {
@@ -261,6 +410,64 @@ void Gtk4App::OpenGames() {
     motion_bridge_->OpenInBrowser();
 }
 
+void Gtk4App::OpenChrome() {
+    for (const char* cls : {"google-chrome", "chromium", "chromium-browser"}) {
+        if (ActivateX11WindowByClass(cls)) return;
+    }
+    for (const char* bin : {"google-chrome", "chromium", "chromium-browser"}) {
+        if (gchar* found = g_find_program_in_path(bin)) {
+            g_free(found);
+            GError* error = nullptr;
+            if (g_spawn_command_line_async(bin, &error)) return;
+            if (error) g_error_free(error);
+        }
+    }
+    g_app_info_launch_default_for_uri("https://www.google.com", nullptr, nullptr);
+}
+
+void Gtk4App::SwitchSavedApp(const std::string& device_id) {
+    if (config_.saved_apps.empty()) {
+        ShowOutputModeToast("No Pinned Apps", device_id);
+        return;
+    }
+    const std::string front = FrontmostX11AppClass();
+    std::size_t start_idx = 0;
+    for (std::size_t i = 0; i < config_.saved_apps.size(); ++i) {
+        if (EqualsIgnoreCase(config_.saved_apps[i], front)) {
+            start_idx = (i + 1) % config_.saved_apps.size();
+            break;
+        }
+    }
+    for (std::size_t offset = 0; offset < config_.saved_apps.size(); ++offset) {
+        const auto& target = config_.saved_apps[(start_idx + offset) % config_.saved_apps.size()];
+        if (ActivateX11WindowByClass(target)) {
+            ShowOutputModeToast(target, device_id);
+            return;
+        }
+    }
+    ShowOutputModeToast("Pinned App Not Open", device_id);
+}
+
+void Gtk4App::ToggleSavedApp(const std::string& device_id) {
+    const std::string front = FrontmostX11AppClass();
+    if (front.empty()) {
+        ShowOutputModeToast("No Active App", device_id);
+        return;
+    }
+    auto it = std::find_if(config_.saved_apps.begin(), config_.saved_apps.end(),
+                           [&](const std::string& s) { return EqualsIgnoreCase(s, front); });
+    if (it != config_.saved_apps.end()) {
+        const std::string removed = *it;
+        config_.saved_apps.erase(it);
+        PersistConfig();
+        ShowOutputModeToast("Unpinned " + removed, device_id);
+    } else {
+        config_.saved_apps.push_back(front);
+        PersistConfig();
+        ShowOutputModeToast("Pinned " + front, device_id);
+    }
+}
+
 void Gtk4App::PromptMotionOriginAuthorization(
     const std::string& origin,
     std::function<void(MotionWebBridgeLinux::AuthDecision)> respond) {
@@ -319,7 +526,8 @@ void Gtk4App::PersistConfig() {
 void Gtk4App::RefreshTray() {
     tray_.SetInputOptions(config_.interaction_mode, config_.auto_enter,
                           config_.default_output_profile.target,
-                          config_.confirmation_countdown_ms);
+                          config_.confirmation_countdown_ms,
+                          config_.voice_gesture_menu);
     RefreshTrayDevices();
 }
 

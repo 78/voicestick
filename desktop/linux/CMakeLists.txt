@@ -61,6 +61,7 @@ add_executable(VoiceStickApp
     src/input_injector_linux.cc
     src/motion_web_bridge_linux.cc
     src/voice_stick_cloud_api_linux.cc
+    src/gesture_menu.cc
     src/overlay_window.cc
     src/subtitle_window.cc
     src/pair_device_dialog.cc

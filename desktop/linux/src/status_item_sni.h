@@ -32,7 +32,8 @@ public:
 
     void SetStatus(const std::string& status);
     void SetHasRecoverableInput(bool value);
-    void SetInputOptions(InteractionMode mode, bool auto_enter, OutputTarget output, int countdown_ms);
+    void SetInputOptions(InteractionMode mode, bool auto_enter, OutputTarget output, int countdown_ms,
+                         bool gesture_menu = true);
     void SetDevices(const std::vector<DeviceRow>& devices);
 
     std::function<void()> on_restore;
@@ -47,6 +48,7 @@ public:
     std::function<void(std::string)> on_check_firmware;
     std::function<void(OutputTarget)> on_output_target;
     std::function<void(bool)> on_auto_enter;
+    std::function<void(bool)> on_gesture_menu_toggle;
     std::function<void(InteractionMode)> on_interaction;
     std::function<void(int)> on_countdown;
     std::function<void(std::string, OverlayThemeColor)> on_theme;

@@ -107,6 +107,8 @@ void VoiceStickCoordinator::Start() {
             ui_->SetDeviceBatteryStatus(id, std::nullopt);
             ui_->HideFirmwareRequirement(id);
             if (shake_device_id_ == id) StopShakeCancellation();
+            if (gesture_device_ == id) EndGesture();
+            armed_hold_.erase(id);
         }
         std::erase_if(secondary_down_ms_, is_disconnected);
         std::erase_if(active_capture_utterance_, is_disconnected);
@@ -160,6 +162,7 @@ void VoiceStickCoordinator::Start() {
         if (is_shutdown_) return;
         secondary_down_ms_.erase(device_id);
         secondary_clicks_.RemoveDevice(device_id);
+        if (gesture_device_ == device_id) EndGesture();
     };
     ble_->on_audio_frame = [this](std::string device_id, AudioStreamFrame frame) {
         if (is_shutdown_) return;
@@ -202,6 +205,8 @@ void VoiceStickCoordinator::Shutdown() {
     ble_->on_stream_closed = nullptr;
     secondary_clicks_.CancelAll();
     StopShakeCancellation();
+    EndGesture();
+    armed_hold_.clear();
     asr_->Cancel();
     for (auto& [_, cycle] : subtitle_cycles_) {
         if (cycle->asr) cycle->asr->Cancel();
@@ -221,6 +226,7 @@ void VoiceStickCoordinator::Shutdown() {
 }
 
 void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
+    EndGesture();
     const bool was_recognizing = asr_started_ || active_session_id_.has_value() ||
                                  !pending_paste_state_.IsIdle() || !subtitle_cycles_.empty();
     if (was_recognizing) {
@@ -242,6 +248,7 @@ void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
 
     const auto previous_screen_off_ids = config_.device_screen_off_ids;
     const bool interaction_changed = config_.interaction_mode != config.interaction_mode;
+    const bool gesture_changed = config_.voice_gesture_menu != config.voice_gesture_menu;
     config_ = std::move(config);
     translator_ = LLMTranslationClient(config_);
 
@@ -268,6 +275,10 @@ void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
     if (interaction_changed || was_recognizing) {
         for (const auto& device_id : ble_->ConnectedReadyDeviceIds()) {
             RestoreVoiceMode(device_id);
+        }
+    } else if (gesture_changed) {
+        for (const auto& device_id : ble_->ConnectedReadyDeviceIds()) {
+            SyncGesture(device_id);
         }
     }
     if (!turned_back_on_ids.empty()) {
@@ -521,6 +532,7 @@ std::vector<MotionDevice> VoiceStickCoordinator::ConnectedMotionDevices() const 
 
 bool VoiceStickCoordinator::IsVoiceBusy() const {
     return session_state_ != SessionState::kReady ||
+           gesture_.Visible() ||
            active_session_id_.has_value() ||
            !pending_paste_state_.IsIdle() ||
            !subtitle_cycles_.empty() ||
@@ -587,22 +599,35 @@ void VoiceStickCoordinator::CancelFirmwareUpdate() {
 }
 
 void VoiceStickCoordinator::ConfigureAsrCallbacks() {
-    asr_->on_partial = [this](std::string text) {
+    auto lock_gesture_for_text = [this](std::string_view text) {
+        if (session_state_ != SessionState::kRecording || !gesture_device_ ||
+            gesture_device_ != active_device_id_ ||
+            text.find_first_not_of(" \t\r\n\f\v") == std::string_view::npos) {
+            return;
+        }
+        LogCoordinatorLine("gesture lock reason=asr_text");
+        EndGesture(false);
+    };
+    asr_->on_partial = [this, lock_gesture_for_text](std::string text) {
+        if (gesture_.Visible()) return;
         if (pasted_final_text_ ||
             (session_state_ != SessionState::kRecording && session_state_ != SessionState::kFinalizing)) {
             return;
         }
+        lock_gesture_for_text(text);
         ui_->ShowPartial(text, active_device_id_);
         if (ShouldSendPartialToDevice()) {
             SendUiStateForActiveDevice("thinking", text);
         }
     };
-    asr_->on_segment = [this](AsrSegment segment) {
+    asr_->on_segment = [this, lock_gesture_for_text](AsrSegment segment) {
         if (!asr_started_ || pasted_final_text_) return;
+        lock_gesture_for_text(segment.text);
         HandleDefiniteSegment(segment);
     };
-    asr_->on_final = [this](AsrFinalResult result) {
-        if (!asr_started_ || pasted_final_text_) return;
+    asr_->on_final = [this, lock_gesture_for_text](AsrFinalResult result) {
+        if (gesture_.Visible() || !asr_started_ || pasted_final_text_) return;
+        lock_gesture_for_text(result.text);
         FinishWithFinalText(result);
     };
     asr_->on_error = [this](std::string message, std::string partial_text) {
@@ -681,6 +706,7 @@ void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std
     if (session_state_ == SessionState::kPausedConfirmation && active_device_id_ == device_id) {
         StartShakeCancellationIfSupported(device_id);
     }
+    SyncGesture(device_id);
     if (motion_bridge_) motion_bridge_->NotifyDevicesChanged();
 }
 
@@ -723,6 +749,7 @@ void VoiceStickCoordinator::RestoreVoiceMode(const std::string& device_id) {
         return;
     }
     ble_->StartAudioIn(device_id, config_.interaction_mode);
+    SyncGesture(device_id);
     SendDisplayState("ready", "", device_id);
 }
 
@@ -759,15 +786,32 @@ void VoiceStickCoordinator::HandleButtonEvent(const std::string& device_id,
     if (motion_bridge_ && button == "secondary" && secondary_held_ms.has_value() && *secondary_held_ms < 3000) {
         motion_bridge_->Identify(device_id);
     }
-    if (web_owns_button) return;
+    if (web_owns_button) {
+        if (gesture_device_ == device_id) EndGesture(false);
+        return;
+    }
+
+    if (gesture_device_ == device_id && gesture_.Visible()) {
+        if (button == "primary" && !is_down) {
+            EndGesture(true);
+        } else if (button == "secondary" && is_down) {
+            EndGesture(false);
+        }
+        return;
+    }
 
     if (button == "primary") {
         if (is_down) {
             secondary_clicks_.CancelAll();
             if (HandleFrontButtonDuringPendingPaste(device_id)) return;
+            if (session_state_ == SessionState::kReady) {
+                ArmGesture(device_id);
+            }
             if (session_state_ != SessionState::kReady && !active_capture_utterance_.contains(device_id)) {
                 RefreshDeviceUiState(device_id);
             }
+        } else if (gesture_device_ == device_id) {
+            EndGesture(false);
         }
         const bool stops_capture = config_.interaction_mode == InteractionMode::kHoldToTalk
                                        ? !is_down : is_down;
@@ -844,6 +888,7 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::optional<std::uint32_t>
         debug_audio_recorder_.Start(device_id, session_id);
         SetSessionState(SessionState::kRecording, "primary_down");
     }
+    ArmGesture(device_id);
     ui_->ShowListening(active_device_id_);
     SendUiStateForActiveDevice("recording");
 }
@@ -894,8 +939,90 @@ void VoiceStickCoordinator::MeterAudio(const AudioStreamFrame& frame, const std:
     ui_->SetAudioLevel(std::clamp((rms - 620.0) / 2600.0, 0.0, 1.0), device_id);
 }
 
+bool VoiceStickCoordinator::CanArmGesture(const std::string& device_id) const {
+    const auto it = device_imu_caps_.find(device_id);
+    return config_.voice_gesture_menu &&
+           on_gesture_menu &&
+           config_.interaction_mode == InteractionMode::kHoldToTalk &&
+           config_.default_output_profile.target != OutputTarget::kSubtitle &&
+           it != device_imu_caps_.end() &&
+           it->second.has_gyro &&
+           it->second.accel_lsb_per_g != 0 &&
+           it->second.gyro_lsb_per_dps > 0.0 &&
+           it->second.UsesStandardCoordinateFrame() &&
+           (!motion_bridge_ || !motion_bridge_->OwnsDevice(device_id));
+}
+
+void VoiceStickCoordinator::SyncGesture(const std::string& device_id) {
+    if (CanArmGesture(device_id) && device_imu_caps_.at(device_id).button_hold) {
+        ble_->StartImu(device_id, true, 50, 0, true);
+        armed_hold_.insert(device_id);
+    } else if (armed_hold_.erase(device_id) &&
+               (!motion_bridge_ || !motion_bridge_->OwnsDevice(device_id))) {
+        ble_->StopImu(device_id);
+    }
+}
+
+void VoiceStickCoordinator::ArmGesture(const std::string& device_id) {
+    if (gesture_device_ || !CanArmGesture(device_id)) return;
+    gesture_device_ = device_id;
+    gesture_ = {};
+    gesture_renew_ms_ = 0;
+    if (!device_imu_caps_.at(device_id).button_hold) {
+        ble_->StartImu(device_id, true, 50, 5000);
+    }
+}
+
+void VoiceStickCoordinator::EndGesture(bool execute) {
+    if (!gesture_device_) return;
+    const std::string id = *gesture_device_;
+    gesture_device_.reset();
+    const GestureAction action = gesture_.Selected();
+    const bool visible = gesture_.Visible();
+    LogCoordinatorLine("gesture end dev=VS-" + id + (visible ? " opened" : " unopened") +
+                       (visible ? (gesture_.SingleSwing() ? " trigger=flick" : " trigger=reversal") : "") +
+                       " horizontal_mg=" + std::to_string(static_cast<int>(gesture_.MaxAcceleration() * 1000.0)) +
+                       " min_dps=" + std::to_string(static_cast<int>(gesture_.MinRate())) +
+                       " max_dps=" + std::to_string(static_cast<int>(gesture_.MaxRate())));
+    gesture_ = {};
+    if (!armed_hold_.contains(id) &&
+        (!motion_bridge_ || !motion_bridge_->OwnsDevice(id))) {
+        ble_->StopImu(id);
+    }
+    if (!visible) return;
+    const bool connected = !is_shutdown_ && ble_->IsConnected(id);
+    if (on_hide_gesture_menu) {
+        on_hide_gesture_menu(connected && execute && action != GestureAction::Cancel);
+    }
+    if (!connected) return;
+    ui_->SetStatus("Ready");
+    SendDisplayState("ready", "", id);
+    if (!execute) return;
+    switch (action) {
+    case GestureAction::Cancel:
+        break;
+    case GestureAction::Restore:
+        RestoreLastInputConfirmation(id);
+        break;
+    case GestureAction::Switch:
+        if (on_switch_app) on_switch_app(id);
+        break;
+    case GestureAction::Pin:
+        if (on_toggle_saved_app) on_toggle_saved_app(id);
+        break;
+    case GestureAction::Translate:
+        if (on_toggle_translation_mode) on_toggle_translation_mode(id);
+        break;
+    default:
+        if (on_gesture_action) on_gesture_action(action, id);
+        break;
+    }
+}
+
 void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, const std::string& device_id) {
     if (!CanUseDeviceInput(device_id)) return;
+    if (gesture_.Visible() || (motion_bridge_ && motion_bridge_->OwnsDevice(device_id))) return;
+    if (frame.IsEnd() && gesture_device_ == device_id) EndGesture(false);
     const auto t0 = std::chrono::steady_clock::now();
 
     if (frame.IsStart()) {
@@ -973,6 +1100,54 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
 }
 
 void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const ImuStreamFrame& frame) {
+    if (motion_bridge_) {
+        motion_bridge_->ReceiveImuFrame(device_id, frame);
+    }
+    if (gesture_device_ == device_id && !CanArmGesture(device_id)) {
+        EndGesture(false);
+    }
+    if (gesture_device_ == device_id && frame.gx && frame.gy && frame.gz) {
+        const auto& cap = device_imu_caps_.at(device_id);
+        const double a = static_cast<double>(cap.accel_lsb_per_g);
+        const double g = cap.gyro_lsb_per_dps;
+        if (!cap.button_hold && frame.timestamp_ms - gesture_renew_ms_ >= 2000) {
+            ble_->RenewImu(device_id);
+            gesture_renew_ms_ = frame.timestamp_ms;
+        }
+        const auto previous = gesture_.Selected();
+        const bool was_visible = gesture_.Visible();
+        gesture_.Push(frame.timestamp_ms,
+                      frame.ax / a, frame.ay / a, frame.az / a,
+                      *frame.gx / g, *frame.gy / g, *frame.gz / g);
+        if (gesture_.Visible()) {
+            if (!was_visible) {
+                active_capture_utterance_.erase(device_id);
+                if (active_device_id_ == device_id) {
+                    {
+                        std::lock_guard lock(audio_mutex_);
+                        active_session_id_.reset();
+                        asr_started_ = false;
+                        buffered_ogg_chunks_.clear();
+                    }
+                    CancelAudioEndTimeout();
+                    asr_->Cancel();
+                    debug_audio_recorder_.Discard();
+                    FinishRecognitionCycle();
+                    active_device_id_.reset();
+                    SetSessionState(SessionState::kReady, "gesture_menu");
+                    ui_->HideOverlay();
+                }
+                ui_->SetStatus("Gesture Menu");
+            }
+            if (!was_visible || previous != gesture_.Selected()) {
+                ble_->TriggerHaptic(0.5, 18, 170, 1, device_id);
+            }
+            if (on_gesture_menu) {
+                on_gesture_menu(gesture_.Selected(), gesture_.Pointer());
+            }
+            return;
+        }
+    }
     if (session_state_ == SessionState::kPausedConfirmation &&
         shake_device_id_.has_value() && *shake_device_id_ == device_id &&
         pending_paste_state_.kind == PendingPasteKind::kPaused) {
@@ -985,9 +1160,6 @@ void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const I
                 return;
             }
         }
-    }
-    if (motion_bridge_) {
-        motion_bridge_->ReceiveImuFrame(device_id, frame);
     }
 }
 

@@ -80,6 +80,7 @@ struct DeviceImuCapabilities {
     std::uint32_t max_lease_ms = 0;
     bool has_accel = true;
     bool has_gyro = false;
+    bool button_hold = false;
     std::string coordinate_frame;
 
     bool UsesStandardCoordinateFrame() const { return coordinate_frame == kStandardCoordinateFrame; }
@@ -227,7 +228,7 @@ public:
     static std::string RpcStreamStartAudioIn(std::uint32_t id, std::string_view trigger,
                                              std::string_view button = "primary", bool local_feedback = true);
     static std::string RpcStreamStartImu(std::uint32_t id, std::string_view axes,
-                                         int rate_hz, int lease_ms);
+                                         int rate_hz, int lease_ms, bool hold = false);
     static std::string RpcStreamRenew(std::uint32_t id, std::uint16_t stream_id, int lease_ms);
     static std::string RpcStreamRenewNotification(std::uint16_t stream_id);
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);

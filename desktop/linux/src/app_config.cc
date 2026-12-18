@@ -384,6 +384,14 @@ AppConfig AppConfig::Load() {
             }
         }
         if (auto value = TomlBool(table, "auto_enter")) config.auto_enter = *value;
+        if (auto value = TomlBool(table, "voice_gesture_menu")) config.voice_gesture_menu = *value;
+        for (const auto& app : TomlStringArray(table, "saved_apps")) {
+            const auto cleaned = Trim(app);
+            if (!cleaned.empty() &&
+                std::find(config.saved_apps.begin(), config.saved_apps.end(), cleaned) == config.saved_apps.end()) {
+                config.saved_apps.push_back(cleaned);
+            }
+        }
         if (auto value = TomlInt(table, "confirmation_countdown_ms")) {
             config.confirmation_countdown_ms = ClampConfirmationCountdownMs(*value);
         }
@@ -467,6 +475,14 @@ void AppConfig::Save() const {
     }
     output << "device_screen_off = \"" << TomlEscape(screen_off.str()) << "\"\n";
     output << "auto_enter = " << (auto_enter ? "true" : "false") << "\n";
+    output << "voice_gesture_menu = " << (voice_gesture_menu ? "true" : "false") << "\n";
+    if (!saved_apps.empty()) {
+        output << "saved_apps = [\n";
+        for (const auto& app : saved_apps) {
+            output << "  \"" << TomlEscape(app) << "\",\n";
+        }
+        output << "]\n";
+    }
     output << "confirmation_countdown_ms = " << confirmation_countdown_ms << "\n";
     output << "debug_audio_cache = " << (debug_audio_cache ? "true" : "false") << "\n";
     output << "debug_audio_dir = \"" << TomlEscape(debug_audio_directory.string()) << "\"\n";

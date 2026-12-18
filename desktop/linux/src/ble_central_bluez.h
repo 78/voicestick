@@ -58,7 +58,8 @@ public:
     void ConsumeConfirmationPress(const std::string& device_id) override;
     void StartAudioIn(const std::string& device_id, InteractionMode mode) override;
     void StopAudioIn(const std::string& device_id) override;
-    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) override;
+    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms,
+                  bool hold = false) override;
     void RenewImu(const std::string& device_id) override;
     void StopImu(const std::string& device_id) override;
     std::vector<std::string> ConnectedReadyDeviceIds() const override;

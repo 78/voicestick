@@ -146,10 +146,12 @@ public:
     void StopAudioIn(const std::string& device_id) override {
         stopped_audio_in.push_back(device_id);
     }
-    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms) override {
+    void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms,
+                  bool hold = false) override {
         started_imu.emplace_back(device_id, rate_hz);
         (void)include_gyro;
         (void)lease_ms;
+        (void)hold;
     }
     void RenewImu(const std::string& device_id) override {
         renewed_imu.push_back(device_id);

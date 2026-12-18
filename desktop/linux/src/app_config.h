@@ -96,6 +96,8 @@ struct AppConfig {
     std::map<std::string, OutputProfile> device_output_profiles;
     std::set<std::string> device_screen_off_ids;
     bool auto_enter = true;
+    bool voice_gesture_menu = true;
+    std::vector<std::string> saved_apps;
     static constexpr int kManualConfirmationCountdownMs = -1;
     int confirmation_countdown_ms = 1000;
     std::map<std::string, std::string> firmware_update_reminded_versions;

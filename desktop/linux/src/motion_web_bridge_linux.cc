@@ -134,11 +134,62 @@ void MotionWebBridgeLinux::ReceiveImuFrame(const std::string& device_id, const I
     SendBinary(*wire);
 }
 
+bool MotionWebBridgeLinux::ClaimDevice(const std::string& device_id) {
+    if (!active_client_ || !claim_role_ || OwnsDevice(device_id)) return false;
+    if (is_voice_busy_ && is_voice_busy_()) return false;
+    const auto devices = get_motion_devices_ ? get_motion_devices_() : std::vector<MotionDevice>{};
+    auto it = std::find_if(devices.begin(), devices.end(),
+                           [&](const MotionDevice& d) { return d.device_id == device_id; });
+    if (it == devices.end()) return false;
+    const MotionDevice device = *it;
+    const MotionRole role = *claim_role_;
+    const std::string key = MotionRoleName(role);
+    std::vector<MotionRole> roles{role};
+    std::map<std::string, std::string> assignments{{key, device.uuid.text}};
+    if (claim_keep_existing_ && role != MotionRole::kRacket) {
+        const auto& existing = bindings_.Assignments();
+        const std::string other = (role == MotionRole::kRightHand) ? "leftHand" : "rightHand";
+        auto prev = existing.find(other);
+        if (prev == existing.end() && role == MotionRole::kRightHand) {
+            prev = existing.find("racket");
+        }
+        if (prev != existing.end() && prev->second != device.uuid.text) {
+            roles = {MotionRole::kLeftHand, MotionRole::kRightHand};
+            assignments[other] = prev->second;
+        }
+    }
+    MotionInputRequest req;
+    req.roles = std::move(roles);
+    req.assignments = std::move(assignments);
+    MotionBindings next;
+    if (!next.Apply(req, devices)) return false;
+    bindings_ = std::move(next);
+    claim_role_.reset();
+    claimed_presses_.insert(device_id);
+    UpdateSession();
+    if (ble_) ble_->TriggerHaptic(0.65, 16, 170, 1, device_id);
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddStringToObject(result, "type", "claimed");
+    cJSON_AddStringToObject(result, "deviceId", device.uuid.text.c_str());
+    cJSON_AddStringToObject(result, "deviceName", device.name.c_str());
+    cJSON_AddStringToObject(result, "role", key.c_str());
+    if (char* text = cJSON_PrintUnformatted(result)) {
+        SendText(text);
+        cJSON_free(text);
+    }
+    cJSON_Delete(result);
+    return true;
+}
+
 bool MotionWebBridgeLinux::HandleButton(const std::string& device_id,
                                         const std::string& button,
                                         bool is_down,
                                         std::uint32_t timestamp_ms) {
     if (!active_client_) return false;
+    if (button == "primary") {
+        if (!is_down && claimed_presses_.erase(device_id) > 0) return true;
+        if (is_down && ClaimDevice(device_id)) return true;
+    }
     auto dev = FindDeviceById(device_id);
     if (!dev) return false;
     const std::string& uuid = dev->uuid.text;
@@ -385,7 +436,34 @@ void MotionWebBridgeLinux::HandleClientTextMessage(std::string_view text) {
                 }
                 return;
             }
+            if (act == "arm_claim") {
+                const auto* keep = cJSON_GetObjectItemCaseSensitive(root, "keepExisting");
+                claim_keep_existing_ = cJSON_IsTrue(keep);
+                if (!claim_keep_existing_) {
+                    MotionInputRequest release_req;
+                    release_req.roles = bindings_.Roles().empty()
+                                            ? std::vector<MotionRole>{MotionRole::kRacket}
+                                            : bindings_.Roles();
+                    release_req.assignments = std::map<std::string, std::string>{};
+                    const auto devices = get_motion_devices_ ? get_motion_devices_() : std::vector<MotionDevice>{};
+                    bindings_.Apply(release_req, devices);
+                }
+                join_.reset();
+                unavailable_uuids_.clear();
+                unavailable_since_by_uuid_.clear();
+                std::string role_name;
+                if (const auto* raw_role = cJSON_GetObjectItemCaseSensitive(root, "role");
+                    cJSON_IsString(raw_role) && raw_role->valuestring) {
+                    role_name = raw_role->valuestring;
+                }
+                claim_role_ = MotionRoleFromName(role_name).value_or(MotionRole::kRacket);
+                UpdateSession();
+                SendText("{\"type\":\"claim_armed\",\"role\":\"" + MotionRoleName(*claim_role_) + "\"}");
+                return;
+            }
             if (act == "release") {
+                claim_role_.reset();
+                claimed_presses_.clear();
                 MotionInputRequest release_req;
                 release_req.roles = bindings_.Roles().empty()
                                         ? std::vector<MotionRole>{MotionRole::kRacket}
@@ -404,6 +482,7 @@ void MotionWebBridgeLinux::HandleClientTextMessage(std::string_view text) {
 
     const auto devices = get_motion_devices_ ? get_motion_devices_() : std::vector<MotionDevice>{};
     if (auto req = ParseMotionInputRequest(text); req && bindings_.Apply(*req, devices)) {
+        claim_role_.reset();
         if (req->swing_to_join.value_or(false)) {
             join_.emplace(req->roles);
             unavailable_uuids_.clear();
@@ -563,9 +642,9 @@ void MotionWebBridgeLinux::UpdateSession() {
             last_frame_by_uuid_[uuid] = now;
             probe_detectors_.erase(uuid);
             if (auto dev_id = DeviceIdForUuid(uuid); dev_id && ble_) {
+                ble_->StartImu(*dev_id, true, 100, 3000);
                 ble_->StopAudioIn(*dev_id);
                 ble_->SetDisplay("idle", MotionRoleDisplayLabel(role), *dev_id);
-                ble_->StartImu(*dev_id, true, 100, 3000);
             }
         }
     }
@@ -615,6 +694,8 @@ void MotionWebBridgeLinux::DisconnectClient(bool notify_superseded) {
     probing_uuids_.clear();
     probe_detectors_.clear();
     join_.reset();
+    claim_role_.reset();
+    claimed_presses_.clear();
     bindings_ = MotionBindings{};
     unavailable_uuids_.clear();
     unavailable_since_by_uuid_.clear();

@@ -117,6 +117,12 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
                     }
                 }
             }
+            if (const auto* triggers = ble_json::ChildArray(imu, "triggers")) {
+                for (const cJSON* item = triggers->child; item; item = item->next) {
+                    const char* name = cJSON_GetStringValue(item);
+                    if (name && std::string_view(name) == "button_hold") imu_caps.button_hold = true;
+                }
+            }
             if (const auto* channels = ble_json::ChildArray(imu, "channels")) {
                 imu_caps.has_accel = false;
                 for (const cJSON* item = channels->child; item; item = item->next) {
@@ -440,14 +446,15 @@ std::string BleProtocol::RpcStreamStartAudioIn(std::uint32_t id, std::string_vie
 }
 
 std::string BleProtocol::RpcStreamStartImu(std::uint32_t id, std::string_view axes,
-                                           int rate_hz, int lease_ms) {
+                                           int rate_hz, int lease_ms, bool hold) {
     const bool include_gyro = (axes == "6axis" || axes == "accel_gyro");
     const std::string_view channels = include_gyro ? "[\"accel\",\"gyro\"]" : "[\"accel\"]";
     return "{\"id\":" + std::to_string(id) +
            ",\"method\":\"stream.start\",\"params\":{\"kind\":\"imu\","
            "\"format\":{\"channels\":" + std::string(channels) +
            ",\"rate_hz\":" + std::to_string(rate_hz) +
-           "},\"lease_ms\":" + std::to_string(lease_ms) + "}}";
+           (hold ? "},\"trigger\":{\"mode\":\"button_hold\",\"button\":\"primary\"},\"reuse_matching\":true}}"
+                 : "},\"lease_ms\":" + std::to_string(lease_ms) + "}}");
 }
 
 std::string BleProtocol::RpcStreamRenew(std::uint32_t id, std::uint16_t stream_id, int /*lease_ms*/) {
