@@ -3,11 +3,11 @@ import Foundation
 
 enum RadialGestureAction: String, CaseIterable, Equatable {
     case openGames
-    case toggleRememberApp
+    case openChrome
     case restoreLastInput
     case switchApp
+    case toggleRememberApp
     case toggleTranslate
-    case openChrome
 
     var title: String {
         switch self {
@@ -228,7 +228,7 @@ final class GestureTracker {
     }
 
     /// Default left-to-right action layout around center Cancel:
-    /// [-3 Games] [-2 Pin App] [-1 Restore Last] (0 Cancel) [+1 Switch App] [+2 Translate] [+3 Chrome]
+    /// [-3 Games] [-2 Chrome] [-1 Restore Last] (0 Cancel) [+1 Switch App] [+2 Pin App] [+3 Translate]
     static let defaultActions: [RadialGestureAction] = RadialGestureAction.allCases
 
     let actions: [RadialGestureAction]

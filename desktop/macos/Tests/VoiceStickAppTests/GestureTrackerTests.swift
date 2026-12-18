@@ -161,10 +161,10 @@ final class GestureTrackerTests: XCTestCase {
         XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: 51, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), 5.0 / 6.0, accuracy: 1e-4)
         XCTAssertEqual(GestureTracker.normalized1DPosition(degrees: -60.5, centerHalfDeg: 13, stepDeg: 19, halfSlots: 3), -1.0, accuracy: 1e-4)
 
-        // Default 6 actions: [0 openGames, 1 toggleRememberApp, 2 restoreLastInput, 3 switchApp, 4 toggleTranslate, 5 openChrome]
+        // Default 6 actions: [0 openGames, 1 openChrome, 2 restoreLastInput, 3 switchApp, 4 toggleRememberApp, 5 toggleTranslate]
         XCTAssertEqual(GestureTracker.defaultActions.count, 6)
         XCTAssertEqual(GestureTracker.defaultActions.first, .openGames)
-        XCTAssertEqual(GestureTracker.defaultActions.last, .openChrome)
+        XCTAssertEqual(GestureTracker.defaultActions.last, .toggleTranslate)
 
         // From Cancel, 12.5° stays Cancel; 13.5° enters +1 (index 3: switchApp)
         XCTAssertNil(GestureTracker.linearSlotIndex(degrees: 12.5, centerHalfDeg: 13, stepDeg: 19, hysteresisDeg: 3.8, currentIndex: nil, count: 6))
