@@ -110,6 +110,8 @@ private:
     bool retrying_paste_ = false;
     Mode mode_ = Mode::kHidden;
     double target_level_ = 0, level_ = 0, wave_phase_ = 0;
+    double dock_progress_ = 0, target_dock_progress_ = 0;
+    double countdown_morph_ = 0;
     ULONGLONG wave_tick_ = 0;
     void PaintWave(Gdiplus::Graphics& graphics, int width, int height);
     std::wstring text_;

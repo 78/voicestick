@@ -341,6 +341,8 @@ OverlayWindow::~OverlayWindow() {
 
 void OverlayWindow::ShowListening(std::string output_mode) {
     wave_phase_ = target_level_ = level_ = 0;
+    dock_progress_ = target_dock_progress_ = 0;
+    countdown_morph_ = 0;
     wave_tick_ = GetTickCount64();
     Show(Mode::kListening, "", output_mode);
 }
@@ -358,6 +360,16 @@ void OverlayWindow::ShowFinalCountdown(const std::string& text, int duration_ms,
                                        std::function<void()> on_complete) {
     countdown_duration_ms_ = duration_ms;
     countdown_started_at_ms_ = GetTickCount64();
+    const bool from_listening = mode_ == Mode::kListening;
+    target_dock_progress_ = 1.0;
+    if (!from_listening) {
+        dock_progress_ = 1.0;
+        level_ = target_level_ = 0;
+    } else {
+        target_level_ = 0;
+    }
+    countdown_morph_ = 0.0;
+    wave_tick_ = GetTickCount64();
     Show(Mode::kCountdown, text);
     pending_callback_ = std::move(on_complete);
     SetTimer(hwnd_, kAutoHideTimerId, countdown_duration_ms_, nullptr);
@@ -601,7 +613,7 @@ void OverlayWindow::LayoutConfirmationControls() {
     const int body_width = target_window_width_ - shadow * 2;
     const int preview_height = target_window_height_ - shadow * 2;
     const int footer = Dp(retrying_paste_ ? kPasteFailureFooterHeight : kConfirmationFooterHeight);
-    const int text_left = Dp(kHorizontalPadding) + Dp(kIndicatorSize) + Dp(kContentSpacing);
+    const int text_left = Dp(kHorizontalPadding);
     const int vertical_padding = Dp(kVerticalPadding);
     const int button_height = Dp(38);
     const int margin = Dp(kConfirmationMargin);
@@ -760,6 +772,9 @@ void OverlayWindow::PaintConfirmationButton(const DRAWITEMSTRUCT& item) {
 }
 
 void OverlayWindow::ShowError(const std::string& text, std::function<void()> on_complete) {
+    dock_progress_ = target_dock_progress_ = 1.0;
+    level_ = target_level_ = 0;
+    countdown_morph_ = 0;
     Show(Mode::kError, text.empty() ? "ASR Error" : text);
     pending_callback_ = std::move(on_complete);
     SetTimer(hwnd_, kAutoHideTimerId, 2000, nullptr);
@@ -810,6 +825,9 @@ void OverlayWindow::Hide(std::function<void()> on_hidden) {
     if (shadow_window_) ShowWindow(shadow_window_, SW_HIDE);
     SetConfirmationMode(false);
     mode_ = Mode::kHidden;
+    level_ = target_level_ = 0;
+    dock_progress_ = target_dock_progress_ = 0;
+    countdown_morph_ = 0;
     largest_visible_height_ = 0;
     target_window_width_ = 0;
     target_window_height_ = 0;
@@ -832,15 +850,35 @@ void OverlayWindow::OnTimer(UINT_PTR timer_id) {
         Hide(std::move(pending_callback_));
     } else if (timer_id == kAnimationTimerId) {
         if (mode_ == Mode::kListening || mode_ == Mode::kCountdown) {
-            if (mode_ == Mode::kListening) {
-                auto now = GetTickCount64();
-                double dt = std::min(0.05, (now-wave_tick_)/1000.);
-                wave_tick_ = now;
-                level_ += (target_level_-level_)*(target_level_ > level_ ? 0.36 : 0.16);
-                target_level_ *= 0.88;
-                if (level_ < 0.008 && target_level_ < 0.008) level_ = target_level_ = 0;
-                wave_phase_ += dt*(2.6+level_*4.4);
+            const auto now = GetTickCount64();
+            const double dt = std::min(0.05, (now - wave_tick_) / 1000.0);
+            wave_tick_ = now;
+
+            const double ease = target_level_ > level_ ? 0.36 : 0.20;
+            level_ += (target_level_ - level_) * ease;
+            target_level_ *= 0.88;
+            if (level_ < 0.008 && target_level_ < 0.008) level_ = target_level_ = 0;
+
+            const double dock_diff = target_dock_progress_ - dock_progress_;
+            if (std::abs(dock_diff) > 0.004) {
+                dock_progress_ += dock_diff * 0.22;
+            } else {
+                dock_progress_ = target_dock_progress_;
             }
+
+            if (mode_ == Mode::kListening) {
+                if (level_ > 0.001) {
+                    wave_phase_ += dt * (2.6 + level_ * 4.4);
+                }
+            } else if (mode_ == Mode::kCountdown) {
+                if (countdown_morph_ < 1.0) {
+                    countdown_morph_ = std::min(1.0, countdown_morph_ + dt / 0.22);
+                }
+                if (level_ > 0.001) {
+                    wave_phase_ += dt * (2.6 + level_ * 4.4);
+                }
+            }
+
             if (!AdvancePreviewSize()) InvalidateRect(hwnd_, nullptr, FALSE);
         } else {
             KillTimer(hwnd_, kAnimationTimerId);
@@ -865,9 +903,7 @@ void OverlayWindow::OnPaint() {
         Gdiplus::Graphics graphics(dc);
         graphics.SetPageUnit(Gdiplus::UnitPixel);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        const int indicator = Dp(kIndicatorSize);
         PaintStatusHeader(graphics, client.right);
-        PaintIndicator(graphics, Dp(kHorizontalPadding), (body_height - indicator) / 2, indicator);
     }
     EndPaint(hwnd_, &ps);
 }
@@ -884,6 +920,13 @@ void OverlayWindow::Show(Mode mode, const std::string& text, const std::string& 
     mode_ = mode;
     text_ = Utf16FromUtf8(text);
     output_mode_ = Utf16FromUtf8(output_mode);
+    if (mode_ == Mode::kListening) {
+        target_dock_progress_ = text_.empty() ? 0.0 : 1.0;
+    } else if (mode_ == Mode::kCountdown) {
+        target_dock_progress_ = 1.0;
+    } else if (mode_ == Mode::kError) {
+        dock_progress_ = target_dock_progress_ = 1.0;
+    }
     InvalidateStaticLayer();
     Reposition(updating_preview);
 
@@ -908,10 +951,8 @@ void OverlayWindow::Reposition(bool animate_resize) {
     const int horizontal_padding = Dp(kHorizontalPadding);
     const int vertical_padding = Dp(kVerticalPadding);
     const int indicator_size = Dp(kIndicatorSize);
-    const int content_spacing = Dp(kContentSpacing);
     const int min_content_height = Dp(kMinContentHeight);
-    const int side_chrome_width = horizontal_padding + indicator_size +
-                                  content_spacing + horizontal_padding;
+    const int side_chrome_width = horizontal_padding * 2;
 
     const int preferred_max_width = std::clamp(screen_w * 45 / 100, Dp(kMinWidthLimit), Dp(kMaxWidthLimit));
     const int available_max_width = std::max(side_chrome_width + 1,
@@ -1106,9 +1147,11 @@ void OverlayWindow::PaintBody(HDC dc, int width, int height) {
         graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        const int indicator = Dp(kIndicatorSize);
-        if (mode_ == Mode::kListening && text_.empty()) PaintWave(graphics, width, height);
-        else PaintIndicator(graphics, Dp(kHorizontalPadding), (height - indicator) / 2, indicator);
+        if (mode_ == Mode::kListening ||
+            (mode_ == Mode::kCountdown && !confirmation_active_) ||
+            mode_ == Mode::kError) {
+            PaintWave(graphics, width, height);
+        }
     }
     BitBlt(dc, 0, 0, width, height, frame_dc_, 0, 0, SRCCOPY);
 }
@@ -1221,10 +1264,8 @@ COLORREF OverlayWindow::BackgroundColor() const {
 
 void OverlayWindow::PaintText(void* bits, int width, int height) {
     const int horizontal_padding = Dp(kHorizontalPadding);
-    const int indicator_size = Dp(kIndicatorSize);
-    const int content_spacing = Dp(kContentSpacing);
-    const float text_x = static_cast<float>(horizontal_padding + indicator_size + content_spacing);
-    const float side_chrome_width = text_x + horizontal_padding;
+    const float text_x = static_cast<float>(horizontal_padding);
+    const float side_chrome_width = static_cast<float>(horizontal_padding * 2);
     const float text_width = width - side_chrome_width;
     const float layout_width = resize_animation_ && should_wrap_text_
         ? target_window_width_ - 2 * Dp(kShadowPadding) - side_chrome_width
@@ -1312,25 +1353,115 @@ void OverlayWindow::PaintStatusHeader(Gdiplus::Graphics& graphics, int width) co
 }
 
 void OverlayWindow::PaintWave(Gdiplus::Graphics& graphics, int width, int height) {
-    struct Wave { double amp, freq, speed, phase, stroke; Gdiplus::Color color; };
-    const double reveal = std::min(1., level_*3.5);
-    const Wave waves[] = {
-        {5.2,.095,.78,3.1,1.6,Gdiplus::Color(BYTE(107*reveal),41,194,217)},
-        {7.5,.078,1.28,1.7,2.2,Gdiplus::Color(BYTE(140*reveal),97,117,245)},
-        {10.5,.055,1.,0.,2.4+.6*reveal,Gdiplus::Color(BYTE(115+120*reveal),36,138,242)}
-    };
-    for (auto& wave : waves) {
-        Gdiplus::PointF points[161];
-        for (int i = 0; i <= 160; ++i) {
-            double t = i/160., envelope = std::sin(t*3.14159265);
-            double y = std::sin((10+240*t)*wave.freq-wave_phase_*wave.speed+wave.phase) *
-                       wave.amp*level_*1.65*envelope*envelope;
-            points[i] = {width*.5f+DpF(240)*float(t-.5),height*.5f+DpF(1)*float(y)};
-        }
-        Gdiplus::Pen pen(wave.color, DpF(1)*float(wave.stroke));
+    const double dock = std::clamp(dock_progress_, 0.0, 1.0);
+    const float centered_span = DpF(164);
+    const float docked_span = std::max(centered_span, static_cast<float>(width) - DpF(56));
+    const float span = centered_span + (docked_span - centered_span) * static_cast<float>(dock);
+    const float left_x = (static_cast<float>(width) - span) * 0.5f;
+    const float right_x = left_x + span;
+    const float centered_y = static_cast<float>(height) * 0.5f;
+    const float docked_y = static_cast<float>(height) - DpF(13);
+    const float mid_y = centered_y + (docked_y - centered_y) * static_cast<float>(dock);
+
+    if (mode_ == Mode::kError) {
+        Gdiplus::Pen pen(Gdiplus::Color(173, 224, 71, 71), DpF(1) * 2.4f);
         pen.SetStartCap(Gdiplus::LineCapRound);
         pen.SetEndCap(Gdiplus::LineCapRound);
-        graphics.DrawLines(&pen,points,161);
+        graphics.DrawLine(&pen, left_x, docked_y, right_x, docked_y);
+        return;
+    }
+
+    if (mode_ == Mode::kCountdown) {
+        const double morph = std::clamp(countdown_morph_, 0.0, 1.0);
+        const float stroke = DpF(1) * static_cast<float>(1.8 + 0.6 * morph);
+        const double track_alpha = 0.14 * morph;
+        const double fill_alpha = 0.30 + 0.46 * morph;
+
+        if (track_alpha > 0.005) {
+            Gdiplus::Pen track_pen(
+                Gdiplus::Color(static_cast<BYTE>(std::lround(track_alpha * 255.0)), 36, 138, 242),
+                stroke);
+            track_pen.SetStartCap(Gdiplus::LineCapRound);
+            track_pen.SetEndCap(Gdiplus::LineCapRound);
+            graphics.DrawLine(&track_pen, left_x, mid_y, right_x, mid_y);
+        }
+
+        const ULONGLONG elapsed_ms = countdown_started_at_ms_ == 0
+            ? 0
+            : GetTickCount64() - countdown_started_at_ms_;
+        const float remaining = countdown_duration_ms_ > 0
+            ? std::clamp(1.0f - static_cast<float>(elapsed_ms) / static_cast<float>(countdown_duration_ms_), 0.0f, 1.0f)
+            : 0.0f;
+        const float active_span = span * remaining;
+        if (active_span > 0.5f) {
+            const double residual_amp = level_ * 1.65 * (1.0 - 0.68 * dock) * (1.0 - morph) * 10.5;
+            Gdiplus::Pen fill_pen(
+                Gdiplus::Color(static_cast<BYTE>(std::lround(fill_alpha * 255.0)), 36, 138, 242),
+                stroke);
+            fill_pen.SetStartCap(Gdiplus::LineCapRound);
+            fill_pen.SetEndCap(Gdiplus::LineCapRound);
+            fill_pen.SetLineJoin(Gdiplus::LineJoinRound);
+            if (residual_amp <= 0.15) {
+                graphics.DrawLine(&fill_pen, left_x, mid_y, left_x + active_span, mid_y);
+            } else {
+                Gdiplus::PointF points[121];
+                const float inv_dp = 1.0f / std::max(0.5f, DpF(1));
+                for (int i = 0; i <= 120; ++i) {
+                    const double t = i / 120.0;
+                    const double env = std::sin(t * 3.14159265);
+                    const float px = left_x + active_span * static_cast<float>(t);
+                    const double local_dp = (px - left_x) * inv_dp + 10.0;
+                    const double y = std::sin(local_dp * 0.055 - wave_phase_) * residual_amp * env * env;
+                    points[i] = {px, mid_y + DpF(1) * static_cast<float>(y)};
+                }
+                graphics.DrawLines(&fill_pen, points, 121);
+            }
+        }
+        return;
+    }
+
+    const double idle_alpha = 0.45 * (1.0 - 0.36 * dock);
+    const double base_stroke = 2.4 * (1.0 - 0.30 * dock);
+    if (level_ <= 0.001) {
+        Gdiplus::Pen pen(
+            Gdiplus::Color(static_cast<BYTE>(std::lround(idle_alpha * 255.0)), 36, 138, 242),
+            DpF(1) * static_cast<float>(base_stroke));
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        graphics.DrawLine(&pen, left_x, mid_y, right_x, mid_y);
+        return;
+    }
+
+    const double dock_amp_mul = 1.0 - 0.68 * dock;
+    const double dock_alpha_mul = 1.0 - 0.42 * dock;
+    const double amp_scale = level_ * 1.65 * dock_amp_mul;
+    const double reveal = std::min(1.0, level_ * 3.5);
+    struct Wave { double amp, freq, speed, phase, stroke; Gdiplus::Color color; };
+    const Wave waves[] = {
+        {5.2 * amp_scale, 0.095, 0.78, 3.1, 1.6 * (1.0 - 0.30 * dock),
+         Gdiplus::Color(static_cast<BYTE>(std::lround(0.42 * 255.0 * reveal * dock_alpha_mul)), 41, 194, 217)},
+        {7.5 * amp_scale, 0.078, 1.28, 1.7, 2.2 * (1.0 - 0.32 * dock),
+         Gdiplus::Color(static_cast<BYTE>(std::lround(0.55 * 255.0 * reveal * dock_alpha_mul)), 97, 117, 245)},
+        {10.5 * amp_scale, 0.055, 1.0, 0.0, base_stroke + (0.6 * (1.0 - 0.5 * dock)) * reveal,
+         Gdiplus::Color(static_cast<BYTE>(std::lround((0.45 + 0.47 * reveal) * 255.0 * dock_alpha_mul)), 36, 138, 242)}
+    };
+    const float inv_dp = 1.0f / std::max(0.5f, DpF(1));
+    for (const auto& wave : waves) {
+        Gdiplus::PointF points[161];
+        for (int i = 0; i <= 160; ++i) {
+            const double t = i / 160.0;
+            const double env = std::sin(t * 3.14159265);
+            const float px = left_x + span * static_cast<float>(t);
+            const double local_dp = (px - left_x) * inv_dp + 10.0;
+            const double y = std::sin(local_dp * wave.freq - wave_phase_ * wave.speed + wave.phase) *
+                             wave.amp * env * env;
+            points[i] = {px, mid_y + DpF(1) * static_cast<float>(y)};
+        }
+        Gdiplus::Pen pen(wave.color, DpF(1) * static_cast<float>(wave.stroke));
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        graphics.DrawLines(&pen, points, 161);
     }
 }
 

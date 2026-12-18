@@ -13,6 +13,12 @@ final class OverlayController {
     private let centeredWave = CenteredWaveformView()
     private var centeredWaveCenterXConstraint: NSLayoutConstraint?
     private var centeredWaveCenterYConstraint: NSLayoutConstraint?
+    private var centeredWaveBottomConstraint: NSLayoutConstraint?
+    private var centeredWaveWidthConstraint: NSLayoutConstraint?
+    private var centeredWaveHeightConstraint: NSLayoutConstraint?
+    private var textLeadingConstraint: NSLayoutConstraint?
+    private var isWaveDocked = false
+    private var isListeningMode = false
     private let textLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
     private let deviceStatusLabel = NSTextField(labelWithString: "")
@@ -151,10 +157,18 @@ final class OverlayController {
 
         let textCenterYConstraint = textLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
         self.textCenterYConstraint = textCenterYConstraint
+        let textLeadingConstraint = textLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: horizontalPadding)
+        self.textLeadingConstraint = textLeadingConstraint
         let waveCenterX = centeredWave.centerXAnchor.constraint(equalTo: container.centerXAnchor)
         let waveCenterY = centeredWave.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        let waveBottom = centeredWave.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4)
+        let waveWidth = centeredWave.widthAnchor.constraint(equalToConstant: 184)
+        let waveHeight = centeredWave.heightAnchor.constraint(equalToConstant: 46)
         self.centeredWaveCenterXConstraint = waveCenterX
         self.centeredWaveCenterYConstraint = waveCenterY
+        self.centeredWaveBottomConstraint = waveBottom
+        self.centeredWaveWidthConstraint = waveWidth
+        self.centeredWaveHeightConstraint = waveHeight
 
         let outputModeAfterBattery = outputModeLabel.leadingAnchor.constraint(
             greaterThanOrEqualTo: batteryIndicator.trailingAnchor,
@@ -183,9 +197,9 @@ final class OverlayController {
             indicator.heightAnchor.constraint(equalToConstant: indicatorWidth),
             waveCenterX,
             waveCenterY,
-            centeredWave.widthAnchor.constraint(equalToConstant: 184),
-            centeredWave.heightAnchor.constraint(equalToConstant: 46),
-            textLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: textLeadingInset),
+            waveWidth,
+            waveHeight,
+            textLeadingConstraint,
             textLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalPadding),
             textCenterYConstraint,
             hintLabel.leadingAnchor.constraint(equalTo: textLabel.leadingAnchor),
@@ -248,7 +262,7 @@ final class OverlayController {
     }
 
     func updateGesturePull(offset: CGPoint, progress: CGFloat) {
-        guard !centeredWave.isHidden else { return }
+        guard !centeredWave.isHidden, !isWaveDocked else { return }
         let clampedX = max(-16, min(16, offset.x * 16))
         let clampedY = max(-10, min(10, offset.y * 10))
         centeredWaveCenterXConstraint?.constant = clampedX
@@ -287,6 +301,11 @@ final class OverlayController {
         }
 
         indicator.pauseCountdown()
+        centeredWave.pauseCountdown()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            centeredWave.animator().alphaValue = 0
+        }
         phase = .confirmation
         window.hasTakenKeyboardFocus = window.isKeyWindow
         let actions = confirmationActions
@@ -385,9 +404,19 @@ final class OverlayController {
             self.window.orderOut(nil)
             self.indicator.stopListeningAnimation()
             self.centeredWave.setActive(false)
+            self.centeredWave.resetVisualState()
             self.centeredWave.isHidden = true
+            self.centeredWave.alphaValue = 1
+            self.isWaveDocked = false
+            self.isListeningMode = false
+            self.centeredWaveBottomConstraint?.isActive = false
+            self.centeredWaveCenterYConstraint?.isActive = true
             self.centeredWaveCenterXConstraint?.constant = 0
             self.centeredWaveCenterYConstraint?.constant = 0
+            self.centeredWaveWidthConstraint?.constant = 184
+            self.centeredWaveHeightConstraint?.constant = 46
+            self.textLeadingConstraint?.constant = self.horizontalPadding
+            self.textLabel.alphaValue = 1
             self.largestVisibleHeight = nil
             self.resetConfirmation()
             self.phase = .preview
@@ -416,26 +445,126 @@ final class OverlayController {
             } else {
                 self.phase = .preview
             }
-            self.indicator.isHidden = centeredWaveOnly
-            if centeredWaveOnly {
-                self.indicator.stopListeningAnimation()
+            let isListening: Bool
+            var countdownDuration: TimeInterval?
+            var isErrorMode = false
+            switch mode {
+            case .listening:
+                isListening = true
+            case .countdown(let duration):
+                isListening = false
+                countdownDuration = duration
+            case .error:
+                isListening = false
+                isErrorMode = true
+            case .paused:
+                isListening = false
             }
-            self.centeredWave.isHidden = !centeredWaveOnly
-            self.centeredWave.setActive(centeredWaveOnly)
-            if !centeredWaveOnly {
+
+            let wasListeningEmpty = self.isListeningMode && !self.isWaveDocked && self.window.isVisible
+            self.isListeningMode = isListening
+            let useBottomWaveRibbon = isListening && !centeredWaveOnly
+            let useBottomCountdown = countdownDuration != nil
+            let useBottomError = isErrorMode
+            let useBottomBar = useBottomWaveRibbon || useBottomCountdown || useBottomError
+            let showWave = centeredWaveOnly || useBottomBar
+
+            // Unified bottom-line design: never show the legacy left icon indicator,
+            // so text stays pixel-locked horizontally across Listening -> Countdown -> Confirmation.
+            self.indicator.isHidden = true
+            self.indicator.stopListeningAnimation()
+            self.textLeadingConstraint?.constant = self.horizontalPadding
+
+            self.centeredWave.isHidden = !showWave
+            self.centeredWave.alphaValue = 1
+            self.centeredWave.setActive(showWave)
+
+            if centeredWaveOnly {
+                self.isWaveDocked = false
+                self.centeredWave.setWaveMode(docked: false, animated: false)
+                self.centeredWaveBottomConstraint?.isActive = false
+                self.centeredWaveCenterYConstraint?.isActive = true
+                self.centeredWaveWidthConstraint?.constant = 184
+                self.centeredWaveHeightConstraint?.constant = 46
+                self.textLabel.isHidden = true
+                self.textLabel.alphaValue = 1
+            } else if useBottomWaveRibbon {
+                let firstTransitionToRibbon = !self.isWaveDocked
+                self.isWaveDocked = true
+                self.centeredWave.setPullProgress(0)
+                self.centeredWave.setWaveMode(docked: true, animated: wasListeningEmpty && firstTransitionToRibbon)
                 self.centeredWaveCenterXConstraint?.constant = 0
                 self.centeredWaveCenterYConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.isActive = false
+                self.centeredWaveBottomConstraint?.isActive = true
+                if firstTransitionToRibbon && wasListeningEmpty {
+                    self.textLabel.alphaValue = 0
+                } else {
+                    self.textLabel.alphaValue = 1
+                }
+            } else if let duration = countdownDuration {
+                let wasCenteredWave = !self.isWaveDocked && self.window.isVisible
+                self.isWaveDocked = true
                 self.centeredWave.setPullProgress(0)
+                self.centeredWave.startCountdown(duration: duration, morphFromWave: true)
+                self.centeredWaveCenterXConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.isActive = false
+                self.centeredWaveBottomConstraint?.isActive = true
+                if wasCenteredWave {
+                    self.textLabel.alphaValue = 0
+                } else {
+                    self.textLabel.alphaValue = 1
+                }
+            } else if useBottomError {
+                self.isWaveDocked = true
+                self.centeredWave.setPullProgress(0)
+                self.centeredWave.setErrorBarMode()
+                self.centeredWaveCenterXConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.isActive = false
+                self.centeredWaveBottomConstraint?.isActive = true
+                self.textLabel.alphaValue = 1
+            } else {
+                self.isWaveDocked = false
+                self.centeredWave.resetVisualState()
+                self.centeredWaveBottomConstraint?.isActive = false
+                self.centeredWaveCenterYConstraint?.isActive = true
+                self.centeredWaveCenterXConstraint?.constant = 0
+                self.centeredWaveCenterYConstraint?.constant = 0
+                self.centeredWaveWidthConstraint?.constant = 184
+                self.centeredWaveHeightConstraint?.constant = 46
+                self.centeredWave.setPullProgress(0)
+                self.textLabel.alphaValue = 1
             }
-            if centeredWaveOnly {
-                self.textLabel.isHidden = true
-            }
+
             self.applyText(text, shouldWrap: true)
             self.hintLabel.stringValue = hint
             self.hintLabel.isHidden = centeredWaveOnly || hint.isEmpty
-            self.textCenterYConstraint?.constant = hint.isEmpty ? 0 : -10
+            if useBottomBar {
+                self.textCenterYConstraint?.constant = hint.isEmpty ? -5 : -12
+            } else {
+                self.textCenterYConstraint?.constant = hint.isEmpty ? 0 : -10
+            }
             self.setOutputMode(outputMode)
             self.reposition(for: text)
+
+            if useBottomBar {
+                let targetWaveWidth = max(184, self.window.frame.width - 36)
+                if self.textLabel.alphaValue < 1 {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.22
+                        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        self.centeredWaveWidthConstraint?.animator().constant = targetWaveWidth
+                        self.centeredWaveHeightConstraint?.animator().constant = 18
+                        self.textLabel.animator().alphaValue = 1
+                        self.container.layoutSubtreeIfNeeded()
+                    }
+                } else {
+                    self.centeredWaveWidthConstraint?.constant = targetWaveWidth
+                    self.centeredWaveHeightConstraint?.constant = 18
+                }
+            }
 
             if !self.window.isVisible {
                 self.window.orderFrontRegardless()
@@ -500,7 +629,7 @@ final class OverlayController {
             text: text,
             font: textLabel.font ?? VoiceOverlayStyle.textFont
         )
-        let sideChromeWidth = textLeadingInset + horizontalPadding
+        let sideChromeWidth = horizontalPadding * 2
         let maxTextWidth = availableMaxWidth - sideChromeWidth
         let desiredTextWidth = min(measuredTextWidth, maxTextWidth)
         let desiredWidth = desiredTextWidth + sideChromeWidth
@@ -990,12 +1119,26 @@ final class BatteryIndicatorView: NSView {
 }
 
 private final class CenteredWaveformView: NSView {
+    private enum VisualMode {
+        case wave
+        case countdown
+        case error
+    }
+
     private var timer: Timer?
     private var lastTick: CFTimeInterval = CACurrentMediaTime()
+    private var visualMode: VisualMode = .wave
     private var wavePhase: CGFloat = 0
     private var targetAudioLevel: CGFloat = 0
     private var smoothAudioLevel: CGFloat = 0
     private var pullProgress: CGFloat = 0
+    private var targetDockProgress: CGFloat = 0
+    private var dockProgress: CGFloat = 0
+    private var countdownDuration: TimeInterval = 0
+    private var countdownStartTime: CFTimeInterval = 0
+    private var countdownRemaining: CGFloat = 1
+    private var countdownPaused = false
+    private var countdownMorphProgress: CGFloat = 0
     private var lastDrawnActivity: CGFloat = 0
 
     override init(frame frameRect: NSRect) {
@@ -1033,7 +1176,23 @@ private final class CenteredWaveformView: NSView {
         }
     }
 
+    func resetVisualState() {
+        visualMode = .wave
+        targetAudioLevel = 0
+        smoothAudioLevel = 0
+        pullProgress = 0
+        targetDockProgress = 0
+        dockProgress = 0
+        countdownDuration = 0
+        countdownRemaining = 1
+        countdownPaused = false
+        countdownMorphProgress = 0
+        lastDrawnActivity = 0
+        needsDisplay = true
+    }
+
     func setAudioLevel(_ level: CGFloat) {
+        guard visualMode == .wave else { return }
         targetAudioLevel = max(0, min(1, level))
     }
 
@@ -1041,12 +1200,60 @@ private final class CenteredWaveformView: NSView {
         pullProgress = max(0, min(1, progress))
     }
 
+    func setWaveMode(docked: Bool, animated: Bool) {
+        visualMode = .wave
+        countdownPaused = false
+        countdownMorphProgress = 0
+        let target: CGFloat = docked ? 1.0 : 0.0
+        targetDockProgress = target
+        if !animated {
+            dockProgress = target
+        }
+        needsDisplay = true
+    }
+
+    func startCountdown(duration: TimeInterval, morphFromWave: Bool) {
+        visualMode = .countdown
+        targetAudioLevel = 0
+        pullProgress = 0
+        targetDockProgress = 1.0
+        if !morphFromWave {
+            dockProgress = 1.0
+            smoothAudioLevel = 0
+            countdownMorphProgress = 1.0
+        } else {
+            // Preserve current dockProgress and smoothAudioLevel so the live wave
+            // physically settles into a straight line and smoothly morphs into the bar.
+            countdownMorphProgress = 0.0
+        }
+        countdownDuration = max(0.1, duration)
+        countdownStartTime = CACurrentMediaTime()
+        countdownRemaining = 1.0
+        countdownPaused = false
+        needsDisplay = true
+    }
+
+    func pauseCountdown() {
+        countdownPaused = true
+        needsDisplay = true
+    }
+
+    func setErrorBarMode() {
+        visualMode = .error
+        targetAudioLevel = 0
+        smoothAudioLevel = 0
+        targetDockProgress = 1.0
+        dockProgress = 1.0
+        countdownPaused = false
+        needsDisplay = true
+    }
+
     private func step() {
         let now = CACurrentMediaTime()
         let dt = min(0.05, CGFloat(now - lastTick))
         lastTick = now
 
-        let ease: CGFloat = targetAudioLevel > smoothAudioLevel ? 0.36 : 0.16
+        let ease: CGFloat = targetAudioLevel > smoothAudioLevel ? 0.36 : 0.20
         smoothAudioLevel += (targetAudioLevel - smoothAudioLevel) * ease
         targetAudioLevel *= 0.88
         if smoothAudioLevel < 0.008 && targetAudioLevel < 0.008 {
@@ -1054,14 +1261,45 @@ private final class CenteredWaveformView: NSView {
             targetAudioLevel = 0
         }
 
-        let activity = max(smoothAudioLevel, pullProgress * 0.45)
-        if activity > 0.001 {
-            wavePhase += dt * (2.6 + activity * 4.4)
-            lastDrawnActivity = activity
-            needsDisplay = true
-        } else if lastDrawnActivity > 0 {
-            lastDrawnActivity = 0
-            needsDisplay = true
+        let dockDiff = targetDockProgress - dockProgress
+        let dockAnimating = abs(dockDiff) > 0.004
+        if dockAnimating {
+            dockProgress += dockDiff * 0.22
+        } else {
+            dockProgress = targetDockProgress
+        }
+
+        switch visualMode {
+        case .wave:
+            let activity = max(smoothAudioLevel, pullProgress * 0.45)
+            if activity > 0.001 || dockAnimating {
+                if activity > 0.001 {
+                    wavePhase += dt * (2.6 + activity * 4.4)
+                }
+                lastDrawnActivity = activity
+                needsDisplay = true
+            } else if lastDrawnActivity > 0 {
+                lastDrawnActivity = 0
+                needsDisplay = true
+            }
+        case .countdown:
+            if countdownMorphProgress < 1.0 {
+                countdownMorphProgress = min(1.0, countdownMorphProgress + dt / 0.22)
+            }
+            if smoothAudioLevel > 0.001 {
+                wavePhase += dt * (2.6 + smoothAudioLevel * 4.4)
+            }
+            if !countdownPaused && countdownDuration > 0 {
+                let elapsed = now - countdownStartTime
+                countdownRemaining = max(0, min(1, CGFloat(1.0 - elapsed / countdownDuration)))
+                needsDisplay = true
+            } else if dockAnimating || countdownMorphProgress < 1.0 || smoothAudioLevel > 0.001 {
+                needsDisplay = true
+            }
+        case .error:
+            if dockAnimating {
+                needsDisplay = true
+            }
         }
     }
 
@@ -1074,12 +1312,10 @@ private final class CenteredWaveformView: NSView {
         let midY = h * 0.5
         let marginX: CGFloat = 10.0
         let span = max(1, w - marginX * 2)
-        let activity = max(smoothAudioLevel, pullProgress * 0.45)
 
-        // When silent / thinking, rest as a completely still serene horizontal line.
-        if activity <= 0.001 {
+        if visualMode == .error {
             ctx.saveGState()
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.54, blue: 0.95, alpha: 0.45).cgColor)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.88, green: 0.28, blue: 0.28, alpha: 0.68).cgColor)
             ctx.setLineWidth(2.4)
             ctx.setLineCap(.round)
             ctx.move(to: CGPoint(x: marginX, y: midY))
@@ -1089,7 +1325,81 @@ private final class CenteredWaveformView: NSView {
             return
         }
 
-        let ampScale = activity * 1.65
+        if visualMode == .countdown {
+            let morph = countdownMorphProgress
+            let trackAlpha = 0.14 * morph
+            let fillAlpha = 0.30 + 0.46 * morph
+            let strokeWidth = 1.8 + 0.6 * morph
+
+            // Subtle full-width background track fading in smoothly
+            if trackAlpha > 0.005 {
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.54, blue: 0.95, alpha: trackAlpha).cgColor)
+                ctx.setLineWidth(strokeWidth)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: marginX, y: midY))
+                ctx.addLine(to: CGPoint(x: w - marginX, y: midY))
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            // Remaining countdown bar — carries any residual voice wave as it flattens out!
+            let activeSpan = span * countdownRemaining
+            if activeSpan > 0.5 {
+                let residualAmp = smoothAudioLevel * 1.65 * (1.0 - 0.68 * dockProgress) * (1.0 - morph) * 10.5
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.54, blue: 0.95, alpha: fillAlpha).cgColor)
+                ctx.setLineWidth(strokeWidth)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                if residualAmp <= 0.15 {
+                    ctx.move(to: CGPoint(x: marginX, y: midY))
+                    ctx.addLine(to: CGPoint(x: marginX + activeSpan, y: midY))
+                } else {
+                    var first = true
+                    var x = marginX
+                    let endX = marginX + activeSpan
+                    while x <= endX {
+                        let t = (x - marginX) / max(1, activeSpan)
+                        let env = sin(t * .pi)
+                        let y = midY + sin(x * 0.055 - wavePhase) * residualAmp * env * env
+                        let pt = CGPoint(x: x, y: y)
+                        if first {
+                            ctx.move(to: pt)
+                            first = false
+                        } else {
+                            ctx.addLine(to: pt)
+                        }
+                        x += 2.0
+                    }
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+            return
+        }
+
+        let activity = max(smoothAudioLevel, pullProgress * 0.45)
+        let dock = dockProgress
+        let idleAlpha = 0.45 * (1.0 - 0.36 * dock)
+        let baseStroke = 2.4 * (1.0 - 0.30 * dock)
+
+        // When silent / thinking, rest as a completely still serene horizontal line.
+        if activity <= 0.001 {
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.54, blue: 0.95, alpha: idleAlpha).cgColor)
+            ctx.setLineWidth(baseStroke)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: marginX, y: midY))
+            ctx.addLine(to: CGPoint(x: w - marginX, y: midY))
+            ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
+
+        let dockAmpMul = 1.0 - 0.68 * dock
+        let dockAlphaMul = 1.0 - 0.42 * dock
+        let ampScale = activity * 1.65 * dockAmpMul
         let reveal = min(1.0, activity * 3.5)
 
         struct WaveSpec {
@@ -1104,21 +1414,21 @@ private final class CenteredWaveformView: NSView {
         let accentBoost = pullProgress * 0.45
         let specs: [WaveSpec] = [
             WaveSpec(
-                amp: 10.5 * ampScale, freq: 0.055, speedMul: 1.0, phase: 0.0, width: 2.4 + 0.6 * reveal,
+                amp: 10.5 * ampScale, freq: 0.055, speedMul: 1.0, phase: 0.0, width: baseStroke + (0.6 * (1.0 - 0.5 * dock)) * reveal,
                 color: NSColor(
                     calibratedRed: 0.14 - accentBoost * 0.05,
                     green: 0.54 + accentBoost * 0.18,
                     blue: 0.95,
-                    alpha: 0.45 + 0.47 * reveal
+                    alpha: (0.45 + 0.47 * reveal) * dockAlphaMul
                 )
             ),
             WaveSpec(
-                amp: 7.5 * ampScale, freq: 0.078, speedMul: 1.28, phase: 1.7, width: 2.2,
-                color: NSColor(calibratedRed: 0.38, green: 0.46, blue: 0.96, alpha: 0.55 * reveal)
+                amp: 7.5 * ampScale, freq: 0.078, speedMul: 1.28, phase: 1.7, width: 2.2 * (1.0 - 0.32 * dock),
+                color: NSColor(calibratedRed: 0.38, green: 0.46, blue: 0.96, alpha: 0.55 * reveal * dockAlphaMul)
             ),
             WaveSpec(
-                amp: 5.2 * ampScale, freq: 0.095, speedMul: 0.78, phase: 3.1, width: 1.6,
-                color: NSColor(calibratedRed: 0.16, green: 0.76, blue: 0.85, alpha: 0.42 * reveal)
+                amp: 5.2 * ampScale, freq: 0.095, speedMul: 0.78, phase: 3.1, width: 1.6 * (1.0 - 0.30 * dock),
+                color: NSColor(calibratedRed: 0.16, green: 0.76, blue: 0.85, alpha: 0.42 * reveal * dockAlphaMul)
             ),
         ]
 
