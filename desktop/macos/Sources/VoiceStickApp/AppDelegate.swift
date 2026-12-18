@@ -1,7 +1,7 @@
 import AppKit
 import Sparkle
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate {
     private var statusController: StatusController?
     private var coordinator: VoiceStickCoordinator?
     private var settingsWindowController: SettingsWindowController?
@@ -169,11 +169,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,
                 updaterDelegate: nil,
-                userDriverDelegate: nil
+                userDriverDelegate: self
             )
             self.updaterController = updaterController
             statusController.onCheckForUpdates = {
-                updaterController.updater.checkForUpdates()
+                NSApp.activate(ignoringOtherApps: true)
+                updaterController.checkForUpdates(nil)
             }
         }
         statusController.setStatus(config.pairedDeviceIDs.isEmpty ? "Pair a VoiceStick" : "Ready")
@@ -564,6 +565,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator?.updatePairedDeviceIDs(config.pairedDeviceIDs)
         } catch {
             statusController?.setStatus("Forget device failed")
+        }
+    }
+
+    // MARK: - SPUStandardUserDriverDelegate
+
+    func standardUserDriverWillShowModalAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool,
+        forUpdate update: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        if handleShowingUpdate {
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 }
