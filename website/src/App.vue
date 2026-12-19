@@ -341,6 +341,7 @@ async function flashFirmware() {
         <span>VoiceStick</span>
       </a>
       <nav>
+        <a :href="locale === 'zh-CN' ? './a3/index.html' : './a3/index.html?lang=en'">SF32 A3</a>
         <a href="#flash">{{ t('nav.flash') }}</a>
         <a :href="githubUrl">{{ t('nav.github') }}</a>
         <button class="language-button" type="button" :aria-label="t('language.label')" @click="toggleLanguage">
