@@ -872,7 +872,7 @@ void OverlayWindow::OnTimer(UINT_PTR timer_id) {
                 }
             } else if (mode_ == Mode::kCountdown) {
                 if (countdown_morph_ < 1.0) {
-                    countdown_morph_ = std::min(1.0, countdown_morph_ + dt / 0.22);
+                    countdown_morph_ = std::min(1.0, countdown_morph_ + dt / 0.10);
                 }
                 if (level_ > 0.001) {
                     wave_phase_ += dt * (2.6 + level_ * 4.4);
@@ -1373,9 +1373,9 @@ void OverlayWindow::PaintWave(Gdiplus::Graphics& graphics, int width, int height
 
     if (mode_ == Mode::kCountdown) {
         const double morph = std::clamp(countdown_morph_, 0.0, 1.0);
-        const float stroke = DpF(1) * static_cast<float>(1.8 + 0.6 * morph);
-        const double track_alpha = 0.14 * morph;
-        const double fill_alpha = 0.30 + 0.46 * morph;
+        const float stroke = DpF(1) * static_cast<float>(2.2 + 0.3 * morph);
+        const double track_alpha = 0.08 + 0.08 * morph;
+        const double fill_alpha = 0.62 + 0.18 * morph;
 
         if (track_alpha > 0.005) {
             Gdiplus::Pen track_pen(
@@ -1389,8 +1389,12 @@ void OverlayWindow::PaintWave(Gdiplus::Graphics& graphics, int width, int height
         const ULONGLONG elapsed_ms = countdown_started_at_ms_ == 0
             ? 0
             : GetTickCount64() - countdown_started_at_ms_;
+        const float duration_ms = static_cast<float>(countdown_duration_ms_);
+        const float hold_ms = std::min(80.0f, duration_ms * 0.12f);
+        const float sweep_ms = std::max(50.0f, duration_ms - hold_ms);
+        const float sweep_elapsed_ms = std::max(0.0f, static_cast<float>(elapsed_ms) - hold_ms);
         const float remaining = countdown_duration_ms_ > 0
-            ? std::clamp(1.0f - static_cast<float>(elapsed_ms) / static_cast<float>(countdown_duration_ms_), 0.0f, 1.0f)
+            ? std::clamp(1.0f - sweep_elapsed_ms / sweep_ms, 0.0f, 1.0f)
             : 0.0f;
         const float active_span = span * remaining;
         if (active_span > 0.5f) {

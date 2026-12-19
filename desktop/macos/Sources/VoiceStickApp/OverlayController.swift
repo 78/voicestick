@@ -502,11 +502,10 @@ final class OverlayController {
                 } else {
                     self.textLabel.alphaValue = 1
                 }
-            } else if let duration = countdownDuration {
+            } else if countdownDuration != nil {
                 let wasCenteredWave = !self.isWaveDocked && self.window.isVisible
                 self.isWaveDocked = true
                 self.centeredWave.setPullProgress(0)
-                self.centeredWave.startCountdown(duration: duration, morphFromWave: true)
                 self.centeredWaveCenterXConstraint?.constant = 0
                 self.centeredWaveCenterYConstraint?.constant = 0
                 self.centeredWaveCenterYConstraint?.isActive = false
@@ -564,6 +563,12 @@ final class OverlayController {
                     self.centeredWaveWidthConstraint?.constant = targetWaveWidth
                     self.centeredWaveHeightConstraint?.constant = 18
                 }
+            }
+
+            if let duration = countdownDuration {
+                // Start the countdown clock after text layout and window positioning so
+                // synchronous layout work never eats into the first frames of the bar.
+                self.centeredWave.startCountdown(duration: duration, morphFromWave: true)
             }
 
             if !self.window.isVisible {
@@ -1284,14 +1289,17 @@ private final class CenteredWaveformView: NSView {
             }
         case .countdown:
             if countdownMorphProgress < 1.0 {
-                countdownMorphProgress = min(1.0, countdownMorphProgress + dt / 0.22)
+                countdownMorphProgress = min(1.0, countdownMorphProgress + dt / 0.10)
             }
             if smoothAudioLevel > 0.001 {
                 wavePhase += dt * (2.6 + smoothAudioLevel * 4.4)
             }
             if !countdownPaused && countdownDuration > 0 {
                 let elapsed = now - countdownStartTime
-                countdownRemaining = max(0, min(1, CGFloat(1.0 - elapsed / countdownDuration)))
+                let hold = min(0.08, countdownDuration * 0.12)
+                let sweepDuration = max(0.05, countdownDuration - hold)
+                let sweepElapsed = max(0, elapsed - hold)
+                countdownRemaining = max(0, min(1, CGFloat(1.0 - sweepElapsed / sweepDuration)))
                 needsDisplay = true
             } else if dockAnimating || countdownMorphProgress < 1.0 || smoothAudioLevel > 0.001 {
                 needsDisplay = true
@@ -1327,9 +1335,9 @@ private final class CenteredWaveformView: NSView {
 
         if visualMode == .countdown {
             let morph = countdownMorphProgress
-            let trackAlpha = 0.14 * morph
-            let fillAlpha = 0.30 + 0.46 * morph
-            let strokeWidth = 1.8 + 0.6 * morph
+            let trackAlpha = 0.08 + 0.08 * morph
+            let fillAlpha = 0.62 + 0.18 * morph
+            let strokeWidth = 2.2 + 0.3 * morph
 
             // Subtle full-width background track fading in smoothly
             if trackAlpha > 0.005 {

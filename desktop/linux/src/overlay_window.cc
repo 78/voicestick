@@ -463,9 +463,9 @@ struct OverlayWindow::Impl {
 
         if (indicator_mode == IndicatorMode::kCountdown) {
             const double morph = std::clamp(countdown_morph, 0.0, 1.0);
-            const double stroke = 1.8 + 0.6 * morph;
-            const double track_alpha = 0.14 * morph;
-            const double fill_alpha = 0.30 + 0.46 * morph;
+            const double stroke = 2.2 + 0.3 * morph;
+            const double track_alpha = 0.08 + 0.08 * morph;
+            const double fill_alpha = 0.62 + 0.18 * morph;
 
             if (track_alpha > 0.005) {
                 cairo_set_source_rgba(cr, 36.0 / 255.0, 138.0 / 255.0, 242.0 / 255.0, track_alpha);
@@ -598,16 +598,18 @@ struct OverlayWindow::Impl {
                     }
                 } else if (self->indicator_mode == IndicatorMode::kCountdown) {
                     if (self->countdown_morph < 1.0) {
-                        self->countdown_morph = std::min(1.0, self->countdown_morph + dt / 0.22);
+                        self->countdown_morph = std::min(1.0, self->countdown_morph + dt / 0.10);
                     }
                     if (self->level > 0.001) {
                         self->wave_phase += dt * (2.6 + self->level * 4.4);
                     }
                     if (self->countdown_duration_us > 0) {
-                        const gint64 elapsed = std::max<gint64>(0, now_us - self->countdown_start_us);
-                        self->countdown_progress = std::clamp(
-                            1.0 - static_cast<double>(elapsed) / static_cast<double>(self->countdown_duration_us),
-                            0.0, 1.0);
+                        const double duration_us = static_cast<double>(self->countdown_duration_us);
+                        const double hold_us = std::min(80000.0, duration_us * 0.12);
+                        const double sweep_us = std::max(50000.0, duration_us - hold_us);
+                        const double elapsed_us = static_cast<double>(std::max<gint64>(0, now_us - self->countdown_start_us));
+                        const double sweep_elapsed_us = std::max(0.0, elapsed_us - hold_us);
+                        self->countdown_progress = std::clamp(1.0 - sweep_elapsed_us / sweep_us, 0.0, 1.0);
                     }
                 }
 
