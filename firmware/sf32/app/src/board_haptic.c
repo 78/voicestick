@@ -21,6 +21,8 @@
 
 #define AW86224_I2C_ADDR  0x58
 
+enum { HAPTIC_PLAY = 1, HAPTIC_BOOT = 2 };
+
 struct haptic_cmd
 {
     uint16_t freq_hz;
@@ -404,15 +406,50 @@ static void haptic_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t duratio
     board_set_haptic_power(false);
 }
 
+static void haptic_boot_tap(void)
+{
+    if (drv_kind != HAPTIC_DRV_UNKNOWN || board_low_battery())
+        return;
+
+    board_set_haptic_power(true);
+    rt_thread_mdelay(4);
+    /* The AW86224 F0 measurement itself drives the LRA for ten half-cycles.
+     * Do not follow it with a second pulse or cache a failed boot probe. */
+    if (aw86224_probe_and_init())
+        drv_kind = HAPTIC_DRV_AW86224;
+    else if (!board_is_a3())
+        drv8837_execute(170, 60, 30, 2, 0);
+    board_set_haptic_power(false);
+}
+
+void board_haptic_boot_once(void)
+{
+    /* Called only from the main loop. Ignore repeat probes and deep sleep wakes. */
+    static bool requested;
+    if (requested || !board_i2c2_ready())
+        return;
+    requested = true;
+    if (worker_started)
+        rt_event_send(&haptic_event, HAPTIC_BOOT);
+    else
+        haptic_boot_tap();
+}
+
 static void haptic_worker(void *arg)
 {
     (void)arg;
     while (true)
     {
         rt_uint32_t flags = 0;
-        if (rt_event_recv(&haptic_event, 1, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+        if (rt_event_recv(&haptic_event, HAPTIC_PLAY | HAPTIC_BOOT, RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                           RT_WAITING_FOREVER, &flags) != RT_EOK)
             continue;
+        /* A real command arriving at startup takes precedence over the boot tap. */
+        if (!(flags & HAPTIC_PLAY))
+        {
+            haptic_boot_tap();
+            continue;
+        }
         while (true)
         {
             rt_base_t irq = rt_hw_interrupt_disable();
@@ -485,5 +522,5 @@ void board_haptic_trigger(uint16_t freq_hz, uint16_t duty_pct, uint16_t duration
     pending_cmd.brake_half_cycles = brake_half_cycles;
     pending_cmd.generation = gen;
     rt_hw_interrupt_enable(irq);
-    rt_event_send(&haptic_event, 1);
+    rt_event_send(&haptic_event, HAPTIC_PLAY);
 }

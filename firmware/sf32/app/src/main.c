@@ -1,6 +1,7 @@
 #include <rtthread.h>
 #include <drivers/pm.h>
 #include "board_a0.h"
+#include "board_haptic.h"
 #include "board_sensor.h"
 #include "usb_dfu.h"
 #include "voice_ble.h"
@@ -21,6 +22,8 @@ int main(void)
         board_probe();
         usb_dfu_poll();
         board_imu_init_pending();
+        /* A3 opens the shared I2C bus during the first IMU probe. */
+        board_haptic_boot_once();
         voice_ble_poll();
         board_a0_poll();
         board_wait_for_work();

@@ -50,6 +50,8 @@ R11 的 VOUT1 保持策略只针对日常 DeepSleep。PA44 依靠内部上拉和
 
 A3 仅使用 AW86224AFCR。PA06 为 INTN 上拉输入，PA24、PA25 置于模拟模式，避免紧邻 32 kHz 晶振的焊盘翻转。探测失败跳过本次振动，下次重新探测。运行 `python3 firmware/sf32/tools/test_a3_haptic.py` 可检查 A3 和旧板分支。
 
+从 0.7.3 起，带马达的板子在应用固件启动时短振一次，方便确认上电或复位。AW86224 使用首次谐振频率校准的振动，DRV8837 驱动约 30 毫秒。深睡唤醒和蓝牙重连不会重复触发。
+
 ## Flash 布局（默认 8 MiB）
 
 NOR Flash 以 8 MiB 为容量上限，地址范围为 `0x12000000` 至 `0x127FFFFF`。16 MiB 模组的高 8 MiB 留空。应用、USB loader 和新构建的 bootloader 均不使用 PSRAM。

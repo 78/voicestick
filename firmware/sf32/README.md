@@ -48,6 +48,8 @@ R11 keeps VOUT1 enabled during normal DeepSleep. PA44 uses an internal pull-up a
 
 A3 uses only the AW86224AFCR. PA06 is an INTN input with a pull-up. PA24 and PA25 use analog mode to avoid toggling near the 32 kHz crystal. A failed probe skips the current vibration and retries on the next request. Run `python3 firmware/sf32/tools/test_a3_haptic.py` to exercise the A3 and legacy paths.
 
+Starting with 0.7.3, boards with a motor give one short tap when the application boots after power-on or reset. The AW86224 uses its initial resonance calibration for the tap. The DRV8837 drives the motor for about 30 ms. Deep sleep wake-ups and BLE reconnections do not repeat it.
+
 ## Flash layout (default 8 MiB)
 
 The product uses an 8 MiB NOR window from `0x12000000` through `0x127FFFFF`. The upper 8 MiB of a 16 MiB module are unused. The application, USB loader and current bootloader builds run without PSRAM.

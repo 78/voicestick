@@ -26,6 +26,11 @@ enum board_revision board_revision(void)
     return revision;
 }
 
+bool board_i2c2_ready(void)
+{
+    return revision == BOARD_A1 && bus && i2c2_mutex_ready;
+}
+
 struct rt_i2c_bus_device *board_i2c2_bus(void)
 {
     if (revision != BOARD_A1 || !bus)
