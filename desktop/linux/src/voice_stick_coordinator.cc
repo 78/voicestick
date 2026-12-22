@@ -172,6 +172,14 @@ void VoiceStickCoordinator::Start() {
         if (is_shutdown_) return;
         HandleImuFrame(device_id, frame);
     };
+    ble_->on_imu_closed = [this](const std::string& device_id) {
+        if (is_shutdown_) return;
+        if (gesture_device_ == device_id) EndGesture(false);
+        if (shake_device_id_ == device_id) StopShakeCancellation();
+        if (armed_hold_.erase(device_id) && ble_->IsConnected(device_id)) {
+            SyncGesture(device_id);
+        }
+    };
     ble_->on_stream_closed = [this](std::string device_id, std::uint16_t stream_id, std::string reason) {
         if (is_shutdown_) return;
         HandleStreamClosed(device_id, stream_id, reason);
@@ -202,6 +210,7 @@ void VoiceStickCoordinator::Shutdown() {
     ble_->on_input_gap = nullptr;
     ble_->on_audio_frame = nullptr;
     ble_->on_imu_frame = nullptr;
+    ble_->on_imu_closed = nullptr;
     ble_->on_stream_closed = nullptr;
     secondary_clicks_.CancelAll();
     StopShakeCancellation();
@@ -968,7 +977,7 @@ void VoiceStickCoordinator::ArmGesture(const std::string& device_id) {
     gesture_device_ = device_id;
     gesture_ = {};
     gesture_renew_ms_ = 0;
-    if (!device_imu_caps_.at(device_id).button_hold) {
+    if (!armed_hold_.contains(device_id)) {
         ble_->StartImu(device_id, true, 50, 5000);
     }
 }
@@ -1110,7 +1119,7 @@ void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const I
         const auto& cap = device_imu_caps_.at(device_id);
         const double a = static_cast<double>(cap.accel_lsb_per_g);
         const double g = cap.gyro_lsb_per_dps;
-        if (!cap.button_hold && frame.timestamp_ms - gesture_renew_ms_ >= 2000) {
+        if (!armed_hold_.contains(device_id) && frame.timestamp_ms - gesture_renew_ms_ >= 2000) {
             ble_->RenewImu(device_id);
             gesture_renew_ms_ = frame.timestamp_ms;
         }
@@ -1171,6 +1180,7 @@ void VoiceStickCoordinator::StartShakeCancellationIfSupported(const std::string&
     }
     if (!ble_->IsConnected(device_id)) return;
     StopShakeCancellation();
+    armed_hold_.erase(device_id);
     shake_device_id_ = device_id;
     shake_detector_.Reset();
     const auto generation = shake_generation_.fetch_add(1) + 1;
@@ -1194,6 +1204,7 @@ void VoiceStickCoordinator::StopShakeCancellation() {
     if (shake_device_id_.has_value()) {
         const auto id = *shake_device_id_;
         shake_device_id_.reset();
+        armed_hold_.erase(id);
         ble_->StopImu(id);
     }
 }
@@ -2173,12 +2184,14 @@ void VoiceStickCoordinator::SetSessionState(SessionState state, std::string_view
 
 void VoiceStickCoordinator::EnterReady(std::string_view reason, bool hide_overlay) {
     pause_confirmation_on_final_ = false;
+    EndGesture(false);
     StopShakeCancellation();
     const auto previous_device = active_device_id_;
     SetSessionState(SessionState::kReady, reason);
     ui_->SetStatus("Ready");
     if (previous_device) {
         ble_->StartAudioIn(*previous_device, config_.interaction_mode);
+        SyncGesture(*previous_device);
     }
     SendDisplayState("ready", "", previous_device);
     if (hide_overlay) ui_->HideOverlay();

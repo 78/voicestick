@@ -113,6 +113,7 @@ public:
     std::function<void(std::string)> on_input_gap;
     std::function<void(std::string, AudioStreamFrame)> on_audio_frame;
     std::function<void(std::string, ImuStreamFrame)> on_imu_frame;
+    std::function<void(std::string)> on_imu_closed;
     std::function<void(std::string, std::uint16_t, std::string)> on_stream_closed;
 };
 

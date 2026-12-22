@@ -890,7 +890,7 @@ void VoiceStickCoordinator::ArmGesture(const std::string& id) {
     gesture_device_ = id;
     gesture_ = {};
     gesture_renew_ms_ = 0;
-    if (!device_imu_caps_.at(id).button_hold) ble_->StartImu(id, "6axis", 50, 5000);
+    if (!armed_hold_.contains(id)) ble_->StartImu(id, "6axis", 50, 5000);
 }
 
 void VoiceStickCoordinator::EndGesture(bool execute) {
@@ -942,7 +942,7 @@ void VoiceStickCoordinator::HandleImuFrame(const ImuStreamFrame& frame, const st
     if (gesture_device_ == device_id && frame.gx && frame.gy && frame.gz) {
         const auto& cap = device_imu_caps_.at(device_id);
         double a = cap.accel_lsb_per_g, g = cap.gyro_lsb_per_dps;
-        if (!cap.button_hold && frame.timestamp_ms - gesture_renew_ms_ >= 2000) {
+        if (!armed_hold_.contains(device_id) && frame.timestamp_ms - gesture_renew_ms_ >= 2000) {
             ble_->RenewImu(device_id, 5000);
             gesture_renew_ms_ = frame.timestamp_ms;
         }
@@ -999,6 +999,7 @@ void VoiceStickCoordinator::StartShakeConfirmation(const std::string& device_id)
     if (it == device_imu_caps_.end() || it->second.accel_lsb_per_g == 0) return;
     if (shake_device_id_ == device_id) return;
     StopShakeConfirmation();
+    armed_hold_.erase(device_id);
     shake_device_id_ = device_id;
     shake_detector_.Reset();
     const auto generation = shake_renew_generation_.fetch_add(1) + 1;
@@ -1025,6 +1026,7 @@ void VoiceStickCoordinator::StopShakeConfirmation() {
         const auto device_id = *shake_device_id_;
         shake_device_id_.reset();
         shake_detector_.Reset();
+        armed_hold_.erase(device_id);
         ble_->StopImu(device_id);
     }
 }

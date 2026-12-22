@@ -146,12 +146,17 @@ public:
     void StopAudioIn(const std::string& device_id) override {
         stopped_audio_in.push_back(device_id);
     }
+    struct StartedImuCall {
+        std::string device_id;
+        bool include_gyro = false;
+        int rate_hz = 0;
+        int lease_ms = 0;
+        bool hold = false;
+    };
     void StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms,
                   bool hold = false) override {
         started_imu.emplace_back(device_id, rate_hz);
-        (void)include_gyro;
-        (void)lease_ms;
-        (void)hold;
+        started_imu_calls.push_back(StartedImuCall{device_id, include_gyro, rate_hz, lease_ms, hold});
     }
     void RenewImu(const std::string& device_id) override {
         renewed_imu.push_back(device_id);
@@ -186,6 +191,7 @@ public:
     std::vector<std::pair<std::string, InteractionMode>> started_audio_in;
     std::vector<std::string> stopped_audio_in;
     std::vector<std::pair<std::string, int>> started_imu;
+    std::vector<StartedImuCall> started_imu_calls;
     std::vector<std::string> renewed_imu;
     std::vector<std::string> stopped_imu;
 };
@@ -1634,6 +1640,80 @@ void TestDisplayPowerControlAndScreenOffConfig() {
     assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
 }
 
+void TestCoordinatorRearmsGestureMenuAfterPausedConfirmationAndImuClose() {
+    auto ble = std::make_unique<FakeBleCentral>();
+    ble->announce_v2 = false;
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    AppConfig config = AppConfig::Defaults();
+    config.voice_gesture_menu = true;
+    config.confirmation_countdown_ms = -1;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.on_gesture_menu = [](GestureAction, double) {};
+    coordinator.Start();
+
+    DeviceInfoResult info;
+    info.protocol_versions = {2};
+    info.hardware = "voicestick_sf32";
+    info.firmware_version = "0.7.0";
+    info.buttons = {"primary", "secondary"};
+    info.has_audio_in = true;
+    info.has_display = true;
+    DeviceImuCapabilities imu;
+    imu.accel_lsb_per_g = 8192;
+    imu.gyro_lsb_per_dps = 16.384;
+    imu.has_accel = true;
+    imu.has_gyro = true;
+    imu.button_hold = true;
+    imu.coordinate_frame = std::string(DeviceImuCapabilities::kStandardCoordinateFrame);
+    imu.rates_hz = {50, 100};
+    imu.max_rate_hz = 100;
+    imu.max_lease_ms = 5000;
+    info.imu = imu;
+    ble_ptr->connected_device_ids.insert("AF33");
+    ble_ptr->ready_device_ids.insert("AF33");
+    ble_ptr->on_device_info("AF33", info);
+    ble_ptr->on_device_ready("AF33", info);
+
+    assert(!ble_ptr->started_imu_calls.empty());
+    assert(ble_ptr->started_imu_calls.back().device_id == "AF33");
+    assert(ble_ptr->started_imu_calls.back().include_gyro);
+    assert(ble_ptr->started_imu_calls.back().hold);
+
+    // Record and enter paused_confirmation, which supersedes button_hold with 3-axis shake cancel.
+    ble_ptr->started_imu_calls.clear();
+    ble_ptr->stopped_imu.clear();
+    ble_ptr->on_button_event("AF33", "primary", true, 100);
+    ble_ptr->on_audio_frame("AF33", AudioStreamFrame{1, 0x01, 0, 100, {1, 2, 3}});
+    ble_ptr->on_audio_frame("AF33", AudioStreamFrame{1, 0x02, 1, 700, {4, 5, 6}});
+    asr_ptr->on_final(AsrFinalResult{"hello", 0});
+    assert(!ble_ptr->started_imu_calls.empty());
+    assert(!ble_ptr->started_imu_calls.back().include_gyro);
+    assert(!ble_ptr->started_imu_calls.back().hold);
+
+    // Cancelling paused_confirmation stops shake cancel and must re-arm button_hold 6-axis IMU.
+    ble_ptr->started_imu_calls.clear();
+    ble_ptr->stopped_imu.clear();
+    ble_ptr->on_button_event("AF33", "secondary", true, 900);
+    ble_ptr->on_button_event("AF33", "secondary", false, 950);
+    assert(!ble_ptr->stopped_imu.empty());
+    assert(!ble_ptr->started_imu_calls.empty());
+    assert(ble_ptr->started_imu_calls.back().device_id == "AF33");
+    assert(ble_ptr->started_imu_calls.back().include_gyro);
+    assert(ble_ptr->started_imu_calls.back().hold);
+
+    // Unexpected IMU stream close while connected must also re-arm button_hold 6-axis IMU.
+    ble_ptr->started_imu_calls.clear();
+    ble_ptr->on_imu_closed("AF33");
+    assert(!ble_ptr->started_imu_calls.empty());
+    assert(ble_ptr->started_imu_calls.back().device_id == "AF33");
+    assert(ble_ptr->started_imu_calls.back().include_gyro);
+    assert(ble_ptr->started_imu_calls.back().hold);
+}
+
 } // namespace
 
 int main() {
@@ -1677,6 +1757,7 @@ int main() {
     TestCoordinatorBatteryAndFirmwareRequirementAndShortcuts();
     TestMotionInputAndBridgeProtocol();
     TestDisplayPowerControlAndScreenOffConfig();
+    TestCoordinatorRearmsGestureMenuAfterPausedConfirmationAndImuClose();
     std::filesystem::remove_all(directory);
     return 0;
 }

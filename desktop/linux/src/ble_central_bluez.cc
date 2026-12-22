@@ -343,6 +343,7 @@ struct BleCentralBluez::Impl {
         std::uint16_t input_stream_id = 0;
         std::shared_ptr<AudioInputStream> audio_input = std::make_shared<AudioInputStream>();
         std::uint16_t imu_stream_id = 0;
+        std::uint64_t imu_request_gen = 0;
         bool imu_in_flight = false;
         bool imu_include_gyro = false;
         bool imu_hold = false;
@@ -1098,18 +1099,26 @@ struct BleCentralBluez::Impl {
             return;
         }
         if (ev.event == "stream.closed" && ev.stream_id) {
+            bool imu_closed = false;
             {
                 std::lock_guard lock(mutex);
                 auto state_it = proto_states.find(device_id);
                 if (state_it != proto_states.end()) {
                     state_it->second.audio_input->Closed(*ev.stream_id);
                     if (state_it->second.imu_stream_id == *ev.stream_id) {
+                        imu_closed = true;
                         state_it->second.imu_stream_id = 0;
+                        state_it->second.imu_include_gyro = false;
+                        state_it->second.imu_hold = false;
+                        state_it->second.imu_rate_hz = 0;
                     }
                     if (state_it->second.input_stream_id == *ev.stream_id) {
                         state_it->second.input_stream_id = 0;
                     }
                 }
+            }
+            if (imu_closed && owner && owner->on_imu_closed) {
+                owner->on_imu_closed(device_id);
             }
             if (owner && owner->on_stream_closed) {
                 owner->on_stream_closed(device_id, *ev.stream_id, ev.reason);
@@ -1886,6 +1895,7 @@ void BleCentralBluez::StopAudioIn(const std::string& id) {
 void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms, bool hold) {
     std::uint16_t previous_stream_id = 0;
     std::uint16_t renew_stream_id = 0;
+    std::uint64_t request_gen = 0;
     {
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->proto_states.find(device_id);
@@ -1908,6 +1918,7 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
             }
             previous_stream_id = it->second.imu_stream_id;
             it->second.imu_stream_id = 0;
+            request_gen = ++it->second.imu_request_gen;
             it->second.imu_in_flight = true;
             it->second.imu_include_gyro = include_gyro;
             it->second.imu_hold = hold;
@@ -1919,18 +1930,20 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
         return;
     }
     const std::string axes = include_gyro ? "6axis" : "3axis";
-    auto start_new = [this, device_id, axes, rate_hz, lease_ms, hold] {
+    auto start_new = [this, device_id, axes, rate_hz, lease_ms, hold, request_gen] {
         impl_->SendRpc(device_id, [axes, rate_hz, lease_ms, hold](std::uint32_t rpc_id) {
             return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms, hold);
-        }, [this, device_id](std::optional<ControlRpcResponse> resp) {
+        }, [this, device_id, request_gen](std::optional<ControlRpcResponse> resp) {
             if (!impl_->alive) return;
             std::uint16_t stale_id = 0;
             {
                 std::lock_guard lock(impl_->mutex);
                 auto it = impl_->proto_states.find(device_id);
                 if (it == impl_->proto_states.end()) return;
-                const bool wanted = it->second.imu_in_flight;
-                it->second.imu_in_flight = false;
+                const bool wanted = it->second.imu_in_flight && it->second.imu_request_gen == request_gen;
+                if (wanted) {
+                    it->second.imu_in_flight = false;
+                }
                 if (!resp || resp->is_error || !resp->stream_id) {
                     LogBle("stream.start(imu) failed for " + device_id);
                     return;
@@ -1980,6 +1993,7 @@ void BleCentralBluez::StopImu(const std::string& device_id) {
         if (it == impl_->proto_states.end() || !it->second.initialized) return;
         stream_id = it->second.imu_stream_id;
         it->second.imu_stream_id = 0;
+        ++it->second.imu_request_gen;
         it->second.imu_in_flight = false;
         it->second.imu_include_gyro = false;
         it->second.imu_hold = false;
