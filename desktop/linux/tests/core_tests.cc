@@ -92,7 +92,8 @@ public:
             info.protocol_versions = {2};
             info.hardware = std::move(hardware);
             info.firmware_version = "0.5.0";
-            info.buttons = {"primary", "secondary"};
+            info.buttons = {"primary"};
+            if (info.hardware != "magiclick_2p5") info.buttons.push_back("secondary");
             info.has_audio_in = true;
             info.has_display = true;
             if (with_imu) {
