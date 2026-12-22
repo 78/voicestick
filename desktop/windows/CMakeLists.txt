@@ -138,3 +138,4 @@ target_link_libraries(voicestick_windows_tests PRIVATE voicestick_core Opus::opu
 
 enable_testing()
 add_test(NAME voicestick_windows_tests COMMAND voicestick_windows_tests)
+set_tests_properties(voicestick_windows_tests PROPERTIES TIMEOUT 90)

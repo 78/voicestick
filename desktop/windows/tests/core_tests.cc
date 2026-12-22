@@ -19,7 +19,11 @@
 #include <opus.h>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 #include <functional>
 #include <future>
 #include <map>
@@ -1973,6 +1977,18 @@ void TestGamesWebSocket() {
 
 int main() {
     _set_error_mode(_OUT_TO_STDERR);
+#if defined(_MSC_VER) && defined(_DEBUG)
+    // Report debug runtime failures to CTest instead of waiting for a dialog on CI.
+    _CrtSetReportHook([](int kind, char* message, int*) -> int {
+        if (kind == _CRT_ASSERT || kind == _CRT_ERROR) {
+            std::fprintf(stderr, "%s\n", message);
+            std::fflush(stderr);
+            std::abort();
+        }
+        return 0;
+    });
+#endif
+    std::fprintf(stderr, "Running protocol and configuration tests\n");
     TestDeviceIds();
     TestBatteryAndControlEventsV2();
     TestHapticControl();
@@ -1985,6 +2001,7 @@ int main() {
     TestFirmwareManifestParsingAndVersionCompare();
     TestFirmwareWindowsAppVersionRequirement();
     TestFirmwareAvailabilityForDeviceMenuAndReminders();
+    std::fprintf(stderr, "Running connection and gesture tests\n");
     TestCoordinatorRequiresInputProtocolOnEachConnection();
     TestCoordinatorCancelsShortPrimaryPress();
     TestCoordinatorPrimaryDuringFinalizingRefreshesThinking();
@@ -1999,6 +2016,7 @@ int main() {
     TestCoordinatorPreservesRecordingAcrossDeviceDisconnect();
     TestRapidTapControlQueue();
     TestLostAudioReplies();
+    std::fprintf(stderr, "Running confirmation and subtitle tests\n");
     TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation();
     TestCoordinatorCloudOutputWithManualAndImmediateConfirmation();
     TestCoordinatorOtherDeviceDuringRecordingGetsReady();
@@ -2010,6 +2028,7 @@ int main() {
     TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError();
     TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError();
     try {
+        std::fprintf(stderr, "Running game WebSocket test\n");
         TestGamesWebSocket();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
