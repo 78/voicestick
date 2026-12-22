@@ -969,7 +969,9 @@ void VoiceStickCoordinator::HandleImuFrame(const ImuStreamFrame& frame, const st
         }
         return;
     }
-    if (pending_paste_state_.kind != PendingPasteKind::kPaused || shake_device_id_ != device_id) return;
+    if (pending_paste_state_.kind != PendingPasteKind::kPaused ||
+        pending_paste_state_.editing_started ||
+        shake_device_id_ != device_id) return;
     const auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || it->second.accel_lsb_per_g == 0) return;
     if (shake_detector_.Sample(frame.ax, frame.ay, frame.az, it->second.accel_lsb_per_g,
@@ -994,6 +996,7 @@ void VoiceStickCoordinator::HandleStreamClosed(const std::string& device_id,
 }
 
 void VoiceStickCoordinator::StartShakeConfirmation(const std::string& device_id) {
+    if (pending_paste_state_.editing_started) return;
     if (motion_bridge_ && motion_bridge_->OwnsDevice(device_id)) return;
     const auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || it->second.accel_lsb_per_g == 0) return;
@@ -1570,6 +1573,7 @@ void VoiceStickCoordinator::FinishWithAsrError(const std::string& message, const
     active_session_id_.reset();
     debug_audio_recorder_.Discard();
     if (!partial_text.empty()) {
+        RememberInput(partial_text);
         ui_->SetStatus("Awaiting confirmation");
         EnterPausedConfirmation(partial_text, "asr_error_with_partial");
         return;
@@ -1581,6 +1585,12 @@ void VoiceStickCoordinator::RecoverFromAsrError(bool hide_overlay) {
     if (!is_showing_asr_error_) return;
     is_showing_asr_error_ = false;
     EnterReady("error_recovered", hide_overlay);
+}
+
+void VoiceStickCoordinator::BeginEditingConfirmation() {
+    if (pending_paste_state_.kind != PendingPasteKind::kPaused || pending_paste_state_.editing_started) return;
+    pending_paste_state_.editing_started = true;
+    StopShakeConfirmation();
 }
 
 void VoiceStickCoordinator::ConfirmPendingPaste() {
@@ -1605,6 +1615,12 @@ void VoiceStickCoordinator::ConfirmPendingPaste() {
 
 void VoiceStickCoordinator::DismissPendingConfirmation() {
     if (pending_paste_state_.IsIdle()) return;
+    if (pending_paste_state_.kind == PendingPasteKind::kPaused) {
+        if (const auto edited = ui_->EditedConfirmationText();
+            edited && edited->find_first_not_of(" \t\r\n") != std::string::npos) {
+            RememberInput(*edited);
+        }
+    }
     StopShakeConfirmation();
     pending_paste_state_ = {};
     FinishRecognitionCycle();

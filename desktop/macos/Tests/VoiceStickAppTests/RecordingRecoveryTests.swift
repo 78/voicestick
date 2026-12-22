@@ -166,6 +166,57 @@ final class RecordingRecoveryTests: XCTestCase {
         XCTAssertEqual(asr.finalChunkCount, 0)
     }
 
+    func testDismissingEditedConfirmationPreservesEditedDraftForRestore() throws {
+        ConfirmationMode.preferred = .manual
+        let asr = RecordingASR()
+        let coordinator = makeCoordinator(asr: asr)
+        sendRecording(to: coordinator)
+        sendFrame(to: coordinator, seq: 3, at: 1_700, flags: BleProtocol.audioFlagEnd)
+        asr.onFinal?(ASRFinalResult(text: "Original text"))
+
+        let editor = try XCTUnwrap(findEditableDraft(matching: "Original text"))
+        editor.string = "Carefully edited text"
+        editor.didChangeText()
+
+        let cancelButton = try XCTUnwrap(findButton(titled: "Cancel"))
+        cancelButton.performClick(nil)
+
+        XCTAssertTrue(coordinator.restoreLastInputConfirmation())
+        XCTAssertTrue(hasEditableDraft("Carefully edited text"))
+    }
+
+    private func findButton(titled title: String) -> NSButton? {
+        func find(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title.hasPrefix(title) {
+                return button
+            }
+            for subview in view.subviews {
+                if let found = find(in: subview) { return found }
+            }
+            return nil
+        }
+        for window in NSApp.windows where window.isVisible && !existingWindows.contains(window) {
+            if let found = window.contentView.flatMap(find) { return found }
+        }
+        return nil
+    }
+
+    private func findEditableDraft(matching text: String) -> NSTextView? {
+        func find(in view: NSView) -> NSTextView? {
+            if let editor = view as? NSTextView, editor.isEditable, editor.string == text {
+                return editor
+            }
+            for subview in view.subviews {
+                if let found = find(in: subview) { return found }
+            }
+            return nil
+        }
+        for window in NSApp.windows where window.isVisible && !existingWindows.contains(window) {
+            if let found = window.contentView.flatMap(find) { return found }
+        }
+        return nil
+    }
+
     private func makeCoordinator(target: OutputTarget = .focusedApp, asr: RecordingASR) -> VoiceStickCoordinator {
         var config = AppConfig.defaults
         config.pairedDeviceIDs = ["AAAA"]

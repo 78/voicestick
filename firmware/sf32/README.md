@@ -9,7 +9,7 @@ A0 and A1 share an SF32LB52 image. Use the onboard USB-C port for application up
 - On an unpaired board, startup opens the pairing window. On a paired board, press the main button while disconnected, or hold the right cancel button for three seconds while running. The blue light stops when pairing succeeds or the 60-second window expires.
 - As on C3, the main button wakes the board or opens pairing while disconnected. With the desktop app connected, hold to record and release to stop. Audio passes through a 32 KiB on-chip SRAM ring buffer to the Opus encoder and is sent over Bluetooth.
 - On battery, the USB controller shuts down and the main core enters DeepSleep between events. The low-power core maintains the Bluetooth connection. Recording keeps the main core active. Reconnecting a USB data cable restores CDC and keeps the application available for flashing.
-- After the app subscribes, both boards request a 45-60 ms connection interval. macOS rejects requests whose minimum equals the maximum. The SF32LB52 A3 first-packet scheduling fix allows peripheral latency 30. Both use latency 1 without the fix. Read the negotiated values with `LNK?`. Buttons, USB changes and Bluetooth requests wake the main loop. Idle operation has no 500 ms poll. At normal voltage, battery sampling runs every 60 seconds. After each sample the GPADC is held in reset with its clock off; otherwise a conversion can leave about 1 mA flowing in DeepSleep. VOUT2 supplies the microphone, optional IMU and charger status pull-ups. It turns off when unplugged and idle. Starting an IMU stream restores its supply and configuration as needed.
+- After the app subscribes, both boards request a 45-60 ms connection interval. macOS rejects requests whose minimum equals the maximum. The SF32LB52 A3 first-packet scheduling fix allows peripheral latency 30. Both use latency 1 without the fix. Read the negotiated values with `LNK?`. Buttons, USB changes and Bluetooth requests wake the main loop. Idle operation has no 500 ms poll. At normal voltage, battery sampling runs every 60 seconds. After each sample the GPADC is held in reset with its clock off; otherwise a conversion can leave about 1 mA flowing in DeepSleep. On earlier boards VOUT2 supplies the microphone, optional IMU and charger status pull-ups. It turns off when unplugged and idle. Starting an IMU stream restores its supply and configuration as needed.
 - A0 and A1 use a BQ25185 charger. Both the application and the USB loader drive PA11 low to enable charging at startup. Charging stays enabled after DeepSleep. On USB, the application reads charger status on PA39/PA40.
 - At startup, a paired board advertises for reconnection every 100 ms for up to 60 seconds. If the host is absent, or the link later disconnects, the interval is about 1.8 seconds. Pressing the main button opens a 60-second pairing window with a 100 ms advertising interval. When the window closes, paired boards resume slow advertising and unpaired boards stop advertising.
 - After three consecutive battery samples below 3.5 V, the application stops streaming, disconnects Bluetooth and stops advertising. The main core continues using DeepSleep.
@@ -34,7 +34,21 @@ Low battery has no LED indication. The app reports the battery level.
 
 Updating the app via USB-C leaves the loader unchanged. Install a loader with LED support once over UART for USB DFU transfer indications. See the [BLE protocol](../../docs/protocol.md) and [board schematics](https://github.com/78/voicestick-sf32).
 
-## Flash layout
+## Shared 8 MiB firmware for A2.2, A2.5 and A3 R11
+
+The default image samples PA33 three times at 50 µs intervals with a weak pull-up, then parks the pin in analog mode. R11 pulls PA33 low through R26 (1 kΩ). PA37 and PA38 remain free. Three low readings select A3. A2.2 and A2.5 leave it open and follow legacy detection. The boot log identifies A3 while USB and factory protocols retain the A1 family code. Only use an explicit `--imu-rail` override for A3 prototypes without R26 (including the older PA38 strap).
+
+A3 sets two buttons and active-low USB before probing the BMI270. Failed initialization retries after 100, 500 and 2000 ms, then once per PTT release. Run `python3 firmware/sf32/tools/test_a3_probe.py` for the host regression.
+
+Source SiFli SDK v2.5.2 and run `python3 firmware/sf32/tools/build_a3.py` from the repository root. The default P25Q64SH profile has two 3 MiB slots at `0x12100000` and `0x12400000`. Use the images and tools from the same `build_a3_8mb/run-*/` tree. See `A3-8MB.json` for the checksums. Select `--size 2` or `--size 4` explicitly for earlier smaller parts.
+
+A3 detection enables the VOUT2 LED and rear BMI270 mapping (Y, X, −Z). R11 powers the BMI270 and I²C pull-ups from VOUT1 with the NOR. Switching VOUT2 leaves the sensor alone. Each start checks INTERNAL_STATUS before reusing the configuration. Verify the first-frame log shows reload=0 after battery idle. Use `--imu-rail vout2` for R10F and other switched boards (the default for 2/4 MiB). PA40 reads only STAT2, so some charger faults are ambiguous. A2 and A3 share the 8 MiB layout but use different hardware policies. Verify six orientations, first gesture latency, USB insertion, updates and rollback on hardware.
+
+R11 keeps VOUT1 enabled during normal DeepSleep. PA44 uses an internal pull-up and both GPIO edges to detect USB insertion and removal. R22 is unpopulated. Firmware polls PA40 only with USB present. R8 connects to VOUT2. SW5 disconnects the MCU supply. USB wake from shutdown is not implemented.
+
+A3 uses only the AW86224AFCR. PA06 is an INTN input with a pull-up. PA24 and PA25 use analog mode to avoid toggling near the 32 kHz crystal. A failed probe skips the current vibration and retries on the next request. Run `python3 firmware/sf32/tools/test_a3_haptic.py` to exercise the A3 and legacy paths.
+
+## Flash layout (default 8 MiB)
 
 The product uses an 8 MiB NOR window from `0x12000000` through `0x127FFFFF`. The upper 8 MiB of a 16 MiB module are unused. The application, USB loader and current bootloader builds run without PSRAM.
 

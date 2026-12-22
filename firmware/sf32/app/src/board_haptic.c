@@ -8,6 +8,9 @@
 #include "board_power.h"
 #include "board_sensor.h"
 
+/* A3 U8 A1 is INTN. B2 (RSTN) is tied to MOTOR_VM, not to PA06. */
+#define HAPTIC_PIN_INTN   6
+
 /* A2.1 Haptic Pins:
  * - Legacy DRV8837 H-bridge: PA06 = nSLEEP, PA24 = IN1, PA25 = IN2
  * - Upgraded AW86224AFCR closed-loop LRA driver: I2C2 (PA41/PA42, addr 0x58) + PA24 = TRIG/INTN
@@ -165,7 +168,8 @@ static bool aw86224_probe_and_init(void)
         }
     }
 
-    rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_LOW);
+    if (!board_is_a3())
+        rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_LOW);
     rt_kprintf("VoiceStick AW86224 haptic ready (chipid=0x%02x, f0=%u Hz)\n",
                chipid, aw_calibrated_f0_hz);
     return true;
@@ -378,20 +382,21 @@ static void haptic_execute(uint16_t freq_hz, uint16_t duty_pct, uint16_t duratio
 
     if (drv_kind == HAPTIC_DRV_UNKNOWN)
     {
-        /* Drive PA06 (DRV8837 nSLEEP / AW86224 RSTN) HIGH and wait >=3 ms (AW86224 Fig. 12 t_START)
-         * before probing AW86224AFCR on I2C2 (0x58). If absent, drv8837_execute() manages PA06 and
-         * pulls it LOW on exit; if AW86224 is present, keeping RSTN HIGH retains F0 calibration
-         * in ~3 uA standby for <0.5 ms instant hits. */
-        rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_HIGH);
+        if (!board_is_a3())
+            rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_HIGH);
         rt_thread_mdelay(4);
-        drv_kind = aw86224_probe_and_init() ? HAPTIC_DRV_AW86224 : HAPTIC_DRV_DRV8837;
+        if (aw86224_probe_and_init())
+            drv_kind = HAPTIC_DRV_AW86224;
+        else if (!board_is_a3())
+            drv_kind = HAPTIC_DRV_DRV8837;
+        /* On A3 a failed probe skips this hit. Retry on the next request. */
     }
 
     if (drv_kind == HAPTIC_DRV_AW86224)
     {
         aw86224_execute(freq_hz, duty_pct, duration_ms, generation);
     }
-    else
+    else if (!board_is_a3())
     {
         drv8837_execute(freq_hz, duty_pct, duration_ms, brake_half_cycles, generation);
     }
@@ -423,14 +428,25 @@ static void haptic_worker(void *arg)
 
 void board_haptic_init(void)
 {
-    HAL_PIN_Set(PAD_PA06, GPIO_A6, PIN_NOPULL, 1);
-    HAL_PIN_Set(PAD_PA24, GPIO_A24, PIN_NOPULL, 1);
-    HAL_PIN_Set(PAD_PA25, GPIO_A25, PIN_NOPULL, 1);
-    rt_pin_mode(HAPTIC_PIN_NSLEEP, PIN_MODE_OUTPUT);
-    rt_pin_mode(HAPTIC_PIN_IN1, PIN_MODE_OUTPUT);
-    rt_pin_mode(HAPTIC_PIN_IN2, PIN_MODE_OUTPUT);
-    rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_LOW);
-    haptic_coast();
+    if (board_is_a3())
+    {
+        /* Disconnect the unused SPI/legacy motor pads alongside XTAL32_OUT. */
+        HAL_PIN_Set_Analog(PAD_PA24, 1);
+        HAL_PIN_Set_Analog(PAD_PA25, 1);
+        HAL_PIN_Set(PAD_PA06, GPIO_A6, PIN_PULLUP, 1);
+        rt_pin_mode(HAPTIC_PIN_INTN, PIN_MODE_INPUT_PULLUP);
+    }
+    else
+    {
+        HAL_PIN_Set(PAD_PA06, GPIO_A6, PIN_NOPULL, 1);
+        HAL_PIN_Set(PAD_PA24, GPIO_A24, PIN_NOPULL, 1);
+        HAL_PIN_Set(PAD_PA25, GPIO_A25, PIN_NOPULL, 1);
+        rt_pin_mode(HAPTIC_PIN_NSLEEP, PIN_MODE_OUTPUT);
+        rt_pin_mode(HAPTIC_PIN_IN1, PIN_MODE_OUTPUT);
+        rt_pin_mode(HAPTIC_PIN_IN2, PIN_MODE_OUTPUT);
+        rt_pin_write(HAPTIC_PIN_NSLEEP, PIN_LOW);
+        haptic_coast();
+    }
 
     if (!worker_started)
     {

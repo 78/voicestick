@@ -200,6 +200,7 @@ public:
     void RemovePairedDevice(const std::string& device_id);
     void CancelPendingConnect(const std::string& device_id);
     bool RestoreLastInputConfirmation();
+    void BeginEditingConfirmation();
     void ConfirmPendingPaste();
     void DismissPendingConfirmation();
     void CheckFirmwareUpdates();
@@ -237,6 +238,7 @@ private:
         std::string text;
         std::string confirmation_id;
         bool use_current_field = false;
+        bool editing_started = false;
 
         bool IsIdle() const { return kind == PendingPasteKind::kIdle; }
     };

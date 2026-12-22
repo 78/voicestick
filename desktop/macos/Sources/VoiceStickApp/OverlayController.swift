@@ -33,6 +33,8 @@ final class OverlayController {
     )
     private var bodyHeight: NSLayoutConstraint?
     private var phase = Phase.preview
+    private var hasStartedEditingConfirmation = false
+    private var onBeginEditingConfirmation: (() -> Void)?
     private var textCenterYConstraint: NSLayoutConstraint?
     private var hideWorkItem: DispatchWorkItem?
     private var largestVisibleHeight: CGFloat?
@@ -140,11 +142,17 @@ final class OverlayController {
         draftEditor.textContainer?.widthTracksTextView = true
         draftEditor.textContainer?.lineFragmentPadding = 0
         draftEditor.setAccessibilityLabel("Recognized text")
+        draftEditor.onBeginEditing = { [weak self] in
+            self?.handleConfirmationEditingStarted()
+        }
         draftEditor.onChange = { [weak self] text in
             self?.confirmationActions.updateDraft(text)
         }
         draftScroll.documentView = draftEditor
         window.initialFirstResponder = draftEditor
+        window.onBecomeKey = { [weak self] in
+            self?.handleConfirmationEditingStarted()
+        }
 
         indicator.translatesAutoresizingMaskIntoConstraints = false
         centeredWave.translatesAutoresizingMaskIntoConstraints = false
@@ -284,7 +292,8 @@ final class OverlayController {
         text: String,
         shortcuts: ConfirmationShortcuts,
         onSend: @escaping (Bool) -> Void,
-        onCancel: @escaping () -> Void
+        onCancel: @escaping () -> Void,
+        onBeginEditing: (() -> Void)? = nil
     ) {
         hideWorkItem?.cancel()
         hideWorkItem = nil
@@ -307,7 +316,12 @@ final class OverlayController {
             centeredWave.animator().alphaValue = 0
         }
         phase = .confirmation
+        hasStartedEditingConfirmation = false
+        onBeginEditingConfirmation = onBeginEditing
         window.hasTakenKeyboardFocus = window.isKeyWindow
+        if window.firstResponder === draftEditor {
+            window.makeFirstResponder(nil)
+        }
         let actions = confirmationActions
         if actions.superview == nil {
             actions.translatesAutoresizingMaskIntoConstraints = false
@@ -335,6 +349,12 @@ final class OverlayController {
 
     var confirmationDraft: String { draftEditor.string }
     var confirmationTookKeyboardFocus: Bool { window.hasTakenKeyboardFocus }
+
+    private func handleConfirmationEditingStarted() {
+        guard phase == .confirmation, !hasStartedEditingConfirmation else { return }
+        hasStartedEditingConfirmation = true
+        onBeginEditingConfirmation?()
+    }
 
     func updateConfirmationShortcuts(_ shortcuts: ConfirmationShortcuts) {
         guard phase == .confirmation else { return }
@@ -615,6 +635,11 @@ final class OverlayController {
 
     private func resetConfirmation() {
         window.ignoresMouseEvents = true
+        hasStartedEditingConfirmation = false
+        onBeginEditingConfirmation = nil
+        if window.firstResponder === draftEditor {
+            window.makeFirstResponder(nil)
+        }
         if phase == .confirmation {
             confirmationActions.isHidden = true
             confirmationActions.onSend = nil
@@ -726,22 +751,41 @@ final class OverlayController {
 
 private final class EditableOverlayPanel: NSPanel {
     var hasTakenKeyboardFocus = false
+    var onBecomeKey: (() -> Void)?
 
     override var canBecomeKey: Bool { !ignoresMouseEvents }
 
     override func becomeKey() {
         hasTakenKeyboardFocus = true
         super.becomeKey()
+        onBecomeKey?()
     }
 }
 
 private final class OverlayTextView: NSTextView {
+    var onBeginEditing: (() -> Void)?
     var onChange: ((String) -> Void)?
 
     override var needsPanelToBecomeKey: Bool { isEditable }
 
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became && isEditable && window?.isKeyWindow == true {
+            onBeginEditing?()
+        }
+        return became
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        if isEditable {
+            onBeginEditing?()
+        }
+    }
+
     override func didChangeText() {
         super.didChangeText()
+        onBeginEditing?()
         onChange?(string)
     }
 }

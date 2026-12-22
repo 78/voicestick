@@ -24,6 +24,19 @@ std::string WebsocketHttpUrl(std::string url) {
     return url;
 }
 
+bool IsRetryableHandshakeStatus(guint status) {
+    return status == 502 || status == 503 || status == 504;
+}
+
+std::string FormatHandshakeError(const GError* error, SoupMessage* message, const char* fallback) {
+    std::string text = (error && error->message) ? error->message : fallback;
+    const guint status = message ? soup_message_get_status(message) : 0;
+    if (status >= 100 && status != 101) {
+        text += " (HTTP " + std::to_string(status) + ")";
+    }
+    return text;
+}
+
 } // namespace
 
 AsrClientLinux::AsrClientLinux(AppConfig config) : config_(std::move(config)) {}
@@ -129,35 +142,18 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
     auto* loop = g_main_loop_new(context, FALSE);
 
     const auto url = WebsocketHttpUrl(config_.ActiveWebsocketUrl());
-    SoupSession* session = soup_session_new_with_options("timeout", 15, "user-agent", "VoiceStick/Linux", nullptr);
-    SoupMessage* message = soup_message_new(SOUP_METHOD_GET, url.c_str());
-    if (!message) {
-        Fail("Invalid ASR URL", generation);
-        g_object_unref(session);
-        g_main_loop_unref(loop);
-        g_main_context_pop_thread_default(context);
-        g_main_context_unref(context);
-        return;
-    }
-    auto* headers = soup_message_get_request_headers(message);
-    soup_message_headers_replace(headers, "X-Api-Key", config_.ActiveApiKey().c_str());
-    soup_message_headers_replace(headers, "X-Api-Resource-Id", config_.resource_id.c_str());
-    soup_message_headers_replace(headers, "X-Api-Request-Id", GenerateSessionId().c_str());
-    soup_message_headers_replace(headers, "X-Api-Sequence", "-1");
-    if (config_.asr_provider == AsrProvider::kVoiceStickCloud) {
-        soup_message_headers_replace(headers, "X-VoiceStick-Text", "1");
-        if (!config_.paired_device_ids.empty()) {
-            soup_message_headers_replace(headers, "X-Device-Id", config_.paired_device_ids.front().c_str());
-        }
-    }
 
     struct LoopState {
         AsrClientLinux* self;
         GMainLoop* loop;
         std::uint64_t generation;
+        std::string url;
         GCancellable* connect_request;
+        SoupSession* session = nullptr;
+        SoupMessage* message = nullptr;
         SoupWebsocketConnection* socket = nullptr;
-        bool connecting = true;
+        bool connecting = false;
+        bool retried_handshake = false;
         bool started = false;
         bool finishing = false;
         bool cloud_supports_text = false;
@@ -240,13 +236,36 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
             }
             g_main_loop_quit(loop);
         }
-    } state{this, loop, generation, g_cancellable_new()};
 
-    state.SetTimeout(kSessionStartTimeoutSeconds, "VoiceStick Cloud did not start speech recognition in time.");
+        bool StartConnect() {
+            g_clear_object(&message);
+            g_clear_object(&session);
+            session = soup_session_new_with_options("timeout", 15, "user-agent", "VoiceStick/Linux", nullptr);
+            message = soup_message_new(SOUP_METHOD_GET, url.c_str());
+            if (!message) {
+                g_clear_object(&session);
+                self->Fail("Invalid ASR URL", generation);
+                return false;
+            }
+            auto* headers = soup_message_get_request_headers(message);
+            soup_message_headers_replace(headers, "X-Api-Key", self->config_.ActiveApiKey().c_str());
+            soup_message_headers_replace(headers, "X-Api-Resource-Id", self->config_.resource_id.c_str());
+            soup_message_headers_replace(headers, "X-Api-Request-Id", AsrClientLinux::GenerateSessionId().c_str());
+            soup_message_headers_replace(headers, "X-Api-Sequence", "-1");
+            if (self->config_.asr_provider == AsrProvider::kVoiceStickCloud) {
+                soup_message_headers_replace(headers, "X-VoiceStick-Text", "1");
+                if (!self->config_.paired_device_ids.empty()) {
+                    soup_message_headers_replace(headers, "X-Device-Id", self->config_.paired_device_ids.front().c_str());
+                }
+            }
+            connecting = true;
+            soup_session_websocket_connect_async(
+                session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, connect_request,
+                &LoopState::OnConnectFinished, this);
+            return true;
+        }
 
-    soup_session_websocket_connect_async(
-        session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, state.connect_request,
-        [](GObject* source, GAsyncResult* result, gpointer data) {
+        static void OnConnectFinished(GObject* source, GAsyncResult* result, gpointer data) {
             auto* state = static_cast<LoopState*>(data);
             GError* error = nullptr;
             state->socket = soup_session_websocket_connect_finish(SOUP_SESSION(source), result, &error);
@@ -257,7 +276,16 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
                 return;
             }
             if (!state->socket) {
-                state->self->Fail(error && error->message ? error->message : "ASR WebSocket failed",
+                const guint status = state->message ? soup_message_get_status(state->message) : 0;
+                if (!state->retried_handshake && IsRetryableHandshakeStatus(status)) {
+                    if (error) g_error_free(error);
+                    state->retried_handshake = true;
+                    if (!state->StartConnect()) {
+                        g_main_loop_quit(state->loop);
+                    }
+                    return;
+                }
+                state->self->Fail(FormatHandshakeError(error, state->message, "ASR WebSocket failed"),
                                   state->generation);
                 if (error) g_error_free(error);
                 g_main_loop_quit(state->loop);
@@ -460,8 +488,18 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
             auto start = AsrProtocol::MakeStartConnectionFrame(state->self->config_,
                                                                state->self->session_options_);
             soup_websocket_connection_send_binary(state->socket, start.data(), start.size());
-        },
-        &state);
+        }
+    } state{this, loop, generation, url, g_cancellable_new()};
+
+    state.SetTimeout(kSessionStartTimeoutSeconds, "VoiceStick Cloud did not start speech recognition in time.");
+    if (!state.StartConnect()) {
+        state.ClearTimeout();
+        g_object_unref(state.connect_request);
+        g_main_loop_unref(loop);
+        g_main_context_pop_thread_default(context);
+        g_main_context_unref(context);
+        return;
+    }
 
     GSource* flush = g_timeout_source_new(20);
     g_source_set_callback(flush, [](gpointer data) -> gboolean {
@@ -504,8 +542,8 @@ void AsrClientLinux::RunLoop(std::uint64_t generation) {
         g_object_unref(state.socket);
     }
     g_object_unref(state.connect_request);
-    g_object_unref(message);
-    g_object_unref(session);
+    g_clear_object(&state.message);
+    g_clear_object(&state.session);
     {
         std::lock_guard lock(mutex_);
         session_active_ = false;

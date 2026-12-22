@@ -33,7 +33,8 @@ public:
         const std::string& text,
         const ConfirmationShortcuts& shortcuts,
         std::function<void(std::uint64_t, std::string, bool)> on_send,
-        std::function<void(std::uint64_t)> on_cancel);
+        std::function<void(std::uint64_t)> on_cancel,
+        std::function<void(std::uint64_t)> on_begin_editing = {});
     void UpdateConfirmationShortcuts(const ConfirmationShortcuts& shortcuts);
     void ShowConfirmationSendFailure();
     std::optional<std::string> CurrentConfirmationDraft() const;

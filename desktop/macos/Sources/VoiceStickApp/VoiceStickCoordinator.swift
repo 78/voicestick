@@ -227,10 +227,12 @@ final class VoiceStickCoordinator {
             if case .paused(_, _, _, let deviceID) = oldValue {
                 statusController.hideOverlay(deviceID: deviceID)
                 isSendingConfirmation = false
+                isConfirmationEditing = false
             }
         }
     }
     private var isSendingConfirmation = false
+    private var isConfirmationEditing = false
     private var countdownPasteTarget: InputInjector.PasteTarget?
     private var lastRecoverableText: String?
     private var lastRecoverablePeripheralID: UUID?
@@ -794,7 +796,8 @@ final class VoiceStickCoordinator {
 
     private func startShakeConfirmation(for peripheralID: UUID) {
         stopShakeConfirmation()
-        guard ble.deviceInfo(for: peripheralID)?.streams?.imu?.hasAccel == true else { return }
+        guard !isConfirmationEditing,
+              ble.deviceInfo(for: peripheralID)?.streams?.imu?.hasAccel == true else { return }
         shakePeripheralID = peripheralID
         shakeDetector.reset()
         shakeReadyAt = ProcessInfo.processInfo.systemUptime + 0.15
@@ -832,6 +835,7 @@ final class VoiceStickCoordinator {
         if shakePeripheralID == peripheralID,
            case .paused = pendingPasteState,
            !isSendingConfirmation,
+           !isConfirmationEditing,
            frame.samples.count >= 3,
            ProcessInfo.processInfo.systemUptime >= shakeReadyAt,
            let accelScale = ble.deviceInfo(for: peripheralID)?.streams?.imu?.accelLsbPerG {
@@ -1905,6 +1909,8 @@ final class VoiceStickCoordinator {
         let target = useCurrentField ? nil : (countdownPasteTarget ?? inputInjector.capturePasteTarget())
         mainInputState = .pausedConfirmation(peripheralID: peripheralID)
         let deviceID = activeDeviceID
+        isConfirmationEditing = false
+        let id = UUID()
         statusController.setStatus("Awaiting confirmation")
         let overlay = statusController.showConfirmation(
             text,
@@ -1915,9 +1921,11 @@ final class VoiceStickCoordinator {
             },
             onCancel: { [weak self] in
                 self?.dismissPendingConfirmation()
+            },
+            onBeginEditing: { [weak self] in
+                self?.handleConfirmationEditingStarted(confirmationID: id)
             }
         )
-        let id = UUID()
         pendingPasteState = .paused(id: id, target: target, overlay: overlay, deviceID: deviceID)
         if useCurrentField { overlay.showPasteHere() }
         if let peripheralID {
@@ -1927,12 +1935,26 @@ final class VoiceStickCoordinator {
         }
     }
 
+    private func handleConfirmationEditingStarted(confirmationID: UUID) {
+        guard case .paused(let pendingID, _, _, _) = pendingPasteState,
+              pendingID == confirmationID,
+              !isConfirmationEditing
+        else { return }
+        isConfirmationEditing = true
+        stopShakeConfirmation()
+        refreshConfirmationShortcuts()
+    }
+
     private func confirmationShortcuts(for peripheralID: UUID?) -> ConfirmationShortcuts {
         guard let peripheralID, ble.isConnected(peripheralID),
               let deviceID = ble.deviceID(for: peripheralID),
               let info = firmwareInfoByDeviceID[deviceID]
         else { return .none }
-        return ConfirmationShortcuts(hardware: info.hardware, buttons: info.buttons)
+        return ConfirmationShortcuts(
+            hardware: info.hardware,
+            buttons: info.buttons,
+            allowShakeCancel: !isConfirmationEditing
+        )
     }
 
     private func refreshConfirmationShortcuts() {
@@ -2153,6 +2175,7 @@ final class VoiceStickCoordinator {
         debugAudioRecorder.discard()
         if let peripheralID = activePeripheralID, outputProfile(for: activeDeviceID).target == .focusedApp,
            !partialText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rememberInput(partialText)
             enterPausedConfirmation(text: partialText, peripheralID: peripheralID)
             return
         }
@@ -2339,6 +2362,12 @@ final class VoiceStickCoordinator {
 
     private func dismissPendingConfirmation() {
         guard !pendingPasteState.isIdle else { return }
+        if case .paused(_, _, let overlay, _) = pendingPasteState {
+            let draft = overlay.confirmationDraft
+            if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rememberInput(draft)
+            }
+        }
         let peripheralID = activePeripheralID
         stopShakeConfirmation()
         if case .waitingToPaste = pendingPasteState {

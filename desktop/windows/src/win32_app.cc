@@ -993,6 +993,9 @@ bool Win32App::CreateWindowInternal() {
     overlay_->on_cancel_confirmation = [this] {
         if (coordinator_) coordinator_->DismissPendingConfirmation();
     };
+    overlay_->on_begin_editing_confirmation = [this] {
+        if (coordinator_) coordinator_->BeginEditingConfirmation();
+    };
     LogLine("Creating subtitle window object");
     subtitles_ = std::make_unique<SubtitleWindow>(instance_, hwnd_);
     return true;

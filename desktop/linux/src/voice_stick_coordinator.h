@@ -244,6 +244,7 @@ public:
     void RemovePairedDevice(const std::string& device_id);
     void CancelPendingConnect(const std::string& device_id);
     bool RestoreLastInputConfirmation();
+    void BeginEditingConfirmation(std::uint64_t confirmation_id);
     void ConfirmPendingPaste(std::uint64_t confirmation_id,
                              const std::string& edited_text,
                              bool use_current_field = false);
@@ -292,6 +293,7 @@ private:
         PendingPasteKind kind = PendingPasteKind::kIdle;
         std::uint64_t confirmation_id = 0;
         std::string text;
+        bool editing_started = false;
 
         bool IsIdle() const { return kind == PendingPasteKind::kIdle; }
     };
@@ -436,7 +438,8 @@ private:
     void EnterReady(std::string_view reason, bool hide_overlay = true);
     void EnterFinalizing(std::string_view reason);
     void EnterPendingConfirmation(const std::string& text, std::string_view reason);
-    void EnterPausedConfirmation(const std::string& text, std::string_view reason);
+    void EnterPausedConfirmation(const std::string& text, std::string_view reason,
+                                 bool allow_shake_cancel = true);
     void EnterError(const std::string& message, std::string_view reason);
     void RefreshDeviceUiState(const std::string& device_id);
     void MeterAudio(const AudioStreamFrame& frame, const std::string& device_id);

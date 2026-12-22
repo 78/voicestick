@@ -143,6 +143,36 @@ bool board_random_words(uint32_t *words, unsigned count)
     return valid;
 }
 
+static void render_board_led(enum led_scene scene, rt_tick_t now)
+{
+    if (!board_is_a3())
+    {
+        status_led_render(&led, scene, now);
+        return;
+    }
+    static bool holding;
+    if (!led.device)
+        return;
+    /* Keep the supply through dark frames of a blink or breathing effect. */
+    bool active = scene != LED_OFF && scene != LED_READY &&
+                  (scene != LED_HOST || led.host_rgb != 0);
+    if (active && !holding)
+    {
+        board_set_led_power(true);
+        holding = true;
+        rt_thread_mdelay(1);
+        /* A power cycle clears the pixel even if the requested color is unchanged. */
+        led.shown = UINT32_MAX;
+    }
+    status_led_render(&led, scene, now);
+    if (!active && holding && led.shown == 0)
+    {
+        /* The synchronous PWM driver has finished sending black. */
+        board_set_led_power(false);
+        holding = false;
+    }
+}
+
 void board_a0_init(void)
 {
     /* Seed ordinary rand() users before starting application services. */
@@ -176,7 +206,7 @@ void board_a0_init(void)
     if (!led.device)
         rt_kprintf("SF32 rgbled unavailable\n");
     else
-        status_led_render(&led, LED_BOOT, rt_tick_get());
+        render_board_led(LED_BOOT, rt_tick_get());
 }
 
 unsigned board_button_count(void)
@@ -213,6 +243,8 @@ void board_a0_poll(void)
                 buttons_mask |= 1u << i;
             else
                 buttons_mask &= ~(1u << i);
+            if (!pressed && button->pin == 43)
+                board_imu_retry_on_release();
             if (!pressed && !voice_audio_busy() && !voice_rpc_imu_active())
                 voice_ble_wake_window(VOICE_WAKE_BUTTON);
             voice_rpc_buttons(buttons_mask);
@@ -258,7 +290,7 @@ void board_a0_poll(void)
         if (show_connected && (scene == LED_READY || (scene == LED_HOST && !led.host_rgb)))
             scene = LED_CONNECTED;
     }
-    status_led_render(&led, scene, now);
+    render_board_led(scene, now);
 }
 
 static unsigned board_poll_interval(void)
@@ -317,6 +349,9 @@ void board_wait_for_work(void)
     }
     else if (!usb)
         ++fast_waits;
+    int32_t retry = board_imu_retry_ticks();
+    if (retry != RT_WAITING_FOREVER && (timeout == RT_WAITING_FOREVER || retry < timeout))
+        timeout = retry;
     last_wait_ms = timeout == RT_WAITING_FOREVER ? UINT32_MAX :
                    (uint64_t)timeout * 1000 / RT_TICK_PER_SECOND;
     rt_uint32_t received;

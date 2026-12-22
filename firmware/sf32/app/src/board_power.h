@@ -20,3 +20,4 @@ void board_refresh_peripheral_power(void);
 void board_set_mic_power(bool active);
 void board_set_imu_power(bool active);
 void board_set_haptic_power(bool active);
+void board_set_led_power(bool active);

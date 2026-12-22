@@ -742,12 +742,19 @@ final class StatusController {
         deviceID: String?,
         shortcuts: ConfirmationShortcuts,
         onSend: @escaping (Bool) -> Void,
-        onCancel: @escaping () -> Void
+        onCancel: @escaping () -> Void,
+        onBeginEditing: (() -> Void)? = nil
     ) -> OverlayController {
         let overlay = overlay(for: deviceID)
         markOverlayVisible(for: deviceID)
         applyOverlayStyle(for: deviceID, overlay: overlay)
-        overlay.showConfirmation(text: text, shortcuts: shortcuts, onSend: onSend, onCancel: onCancel)
+        overlay.showConfirmation(
+            text: text,
+            shortcuts: shortcuts,
+            onSend: onSend,
+            onCancel: onCancel,
+            onBeginEditing: onBeginEditing
+        )
         return overlay
     }
 

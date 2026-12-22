@@ -61,6 +61,19 @@ std::string BuildAppendAudioJson(const ByteVector& pcm) {
     return out;
 }
 
+bool IsRetryableHandshakeStatus(guint status) {
+    return status == 502 || status == 503 || status == 504;
+}
+
+std::string FormatHandshakeError(const GError* error, SoupMessage* message, const char* fallback) {
+    std::string text = (error && error->message) ? error->message : fallback;
+    const guint status = message ? soup_message_get_status(message) : 0;
+    if (status >= 100 && status != 101) {
+        text += " (HTTP " + std::to_string(status) + ")";
+    }
+    return text;
+}
+
 } // namespace
 
 OpenAIRealtimeAsrClientLinux::OpenAIRealtimeAsrClientLinux(AppConfig config)
@@ -171,59 +184,53 @@ void OpenAIRealtimeAsrClientLinux::RunLoop(std::uint64_t generation, std::vector
         return;
     }
 
-    SoupSession* session = soup_session_new_with_options("timeout", 15, "user-agent", "VoiceStick/Linux", nullptr);
-    SoupMessage* message = soup_message_new(SOUP_METHOD_GET, kEndpointHttpUrl);
-    if (!message) {
-        Fail("Invalid OpenAI Realtime URL", generation);
-        g_object_unref(session);
-        g_main_loop_unref(loop);
-        g_main_context_pop_thread_default(context);
-        g_main_context_unref(context);
-        return;
-    }
-    auto* headers = soup_message_get_request_headers(message);
-    const std::string auth = "Bearer " + api_key_;
-    soup_message_headers_replace(headers, "Authorization", auth.c_str());
-
     struct LoopState {
         OpenAIRealtimeAsrClientLinux* self;
         GMainLoop* loop;
         OpusPcmDecoder* decoder;
         std::uint64_t generation;
         std::vector<std::string> keywords;
+        GCancellable* connect_request;
+        SoupSession* session = nullptr;
+        SoupMessage* message = nullptr;
         SoupWebsocketConnection* socket = nullptr;
+        bool connecting = false;
+        bool retried_handshake = false;
         bool session_configured = false;
         bool finish_requested = false;
         bool committed = false;
         std::size_t pcm_bytes = 0;
         std::vector<ByteVector> queued_pcm;
         std::string item_id;
-        guint timeout_source = 0;
+        GSource* timeout_source = nullptr;
+        const char* timeout_message = nullptr;
+
+        void Stop() {
+            if (connecting) {
+                g_cancellable_cancel(connect_request);
+            } else {
+                g_main_loop_quit(loop);
+            }
+        }
 
         void SetTimeout(guint seconds, const char* msg) {
-            if (timeout_source) {
-                g_source_remove(timeout_source);
-                timeout_source = 0;
-            }
-            struct TimeoutCtx {
-                LoopState* state;
-                std::string message;
-            };
-            auto* ctx = new TimeoutCtx{this, msg};
-            timeout_source = g_timeout_add_seconds(seconds, [](gpointer data) -> gboolean {
-                auto* ctx = static_cast<TimeoutCtx*>(data);
-                ctx->state->timeout_source = 0;
-                ctx->state->self->Fail(ctx->message, ctx->state->generation);
-                g_main_loop_quit(ctx->state->loop);
-                delete ctx;
+            ClearTimeout();
+            timeout_message = msg;
+            timeout_source = g_timeout_source_new_seconds(seconds);
+            g_source_set_callback(timeout_source, [](gpointer data) -> gboolean {
+                auto* state = static_cast<LoopState*>(data);
+                state->self->Fail(state->timeout_message, state->generation);
+                state->Stop();
                 return G_SOURCE_REMOVE;
-            }, ctx);
+            }, this, nullptr);
+            g_source_attach(timeout_source, g_main_loop_get_context(loop));
         }
 
         void ClearTimeout() {
             if (timeout_source) {
-                g_source_remove(timeout_source);
-                timeout_source = 0;
+                g_source_destroy(timeout_source);
+                g_source_unref(timeout_source);
+                timeout_source = nullptr;
             }
         }
 
@@ -257,18 +264,48 @@ void OpenAIRealtimeAsrClientLinux::RunLoop(std::uint64_t generation, std::vector
             SetTimeout(20, "OpenAI did not return a final transcript in time.");
             soup_websocket_connection_send_text(socket, "{\"type\":\"input_audio_buffer.commit\"}");
         }
-    } state{this, loop, &decoder, generation, std::move(keywords)};
 
-    state.SetTimeout(15, "OpenAI realtime session did not start in time.");
+        bool StartConnect() {
+            g_clear_object(&message);
+            g_clear_object(&session);
+            session = soup_session_new_with_options("timeout", 15, "user-agent", "VoiceStick/Linux", nullptr);
+            message = soup_message_new(SOUP_METHOD_GET, kEndpointHttpUrl);
+            if (!message) {
+                g_clear_object(&session);
+                self->Fail("Invalid OpenAI Realtime URL", generation);
+                return false;
+            }
+            auto* headers = soup_message_get_request_headers(message);
+            const std::string auth = "Bearer " + self->api_key_;
+            soup_message_headers_replace(headers, "Authorization", auth.c_str());
+            connecting = true;
+            soup_session_websocket_connect_async(
+                session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, connect_request,
+                &LoopState::OnConnectFinished, this);
+            return true;
+        }
 
-    soup_session_websocket_connect_async(
-        session, message, nullptr, nullptr, G_PRIORITY_DEFAULT, nullptr,
-        [](GObject* source, GAsyncResult* result, gpointer data) {
+        static void OnConnectFinished(GObject* source, GAsyncResult* result, gpointer data) {
             auto* state = static_cast<LoopState*>(data);
             GError* error = nullptr;
             state->socket = soup_session_websocket_connect_finish(SOUP_SESSION(source), result, &error);
+            state->connecting = false;
+            if (state->self->stop_) {
+                if (error) g_error_free(error);
+                g_main_loop_quit(state->loop);
+                return;
+            }
             if (!state->socket) {
-                state->self->Fail(error && error->message ? error->message : "OpenAI WebSocket failed",
+                const guint status = state->message ? soup_message_get_status(state->message) : 0;
+                if (!state->retried_handshake && IsRetryableHandshakeStatus(status)) {
+                    if (error) g_error_free(error);
+                    state->retried_handshake = true;
+                    if (!state->StartConnect()) {
+                        g_main_loop_quit(state->loop);
+                    }
+                    return;
+                }
+                state->self->Fail(FormatHandshakeError(error, state->message, "OpenAI WebSocket failed"),
                                   state->generation);
                 if (error) g_error_free(error);
                 g_main_loop_quit(state->loop);
@@ -352,13 +389,24 @@ void OpenAIRealtimeAsrClientLinux::RunLoop(std::uint64_t generation, std::vector
 
             const auto update_json = BuildSessionUpdateJson(state->keywords);
             soup_websocket_connection_send_text(state->socket, update_json.c_str());
-        },
-        &state);
+        }
+    } state{this, loop, &decoder, generation, std::move(keywords), g_cancellable_new()};
 
-    const guint flush = g_timeout_add(20, [](gpointer data) -> gboolean {
+    state.SetTimeout(15, "OpenAI realtime session did not start in time.");
+    if (!state.StartConnect()) {
+        state.ClearTimeout();
+        g_object_unref(state.connect_request);
+        g_main_loop_unref(loop);
+        g_main_context_pop_thread_default(context);
+        g_main_context_unref(context);
+        return;
+    }
+
+    GSource* flush = g_timeout_source_new(20);
+    g_source_set_callback(flush, [](gpointer data) -> gboolean {
         auto* state = static_cast<LoopState*>(data);
         if (state->self->stop_) {
-            g_main_loop_quit(state->loop);
+            state->Stop();
             return G_SOURCE_REMOVE;
         }
         std::vector<QueuedChunk> chunks;
@@ -372,7 +420,7 @@ void OpenAIRealtimeAsrClientLinux::RunLoop(std::uint64_t generation, std::vector
             std::string decode_err;
             if (!state->decoder->Decode(chunk.data, &pcm, &decode_err)) {
                 state->self->Fail(decode_err, state->generation);
-                g_main_loop_quit(state->loop);
+                state->Stop();
                 return G_SOURCE_REMOVE;
             }
             if (!pcm.empty()) {
@@ -390,17 +438,21 @@ void OpenAIRealtimeAsrClientLinux::RunLoop(std::uint64_t generation, std::vector
             }
         }
         return G_SOURCE_CONTINUE;
-    }, &state);
+    }, &state, nullptr);
+    g_source_attach(flush, context);
 
     g_main_loop_run(loop);
     state.ClearTimeout();
-    g_source_remove(flush);
+    g_source_destroy(flush);
+    g_source_unref(flush);
     if (state.socket) {
+        g_signal_handlers_disconnect_by_data(state.socket, &state);
         soup_websocket_connection_close(state.socket, SOUP_WEBSOCKET_CLOSE_NORMAL, nullptr);
         g_object_unref(state.socket);
     }
-    g_object_unref(message);
-    g_object_unref(session);
+    g_object_unref(state.connect_request);
+    g_clear_object(&state.message);
+    g_clear_object(&state.session);
     {
         std::lock_guard lock(mutex_);
         session_active_ = false;

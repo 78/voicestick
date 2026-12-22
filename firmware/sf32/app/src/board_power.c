@@ -63,7 +63,8 @@ bool board_usb_powered(void)
 static struct rt_mutex power_mutex;
 static bool power_mutex_ready;
 static bool peripheral_powered = true;
-static bool mic_needs_power, imu_needs_power, haptic_needs_power;
+static bool mic_needs_power, haptic_needs_power, led_needs_power;
+static bool imu_needs_power;
 
 static void power_lock(void)
 {
@@ -79,7 +80,8 @@ static void power_unlock(void)
 
 static void refresh_peripheral_power_locked(void)
 {
-    bool needed = mic_needs_power || imu_needs_power || haptic_needs_power || board_usb_powered();
+    bool needed = mic_needs_power || haptic_needs_power || led_needs_power || board_usb_powered();
+    needed = needed || imu_needs_power;
     if (needed != peripheral_powered)
     {
         if (!needed)
@@ -98,6 +100,8 @@ void board_refresh_peripheral_power(void)
 
 void board_set_imu_power(bool active)
 {
+    if (board_imu_on_vout1())
+        return;
     power_lock();
     imu_needs_power = active;
     refresh_peripheral_power_locked();
@@ -116,6 +120,14 @@ void board_set_haptic_power(bool active)
 {
     power_lock();
     haptic_needs_power = active;
+    refresh_peripheral_power_locked();
+    power_unlock();
+}
+
+void board_set_led_power(bool active)
+{
+    power_lock();
+    led_needs_power = active;
     refresh_peripheral_power_locked();
     power_unlock();
 }
@@ -170,7 +182,15 @@ static void monitor(void *ctx)
     unsigned stable = 0, candidate = 8;
     while (true)
     {
-        unsigned status = board_usb_powered() ? 4 | (rt_pin_read(39) << 1) | rt_pin_read(40) : 0;
+        /* A1..A2.2 use BQ25185 dual status pins (PA39=STAT1_N, PA40=STAT2_N ->
+         * charging when PA39=1 && PA40=0). A2.3 repurposes PA39 for BMI270.INT1
+         * and drives PA40 solely from MSTP4056H CHRG# (active low when charging). */
+        /* R11 PA39 is INT1 even if the IMU fails to respond. */
+        bool single_chg_pin = board_is_a3() || board_imu_int1_connected();
+        unsigned status = board_usb_powered()
+                              ? (single_chg_pin ? (4 | (rt_pin_read(40) == PIN_LOW ? 2 : 0))
+                                                : (4 | (rt_pin_read(39) << 1) | rt_pin_read(40)))
+                              : 0;
         if (status != candidate)
         {
             stable = 0;

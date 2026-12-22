@@ -256,9 +256,12 @@ struct OverlayWindow::Impl {
     std::uint64_t confirmation_id = 0;
     ConfirmationShortcuts shortcuts;
     bool use_current_field = false;
+    bool editing_started = false;
+    bool setting_draft_programmatically = false;
     bool suppress_close_cancel = false;
     std::function<void(std::uint64_t, std::string, bool)> on_confirm_send;
     std::function<void(std::uint64_t)> on_confirm_cancel;
+    std::function<void(std::uint64_t)> on_confirm_begin_editing;
 
     std::string CurrentDraftText() const {
         if (!draft_editor) return {};
@@ -641,11 +644,21 @@ struct OverlayWindow::Impl {
         if (cb) cb(id, draft, current_field);
     }
 
+    void NotifyEditingStarted() {
+        if (phase != Phase::kConfirmation || editing_started) return;
+        editing_started = true;
+        if (on_confirm_begin_editing) {
+            on_confirm_begin_editing(confirmation_id);
+        }
+    }
+
     void TriggerConfirmCancel() {
         auto cb = on_confirm_cancel;
         const auto id = confirmation_id;
-        HideWindow();
         if (cb) cb(id);
+        if (phase == Phase::kConfirmation) {
+            HideWindow();
+        }
     }
 
     void EnsureWindow() {
@@ -850,8 +863,38 @@ struct OverlayWindow::Impl {
 
         auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft_editor));
         g_signal_connect(buffer, "changed", reinterpret_cast<GCallback>(+[](GtkTextBuffer*, gpointer data) {
-            static_cast<Impl*>(data)->UpdateConfirmButtons();
+            auto* self = static_cast<Impl*>(data);
+            if (!self->setting_draft_programmatically) {
+                self->NotifyEditingStarted();
+            }
+            self->UpdateConfirmButtons();
         }), this);
+
+        auto* editor_click = gtk_gesture_click_new();
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(editor_click), GTK_PHASE_CAPTURE);
+        g_signal_connect(editor_click, "pressed",
+                         reinterpret_cast<GCallback>(+[](GtkGestureClick*, int, double, double, gpointer data) {
+                             static_cast<Impl*>(data)->NotifyEditingStarted();
+                         }),
+                         this);
+        gtk_widget_add_controller(draft_editor, GTK_EVENT_CONTROLLER(editor_click));
+
+        auto* editor_key = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(editor_key, GTK_PHASE_CAPTURE);
+        g_signal_connect(editor_key, "key-pressed",
+                         reinterpret_cast<GCallback>(+[](GtkEventControllerKey*, guint keyval, guint,
+                                                         GdkModifierType state, gpointer data) -> gboolean {
+                             const bool is_escape = keyval == GDK_KEY_Escape;
+                             const bool is_ctrl_enter =
+                                 (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
+                                 (state & GDK_CONTROL_MASK) != 0;
+                             if (!is_escape && !is_ctrl_enter) {
+                                 static_cast<Impl*>(data)->NotifyEditingStarted();
+                             }
+                             return FALSE;
+                         }),
+                         this);
+        gtk_widget_add_controller(draft_editor, editor_key);
 
         g_signal_connect(confirm_cancel_button, "clicked", reinterpret_cast<GCallback>(+[](GtkButton*, gpointer data) {
             static_cast<Impl*>(data)->TriggerConfirmCancel();
@@ -999,6 +1042,7 @@ struct OverlayWindow::Impl {
         ResetGeometry();
         phase = Phase::kPreview;
         use_current_field = false;
+        editing_started = false;
         target_level = 0.0;
         level = 0.0;
         wave_phase = 0.0;
@@ -1504,7 +1548,8 @@ struct OverlayWindow::Impl {
                           const std::string& value,
                           const ConfirmationShortcuts& next_shortcuts,
                           std::function<void(std::uint64_t, std::string, bool)> on_send,
-                          std::function<void(std::uint64_t)> on_cancel) {
+                          std::function<void(std::uint64_t)> on_cancel,
+                          std::function<void(std::uint64_t)> on_begin_editing) {
         CancelTimers();
         EnsureWindow();
         const bool was_visible = gtk_widget_get_visible(window);
@@ -1524,17 +1569,21 @@ struct OverlayWindow::Impl {
         confirmation_id = id;
         shortcuts = next_shortcuts;
         use_current_field = false;
+        editing_started = false;
         on_confirm_send = std::move(on_send);
         on_confirm_cancel = std::move(on_cancel);
+        on_confirm_begin_editing = std::move(on_begin_editing);
         text = value;
         hint.clear();
         active_output_mode_text.clear();
 
         auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft_editor));
+        setting_draft_programmatically = true;
         gtk_text_buffer_set_text(buffer, value.c_str(), -1);
         GtkTextIter start;
         gtk_text_buffer_get_start_iter(buffer, &start);
         gtk_text_buffer_place_cursor(buffer, &start);
+        setting_draft_programmatically = false;
 
         gtk_widget_set_visible(preview_scroller, FALSE);
         gtk_widget_set_visible(hint_label, FALSE);
@@ -1761,8 +1810,10 @@ void OverlayWindow::ShowPausedConfirmation(
     const std::string& text,
     const ConfirmationShortcuts& shortcuts,
     std::function<void(std::uint64_t, std::string, bool)> on_send,
-    std::function<void(std::uint64_t)> on_cancel) {
-    impl_->ShowConfirmation(confirmation_id, text, shortcuts, std::move(on_send), std::move(on_cancel));
+    std::function<void(std::uint64_t)> on_cancel,
+    std::function<void(std::uint64_t)> on_begin_editing) {
+    impl_->ShowConfirmation(confirmation_id, text, shortcuts, std::move(on_send),
+                            std::move(on_cancel), std::move(on_begin_editing));
 }
 
 void OverlayWindow::UpdateConfirmationShortcuts(const ConfirmationShortcuts& shortcuts) {

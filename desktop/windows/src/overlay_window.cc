@@ -411,9 +411,10 @@ void OverlayWindow::ShowPausedFinal(const std::string& text, bool supports_shake
         SendMessageW(draft_edit_, EM_SETSEL, 0, 0);
         SendMessageW(draft_edit_, EM_EMPTYUNDOBUFFER, 0, 0);
     }
+    confirmation_has_secondary_button_ = has_secondary_button;
     SetWindowTextW(confirmation_status_, L"");
     SetWindowTextW(send_button_, has_primary_button ? kSendTitle : L"Send");
-    SetWindowTextW(cancel_button_, supports_shake ? kCancelShakeTitle
+    SetWindowTextW(cancel_button_, (supports_shake && !editing_draft_) ? kCancelShakeTitle
                        : (has_secondary_button ? kCancelSideTitle : L"Cancel"));
     retrying_paste_ = false;
     mode_ = Mode::kPaused;
@@ -530,9 +531,11 @@ bool OverlayWindow::CreateConfirmationControls() {
 void OverlayWindow::BeginDraftEditing() {
     if (!confirmation_active_ || editing_draft_) return;
     editing_draft_ = true;
+    SetWindowTextW(cancel_button_, confirmation_has_secondary_button_ ? kCancelSideTitle : L"Cancel");
     ShowWindow(draft_edit_, SW_SHOWNA);
     LayoutConfirmationControls();
     SetFocus(draft_edit_);
+    if (on_begin_editing_confirmation) on_begin_editing_confirmation();
 }
 
 void OverlayWindow::SetConfirmationMode(bool active) {

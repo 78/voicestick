@@ -13,9 +13,10 @@ struct ConfirmationShortcuts {
     bool operator==(const ConfirmationShortcuts&) const = default;
 
     static ConfirmationShortcuts ForDevice(std::string_view hardware,
-                                           const std::vector<std::string>& buttons) {
+                                           const std::vector<std::string>& buttons,
+                                           bool allow_shake_cancel = true) {
         ConfirmationShortcuts shortcuts;
-        if (hardware == "magiclick_2p5" || hardware == "stick_s3") {
+        if (allow_shake_cancel && (hardware == "magiclick_2p5" || hardware == "stick_s3")) {
             shortcuts.cancel = "Shake";
         } else {
             for (const auto& b : buttons) {

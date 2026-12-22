@@ -1416,13 +1416,27 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
     assert(!ble_ptr->stopped_imu.empty() && ble_ptr->stopped_imu.back() == "5A74");
 
     assert(coordinator.RestoreLastInputConfirmation());
+    // Starting to edit stops shake cancellation and ignores subsequent shakes.
+    const auto stopped_before_edit = ble_ptr->stopped_imu.size();
+    coordinator.BeginEditingConfirmation();
+    assert(ble_ptr->stopped_imu.size() == stopped_before_edit + 1 && ble_ptr->stopped_imu.back() == "5A74");
+    EmitShakeSamples(*ble_ptr, "5A74");
+    assert(ui.hide_overlay_count == 1);
+
+    // Dismissing after editing preserves the edited text for restore.
+    ui.edited_confirmation = "edited draft";
+    coordinator.DismissPendingConfirmation();
+    assert(ui.hide_overlay_count == 2);
+    assert(coordinator.RestoreLastInputConfirmation());
+    assert(ui.paused_finals.back() == "edited draft");
+
     ui.edited_confirmation = "edited";
     input.paste_succeeds = false;
     coordinator.ConfirmPendingPaste();
-    assert(ui.paused_finals.size() == 2);
+    assert(ui.paused_finals.size() == 3);
     assert(!input.attempted_enter && input.used_current_field);
     assert(ui.concealed_confirmations == 1);
-    assert(ui.paste_here_prompts == 2);
+    assert(ui.paste_here_prompts == 3);
     assert(input.pasted_text.empty());
 
     input.paste_succeeds = true;
@@ -1431,7 +1445,7 @@ void TestCoordinatorPrimaryPausesAndHostShakeCancelsConfirmation() {
     assert(input.pasted_text == "edited");
     assert(input.used_current_field && !input.pasted_enter);
     assert(ui.concealed_confirmations == 2);
-    assert(ui.hide_overlay_count == 2);
+    assert(ui.hide_overlay_count == 3);
 }
 
 void TestCoordinatorCloudOutputWithManualAndImmediateConfirmation() {

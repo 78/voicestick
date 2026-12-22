@@ -14,6 +14,7 @@ final class OpenAIRealtimeASRClient: ASRClient {
         var committed = false
         var itemID: String?
         var partialText = ""
+        var hasRetriedConnection = false
 
         init(id: UUID, decoder: OpusPCMDecoder, keywords: [String]) {
             self.id = id
@@ -36,6 +37,7 @@ final class OpenAIRealtimeASRClient: ASRClient {
 
     private let apiKey: String
     private let queue = DispatchQueue(label: "VoiceStick.OpenAIRealtimeASRClient")
+    private var urlSession: URLSession?
     private var socket: URLSessionWebSocketTask?
     private var configuredKeywords: [String]?
     private var turn: Turn?
@@ -57,6 +59,7 @@ final class OpenAIRealtimeASRClient: ASRClient {
 
     deinit {
         socket?.cancel(with: .goingAway, reason: nil)
+        urlSession?.invalidateAndCancel()
     }
 
     func start(options: ASRSessionOptions) -> Bool {
@@ -107,14 +110,20 @@ final class OpenAIRealtimeASRClient: ASRClient {
         }
 
         if socket != nil, configuredKeywords == active.keywords { return }
+        startTimeout(for: active, seconds: 15, message: "OpenAI realtime session did not start in time.")
+        openSocket(for: active)
+    }
+
+    private func openSocket(for active: Turn) {
         closeSocket()
         var request = URLRequest(url: Self.endpoint)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        let task = URLSession.shared.webSocketTask(with: request)
+        let session = URLSession(configuration: .ephemeral)
+        urlSession = session
+        let task = session.webSocketTask(with: request)
         socket = task
         task.resume()
         receive(from: task)
-        startTimeout(for: active, seconds: 15, message: "OpenAI realtime session did not start in time.")
         var transcription: [String: Any] = ["model": Self.model]
         if !active.keywords.isEmpty {
             transcription["keywords"] = active.keywords
@@ -181,7 +190,7 @@ final class OpenAIRealtimeASRClient: ASRClient {
             guard let self, let socket, let error else { return }
             self.queue.async {
                 guard self.socket === socket else { return }
-                self.fail(error.localizedDescription)
+                self.handleTransportError(error, from: socket)
             }
         }
     }
@@ -196,10 +205,23 @@ final class OpenAIRealtimeASRClient: ASRClient {
                     self.handle(message)
                     if self.socket === socket { self.receive(from: socket) }
                 case .failure(let error):
-                    self.fail(error.localizedDescription)
+                    self.handleTransportError(error, from: socket)
                 }
             }
         }
+    }
+
+    private func handleTransportError(_ error: Error, from socket: URLSessionWebSocketTask) {
+        let statusCode = (socket.response as? HTTPURLResponse)?.statusCode
+        let message = statusCode.map { "\(error.localizedDescription) (HTTP \($0))" } ?? error.localizedDescription
+        if let active = turn, configuredKeywords == nil, !active.hasRetriedConnection,
+           let statusCode, statusCode == 502 || statusCode == 503 || statusCode == 504 {
+            active.hasRetriedConnection = true
+            NSLog("OpenAI realtime retrying with fresh connection after HTTP \(statusCode)")
+            openSocket(for: active)
+            return
+        }
+        fail(message)
     }
 
     private func handle(_ message: URLSessionWebSocketTask.Message) {
@@ -276,6 +298,8 @@ final class OpenAIRealtimeASRClient: ASRClient {
     private func closeSocket() {
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
         configuredKeywords = nil
         lastCompletedItemID = nil
     }

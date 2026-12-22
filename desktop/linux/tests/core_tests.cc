@@ -288,6 +288,13 @@ public:
         last_confirmation_shortcuts = shortcuts;
         ShowPausedFinal(text, device_id);
     }
+    void SetConfirmationShortcuts(const std::optional<std::string>&,
+                                  const ConfirmationShortcuts& shortcuts) override {
+        last_confirmation_shortcuts = shortcuts;
+    }
+    std::optional<std::string> CurrentConfirmationDraft(const std::optional<std::string>&) override {
+        return current_confirmation_draft;
+    }
     void ShowConfirmationSendFailure(const std::optional<std::string>&) override {
         ++send_failure_count;
     }
@@ -335,6 +342,7 @@ public:
     std::function<void()> error_completion;
     std::uint64_t last_confirmation_id = 0;
     ConfirmationShortcuts last_confirmation_shortcuts;
+    std::optional<std::string> current_confirmation_draft;
     int send_failure_count = 0;
     bool has_recoverable_input_set = false;
     int show_listening_count = 0;
@@ -1415,6 +1423,27 @@ void TestCoordinatorShakeCancelDuringPausedConfirmation() {
 
     assert(!ble_ptr->stopped_imu.empty() && ble_ptr->stopped_imu.back() == "5A74");
     assert(ui.hide_overlay_count > 0);
+
+    // Restoring and beginning to edit disables shake cancellation and clears the Shake shortcut.
+    const auto hide_count_before_restore = ui.hide_overlay_count;
+    assert(coordinator.RestoreLastInputConfirmation());
+    assert(ui.last_confirmation_shortcuts.cancel == "Shake");
+    const auto stopped_before_edit = ble_ptr->stopped_imu.size();
+    coordinator.BeginEditingConfirmation(ui.last_confirmation_id);
+    assert(ble_ptr->stopped_imu.size() == stopped_before_edit + 1 && ble_ptr->stopped_imu.back() == "5A74");
+    assert(ui.last_confirmation_shortcuts.cancel.empty());
+    send_imu(3000, 0);
+    send_imu(3020, 3200);
+    send_imu(3080, -3200);
+    send_imu(3140, 3200);
+    assert(ui.hide_overlay_count == hide_count_before_restore);
+
+    // Dismissing after editing preserves the edited draft for the next restore.
+    ui.current_confirmation_draft = "edited shake draft";
+    coordinator.DismissPendingConfirmation(ui.last_confirmation_id);
+    assert(ui.hide_overlay_count == hide_count_before_restore + 1);
+    assert(coordinator.RestoreLastInputConfirmation());
+    assert(ui.paused_finals.back() == "edited shake draft");
 }
 
 void TestCoordinatorSecondaryDoubleClickAndWraparound() {
@@ -1472,6 +1501,10 @@ void TestCoordinatorBatteryAndFirmwareRequirementAndShortcuts() {
     assert(c3.cancel == "Side" && c3.send == "Main");
     const auto mc = ConfirmationShortcuts::ForDevice("magiclick_2p5", {"primary"});
     assert(mc.cancel == "Shake" && mc.send == "Main");
+    const auto mc_editing = ConfirmationShortcuts::ForDevice("magiclick_2p5", {"primary"}, false);
+    assert(mc_editing.cancel.empty() && mc_editing.send == "Main");
+    const auto s3_editing = ConfirmationShortcuts::ForDevice("stick_s3", {"primary", "secondary"}, false);
+    assert(s3_editing.cancel == "Side" && s3_editing.send == "Main");
 }
 
 void TestMotionInputAndBridgeProtocol() {

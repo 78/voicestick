@@ -54,12 +54,14 @@ private:
 
     bool StartReusableSession(AsrSessionOptions options);
     bool SendStartSession();
+    bool TrySendStartSessionOnReadySocket();
     void CancelReusableSession();
     void ShutdownReusableConnection();
     void CloseReusableWebSocketLocked();
     void RunReusableWebSocket();
     void FlushQueuedAudioChunks();
-    void ReceiveOneReusable(HINTERNET websocket, ByteVector* message);
+    void ReceiveOneReusable(HINTERNET websocket, ByteVector* message, bool* reconnect_stale_session);
+    bool TryReconnectStaleSession(HINTERNET websocket);
     void HandleCloudTextMessage(std::string_view message);
     void RunSessionTimeouts(std::stop_token stop);
     void SetSessionTimeout(std::chrono::seconds duration);
@@ -107,6 +109,7 @@ private:
     AsrSessionOptions session_options_;
     bool cloud_supports_text_ = false;
     bool cloud_text_requested_ = false;
+    bool reused_connection_ = false;
     OpenAIOpusDecoder decoder_;
     std::size_t openai_pcm_samples_ = 0;
     std::string realtime_item_;

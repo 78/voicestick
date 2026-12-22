@@ -6,11 +6,10 @@ struct ConfirmationShortcuts: Equatable {
     let cancel: String?
     let send: String?
 
-    init(hardware: String? = nil, buttons: [String]? = nil) {
-        switch hardware {
-        case "magiclick_2p5", "stick_s3":
+    init(hardware: String? = nil, buttons: [String]? = nil, allowShakeCancel: Bool = true) {
+        if allowShakeCancel && (hardware == "magiclick_2p5" || hardware == "stick_s3") {
             cancel = "Shake"
-        default:
+        } else {
             cancel = buttons?.contains("secondary") == true ? "Side" : nil
         }
         send = buttons?.contains("primary") == true ? "Main" : nil

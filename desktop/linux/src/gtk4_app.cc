@@ -866,6 +866,9 @@ void Gtk4App::ShowPausedConfirmation(std::uint64_t confirmation_id,
             },
             [this](std::uint64_t id) {
                 if (coordinator_) coordinator_->DismissPendingConfirmation(id);
+            },
+            [this](std::uint64_t id) {
+                if (coordinator_) coordinator_->BeginEditingConfirmation(id);
             });
     });
 }

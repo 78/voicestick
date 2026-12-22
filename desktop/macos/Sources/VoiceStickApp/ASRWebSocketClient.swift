@@ -95,10 +95,12 @@ final class ASRWebSocketClient: ASRClient {
     private let queue = DispatchQueue(label: "VoiceStick.ASRWebSocketClient")
     // The main queue uses this ID to reject callbacks from canceled or superseded sessions.
     private var callbackSessionID: String?
+    private var urlSession: URLSession?
     private var webSocket: URLSessionWebSocketTask?
     private var connectionState: ConnectionState = .disconnected
     private var sessionState: SessionState = .idle
     private var currentSessionID: String?
+    private var hasRetriedConnection = false
     private var queuedAudioChunks: [QueuedAudioChunk] = []
     private var latestSessionTranscript = ""
     private var emittedDefiniteSegmentKeys: Set<String> = []
@@ -121,7 +123,7 @@ final class ASRWebSocketClient: ASRClient {
     init(
         config: AppConfig,
         cloudHeartbeatInterval: TimeInterval = 25,
-        cloudIdleTimeout: TimeInterval = 30 * 60,
+        cloudIdleTimeout: TimeInterval = 10 * 60,
         sessionStartTimeout: TimeInterval = 15,
         sessionFinishTimeout: TimeInterval = 20
     ) {
@@ -135,6 +137,7 @@ final class ASRWebSocketClient: ASRClient {
     deinit {
         cloudHeartbeat?.cancel()
         webSocket?.cancel(with: .goingAway, reason: nil)
+        urlSession?.invalidateAndCancel()
     }
 
     @discardableResult
@@ -201,6 +204,7 @@ final class ASRWebSocketClient: ASRClient {
         expireIdleCloudConnection()
         cloudIdleSince = nil
         currentSessionID = sessionID
+        hasRetriedConnection = false
         sessionOptions = options
         latestSessionTranscript = ""
         emittedDefiniteSegmentKeys.removeAll(keepingCapacity: true)
@@ -245,7 +249,10 @@ final class ASRWebSocketClient: ASRClient {
         connectionState = .connecting
         cloudSupportsText = false
         NSLog("ASR websocket connect provider=\(config.asrProvider.rawValue) request_id=\(connectID)")
-        let task = URLSession.shared.webSocketTask(with: request)
+        urlSession?.invalidateAndCancel()
+        let session = URLSession(configuration: .ephemeral)
+        urlSession = session
+        let task = session.webSocketTask(with: request)
         webSocket = task
         task.resume()
         receiveLoop()
@@ -341,6 +348,7 @@ final class ASRWebSocketClient: ASRClient {
         latestSessionTranscript = ""
         emittedDefiniteSegmentKeys.removeAll(keepingCapacity: true)
         currentSessionID = nil
+        hasRetriedConnection = false
         sessionState = .idle
     }
 
@@ -350,6 +358,8 @@ final class ASRWebSocketClient: ASRClient {
         cloudPingPending = false
         cloudIdleSince = nil
         guard let task = webSocket else {
+            urlSession?.invalidateAndCancel()
+            urlSession = nil
             connectionState = .disconnected
             return
         }
@@ -363,6 +373,8 @@ final class ASRWebSocketClient: ASRClient {
 
         task.cancel(with: .goingAway, reason: nil)
         webSocket = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
         connectionState = .disconnected
     }
 
@@ -397,9 +409,47 @@ final class ASRWebSocketClient: ASRClient {
             self.queue.async {
                 guard self.webSocket === task else { return }
                 self.cloudPingPending = false
-                if let error { self.failSession(error.localizedDescription) }
+                if let error {
+                    self.handleTransportError(error, from: task, context: "ping")
+                }
             }
         }
+    }
+
+    private static func httpStatusCode(for task: URLSessionWebSocketTask) -> Int? {
+        (task.response as? HTTPURLResponse)?.statusCode
+    }
+
+    private static func isRetryableHandshakeStatus(_ statusCode: Int?) -> Bool {
+        guard let statusCode else { return false }
+        return statusCode == 502 || statusCode == 503 || statusCode == 504
+    }
+
+    private static func formattedTransportError(_ error: Error, for task: URLSessionWebSocketTask) -> String {
+        if let statusCode = httpStatusCode(for: task) {
+            return "\(error.localizedDescription) (HTTP \(statusCode))"
+        }
+        return error.localizedDescription
+    }
+
+    private func handleTransportError(_ error: Error, from task: URLSessionWebSocketTask, context: String) {
+        let statusCode = Self.httpStatusCode(for: task)
+        let message = Self.formattedTransportError(error, for: task)
+        NSLog("ASR \(context) error: \(message)")
+        if sessionState == .idle || connectionState == .closing {
+            closeWebSocket(sendFinishConnection: false)
+            return
+        }
+        let canRetryHandshake = connectionState == .connecting && Self.isRetryableHandshakeStatus(statusCode)
+        let canRetryStaleConnection = connectionState == .ready
+        if sessionState == .starting, !hasRetriedConnection, canRetryHandshake || canRetryStaleConnection {
+            hasRetriedConnection = true
+            NSLog("ASR retrying with fresh connection after \(context) error: \(message)")
+            closeWebSocket(sendFinishConnection: false)
+            connectWebSocket()
+            return
+        }
+        failSession(message)
     }
 
     private func failSession(_ message: String, upgradeURL: URL? = nil) {
@@ -491,12 +541,11 @@ final class ASRWebSocketClient: ASRClient {
             frame.append(compressed)
             sendingTask.send(.data(frame)) { [weak self] error in
                 if let error {
-                    NSLog("ASR send event error: \(error.localizedDescription)")
                     self?.queue.async {
                         guard let self, self.webSocket === sendingTask,
                               sessionID == nil || sessionID == self.currentSessionID
                         else { return }
-                        self.failSession(error.localizedDescription)
+                        self.handleTransportError(error, from: sendingTask, context: "send event")
                     }
                     return
                 }
@@ -526,13 +575,8 @@ final class ASRWebSocketClient: ASRClient {
                 }
             case .failure(let error):
                 self.queue.async {
-                    guard self.webSocket === receivingTask else { return }
-                    NSLog("ASR receive error: \(error.localizedDescription)")
-                    if self.sessionState == .idle || self.connectionState == .closing {
-                        self.closeWebSocket(sendFinishConnection: false)
-                    } else {
-                        self.failSession(error.localizedDescription)
-                    }
+                    guard let receivingTask, self.webSocket === receivingTask else { return }
+                    self.handleTransportError(error, from: receivingTask, context: "receive")
                 }
             }
         }

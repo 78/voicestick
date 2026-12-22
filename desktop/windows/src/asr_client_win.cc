@@ -40,9 +40,14 @@ constexpr int kAsrConnectTimeoutMs = 5000;
 constexpr int kAsrSendTimeoutMs = 5000;
 constexpr int kAsrReceiveTimeoutMs = 15000;
 constexpr DWORD kAsrWebSocketCloseTimeoutMs = 1000;
+constexpr DWORD kCloudKeepAliveIntervalMs = 25000;
 constexpr auto kSessionStartTimeout = std::chrono::seconds(15);
 constexpr auto kSessionFinishTimeout = std::chrono::seconds(20);
-constexpr auto kCloudIdleTimeout = std::chrono::minutes(30);
+constexpr auto kCloudIdleTimeout = std::chrono::minutes(10);
+
+bool IsRetryableHandshakeStatus(std::string_view status_code) {
+    return status_code == "502" || status_code == "503" || status_code == "504";
+}
 
 void SetAsrWinHttpTimeouts(HINTERNET handle) {
     if (!handle) return;
@@ -113,11 +118,12 @@ bool AsrClientWin::StartReusableSession(AsrSessionOptions options) {
             return false;
         }
         callback_generation_->fetch_add(1);
-        session_options_ = std::move(options);
+        session_options_ = options;
         openai_pcm_samples_ = 0;
         realtime_item_.clear();
         emitted_definite_segment_keys_.clear();
         cloud_text_requested_ = false;
+        reused_connection_ = has_ready_websocket;
         current_session_id_ = GenerateSessionId();
         latest_session_transcript_.clear();
         queued_audio_chunks_.clear();
@@ -130,9 +136,49 @@ bool AsrClientWin::StartReusableSession(AsrSessionOptions options) {
         }
         SetSessionTimeout(kSessionStartTimeout);
     }
-    if (has_ready_websocket) return SendStartSession();
+    if (has_ready_websocket) {
+        if (UsesOpenAI()) return SendStartSession();
+        if (TrySendStartSessionOnReadySocket()) return true;
+        // Stale idle socket failed synchronously; tear down and open a fresh connection once.
+        ShutdownReusableConnection();
+        {
+            std::lock_guard lock(mutex_);
+            if (session_state_ != SessionState::kIdle) {
+                last_start_error_ = "ASR session already active";
+                return false;
+            }
+            callback_generation_->fetch_add(1);
+            session_options_ = std::move(options);
+            openai_pcm_samples_ = 0;
+            realtime_item_.clear();
+            emitted_definite_segment_keys_.clear();
+            cloud_text_requested_ = false;
+            reused_connection_ = false;
+            current_session_id_ = GenerateSessionId();
+            latest_session_transcript_.clear();
+            queued_audio_chunks_.clear();
+            session_state_ = SessionState::kStarting;
+            connection_state_ = ConnectionState::kConnecting;
+            cloud_supports_text_ = false;
+            last_realtime_item_.clear();
+            cancelled_ = false;
+            SetSessionTimeout(kSessionStartTimeout);
+        }
+    }
     worker_ = std::thread([this] { RunReusableWebSocket(); });
     return true;
+}
+
+bool AsrClientWin::TrySendStartSessionOnReadySocket() {
+    std::lock_guard lock(mutex_);
+    if (session_state_ != SessionState::kStarting) return true;
+    if (connection_state_ == ConnectionState::kConnecting && !reused_connection_) return true;
+    if (!websocket_) return false;
+    auto options = session_options_;
+    if (!cloud_supports_text_) options.cloud_text_profile.reset();
+    cloud_text_requested_ = options.cloud_text_profile.has_value();
+    const auto frame = AsrProtocol::MakeStartSessionFrame(config_, current_session_id_, options);
+    return SendFrame(websocket_, frame);
 }
 
 bool AsrClientWin::SendStartSession() {
@@ -217,6 +263,7 @@ void AsrClientWin::ShutdownReusableConnection() {
         current_session_id_.clear();
         latest_session_transcript_.clear();
         emitted_definite_segment_keys_.clear();
+        reused_connection_ = false;
         session_state_ = SessionState::kIdle;
         connection_state_ = ConnectionState::kDisconnected;
     }
@@ -250,20 +297,7 @@ void AsrClientWin::RunReusableWebSocket() {
         return;
     }
 
-    HINTERNET session = WinHttpOpen(L"VoiceStick/Windows", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) {
-        FailReusableSession("Failed to start ASR network session: " + LastErrorText());
-        return;
-    }
-    SetAsrWinHttpTimeouts(session);
     std::wstring host(components.lpszHostName, components.dwHostNameLength);
-    HINTERNET connect = WinHttpConnect(session, host.c_str(), components.nPort, 0);
-    if (!connect) {
-        CloseHandles(session, nullptr, nullptr, nullptr);
-        FailReusableSession("Failed to connect ASR host: " + LastErrorText());
-        return;
-    }
     const DWORD flags = components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
     std::wstring path_and_query;
     if (components.lpszUrlPath && components.dwUrlPathLength > 0) {
@@ -273,91 +307,132 @@ void AsrClientWin::RunReusableWebSocket() {
         path_and_query.append(components.lpszExtraInfo, components.dwExtraInfoLength);
     }
     if (path_and_query.empty()) path_and_query = L"/";
-    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path_and_query.c_str(), nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!request) {
-        CloseHandles(session, connect, request, nullptr);
-        FailReusableSession("Failed to create ASR request: " + LastErrorText());
-        return;
-    }
-    SetAsrWinHttpTimeouts(request);
 
-    if (UsesOpenAI()) {
-        AddHeader(request, "Authorization", "Bearer " + config_.ActiveApiKey());
-    } else {
-        AddHeader(request, "X-Api-Key", config_.ActiveApiKey());
-        AddHeader(request, "X-Api-Request-Id", GenerateSessionId());
-        AddHeader(request, "X-Api-Sequence", "-1");
-        AddHeader(request, "X-VoiceStick-Text", "1");
-        if (!config_.paired_device_ids.empty()) {
-            AddHeader(request, "X-Device-Id", config_.paired_device_ids.front());
+    while (!cancelled_) {
+        HINTERNET session = nullptr;
+        HINTERNET connect = nullptr;
+        HINTERNET request = nullptr;
+        HINTERNET websocket = nullptr;
+        for (int attempt = 0; attempt < 2 && !cancelled_; ++attempt) {
+            session = WinHttpOpen(L"VoiceStick/Windows", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!session) {
+                FailReusableSession("Failed to start ASR network session: " + LastErrorText());
+                return;
+            }
+            SetAsrWinHttpTimeouts(session);
+            connect = WinHttpConnect(session, host.c_str(), components.nPort, 0);
+            if (!connect) {
+                CloseHandles(session, nullptr, nullptr, nullptr);
+                FailReusableSession("Failed to connect ASR host: " + LastErrorText());
+                return;
+            }
+            request = WinHttpOpenRequest(connect, L"GET", path_and_query.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+            if (!request) {
+                CloseHandles(session, connect, request, nullptr);
+                FailReusableSession("Failed to create ASR request: " + LastErrorText());
+                return;
+            }
+            SetAsrWinHttpTimeouts(request);
+
+            if (UsesOpenAI()) {
+                AddHeader(request, "Authorization", "Bearer " + config_.ActiveApiKey());
+            } else {
+                AddHeader(request, "X-Api-Key", config_.ActiveApiKey());
+                AddHeader(request, "X-Api-Request-Id", GenerateSessionId());
+                AddHeader(request, "X-Api-Sequence", "-1");
+                AddHeader(request, "X-VoiceStick-Text", "1");
+                if (!config_.paired_device_ids.empty()) {
+                    AddHeader(request, "X-Device-Id", config_.paired_device_ids.front());
+                }
+            }
+
+            if (!WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) {
+                CloseHandles(session, connect, request, nullptr);
+                FailReusableSession("Failed to prepare ASR WebSocket upgrade");
+                return;
+            }
+            DWORD keepalive_interval = kCloudKeepAliveIntervalMs;
+            WinHttpSetOption(request, WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE_INTERVAL,
+                             &keepalive_interval, sizeof(keepalive_interval));
+            if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(request, nullptr)) {
+                const auto err = LastErrorText();
+                CloseHandles(session, connect, request, nullptr);
+                FailReusableSession("ASR WebSocket handshake failed: " + err);
+                return;
+            }
+
+            websocket = WinHttpWebSocketCompleteUpgrade(request, 0);
+            if (!websocket) {
+                const auto status_code = QueryStatusCode(request);
+                CloseHandles(session, connect, request, nullptr);
+                session = nullptr;
+                connect = nullptr;
+                request = nullptr;
+                if (attempt == 0 && !cancelled_ && IsRetryableHandshakeStatus(status_code)) {
+                    continue;
+                }
+                FailReusableSession(status_code.empty()
+                                    ? "ASR WebSocket upgrade failed"
+                                    : "ASR WebSocket upgrade failed: HTTP " + status_code);
+                return;
+            }
+            break;
         }
-    }
-
-    if (!WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) {
-        CloseHandles(session, connect, request, nullptr);
-        FailReusableSession("Failed to prepare ASR WebSocket upgrade");
-        return;
-    }
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, nullptr)) {
-        CloseHandles(session, connect, request, nullptr);
-        FailReusableSession("ASR WebSocket handshake failed");
-        return;
-    }
-
-    HINTERNET websocket = WinHttpWebSocketCompleteUpgrade(request, 0);
-    if (!websocket) {
-        const auto status_code = QueryStatusCode(request);
-        CloseHandles(session, connect, request, nullptr);
-        FailReusableSession(status_code.empty()
-                            ? "ASR WebSocket upgrade failed"
-                            : "ASR WebSocket upgrade failed: HTTP " + status_code);
-        return;
-    }
-    SetAsrWinHttpTimeouts(websocket);
-    DWORD close_timeout = kAsrWebSocketCloseTimeoutMs;
-    WinHttpSetOption(websocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT, &close_timeout, sizeof(close_timeout));
-    WinHttpCloseHandle(request);
-    request = nullptr;
-
-    AsrSessionOptions connection_options;
-    bool should_open;
-    {
-        std::lock_guard lock(mutex_);
-        should_open = !cancelled_;
-        if (should_open) {
-            websocket_ = websocket;
-            connection_options = session_options_;
+        if (!websocket || cancelled_) {
+            CloseHandles(session, connect, request, websocket);
+            return;
         }
-    }
-    if (should_open && UsesOpenAI()) {
-        bool sent = false;
+        SetAsrWinHttpTimeouts(websocket);
+        DWORD close_timeout = kAsrWebSocketCloseTimeoutMs;
+        WinHttpSetOption(websocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT, &close_timeout, sizeof(close_timeout));
+        WinHttpCloseHandle(request);
+        request = nullptr;
+
+        AsrSessionOptions connection_options;
+        bool should_open;
         {
             std::lock_guard lock(mutex_);
-            if (websocket_ == websocket) {
-                sent = SendTextFrame(websocket, OpenAITranscriptionSessionUpdate(connection_options.hotwords));
+            should_open = !cancelled_;
+            if (should_open) {
+                websocket_ = websocket;
+                connection_options = session_options_;
             }
         }
-        if (!sent) {
-            FailReusableSession("Could not configure the OpenAI Realtime session.");
+        if (should_open && UsesOpenAI()) {
+            bool sent = false;
+            {
+                std::lock_guard lock(mutex_);
+                if (websocket_ == websocket) {
+                    sent = SendTextFrame(websocket, OpenAITranscriptionSessionUpdate(connection_options.hotwords));
+                }
+            }
+            if (!sent) {
+                FailReusableSession("Could not configure the OpenAI Realtime session.");
+            }
+        } else if (should_open) {
+            connection_options.cloud_text_profile.reset();
+            SendReusableFrameOrFail(AsrProtocol::MakeStartConnectionFrame(config_, connection_options),
+                                    "start ASR connection");
         }
-    } else if (should_open) {
-        connection_options.cloud_text_profile.reset();
-        SendReusableFrameOrFail(AsrProtocol::MakeStartConnectionFrame(config_, connection_options),
-                                "start ASR connection");
+        bool reconnect_stale_session = false;
+        ByteVector message;
+        while (!cancelled_ && !reconnect_stale_session) {
+            ReceiveOneReusable(websocket, &message, &reconnect_stale_session);
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (websocket_ == websocket) websocket_ = nullptr;
+            if (!reconnect_stale_session) {
+                connection_state_ = ConnectionState::kDisconnected;
+            }
+        }
+        CloseHandles(session, connect, request, websocket);
+        if (!reconnect_stale_session) break;
     }
-    ByteVector message;
-    while (!cancelled_) {
-        ReceiveOneReusable(websocket, &message);
-    }
-    {
-        std::lock_guard lock(mutex_);
-        if (websocket_ == websocket) websocket_ = nullptr;
-        connection_state_ = ConnectionState::kDisconnected;
-    }
-    CloseHandles(session, connect, request, websocket);
 }
 
 void AsrClientWin::FlushQueuedAudioChunks() {
@@ -386,7 +461,21 @@ bool AsrClientWin::SendFrame(HINTERNET websocket, const ByteVector& frame) {
                                 static_cast<DWORD>(frame.size())) == ERROR_SUCCESS;
 }
 
-void AsrClientWin::ReceiveOneReusable(HINTERNET websocket, ByteVector* message) {
+bool AsrClientWin::TryReconnectStaleSession(HINTERNET websocket) {
+    std::lock_guard lock(mutex_);
+    if (cancelled_ || UsesOpenAI() || websocket_ != websocket ||
+        session_state_ != SessionState::kStarting || !reused_connection_) {
+        return false;
+    }
+    reused_connection_ = false;
+    connection_state_ = ConnectionState::kConnecting;
+    cloud_supports_text_ = false;
+    cloud_text_requested_ = false;
+    websocket_ = nullptr;
+    return true;
+}
+
+void AsrClientWin::ReceiveOneReusable(HINTERNET websocket, ByteVector* message, bool* reconnect_stale_session) {
     std::array<std::uint8_t, 64 * 1024> buffer{};
     DWORD bytes_read = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};
@@ -396,11 +485,19 @@ void AsrClientWin::ReceiveOneReusable(HINTERNET websocket, ByteVector* message) 
     if (result == ERROR_WINHTTP_TIMEOUT) return;
     if (result != ERROR_SUCCESS) {
         if (cancelled_.load()) return;
+        if (TryReconnectStaleSession(websocket)) {
+            *reconnect_stale_session = true;
+            return;
+        }
         FailReusableSession("ASR WebSocket receive failed: " + std::to_string(result));
         return;
     }
     if (cancelled_.load()) return;
     if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+        if (TryReconnectStaleSession(websocket)) {
+            *reconnect_stale_session = true;
+            return;
+        }
         FailReusableSession("ASR WebSocket disconnected");
         return;
     }
@@ -453,6 +550,7 @@ void AsrClientWin::SetSessionTimeout(std::chrono::seconds duration) {
 }
 
 void AsrClientWin::MarkSessionIdle() {
+    reused_connection_ = false;
     session_state_ = SessionState::kIdle;
     if (!UsesOpenAI() && connection_state_ == ConnectionState::kReady) {
         SetSessionTimeout(kCloudIdleTimeout);
@@ -695,6 +793,7 @@ void AsrClientWin::HandleReusableResponse(std::span<const std::uint8_t> data) {
         {
             std::lock_guard lock(mutex_);
             if (session_state_ == SessionState::kStarting && response.session_id == current_session_id_) {
+                reused_connection_ = false;
                 session_state_ = SessionState::kStreaming;
                 SetSessionTimeout(std::chrono::seconds(0));
                 should_flush = true;
@@ -856,6 +955,7 @@ void AsrClientWin::FailReusableSession(const std::string& message, std::optional
         current_session_id_.clear();
         partial_text = std::exchange(latest_session_transcript_, {});
         generation = callback_generation_->load();
+        reused_connection_ = false;
         session_state_ = SessionState::kIdle;
         connection_state_ = ConnectionState::kDisconnected;
     }
@@ -882,6 +982,7 @@ bool AsrClientWin::SendReusableFrameOrFail(const ByteVector& frame, const std::s
         current_session_id_.clear();
         partial_text = std::exchange(latest_session_transcript_, {});
         generation = callback_generation_->load();
+        reused_connection_ = false;
         session_state_ = SessionState::kIdle;
         connection_state_ = ConnectionState::kDisconnected;
         should_notify = !was_cancelled && had_active_session;

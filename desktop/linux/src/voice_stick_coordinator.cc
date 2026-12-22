@@ -379,6 +379,17 @@ bool VoiceStickCoordinator::RestoreLastInputConfirmation() {
     return RestoreLastInputConfirmation(last_recoverable_device_id_);
 }
 
+void VoiceStickCoordinator::BeginEditingConfirmation(std::uint64_t confirmation_id) {
+    if (pending_paste_state_.kind != PendingPasteKind::kPaused ||
+        (confirmation_id != 0 && pending_paste_state_.confirmation_id != confirmation_id) ||
+        pending_paste_state_.editing_started) {
+        return;
+    }
+    pending_paste_state_.editing_started = true;
+    StopShakeCancellation();
+    RefreshConfirmationShortcuts();
+}
+
 void VoiceStickCoordinator::ConfirmPendingPaste(std::uint64_t confirmation_id,
                                                 const std::string& edited_text,
                                                 bool use_current_field) {
@@ -397,6 +408,12 @@ void VoiceStickCoordinator::DismissPendingConfirmation(std::uint64_t confirmatio
     if (pending_paste_state_.IsIdle() ||
         (confirmation_id != 0 && pending_paste_state_.confirmation_id != confirmation_id)) {
         return;
+    }
+    if (pending_paste_state_.kind == PendingPasteKind::kPaused) {
+        if (const auto edited = ui_->CurrentConfirmationDraft(active_device_id_);
+            edited && !TrimWhitespace(*edited).empty()) {
+            RememberInput(*edited);
+        }
     }
     StopShakeCancellation();
     pending_paste_state_ = {};
@@ -1158,6 +1175,7 @@ void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const I
         }
     }
     if (session_state_ == SessionState::kPausedConfirmation &&
+        !pending_paste_state_.editing_started &&
         shake_device_id_.has_value() && *shake_device_id_ == device_id &&
         pending_paste_state_.kind == PendingPasteKind::kPaused) {
         auto it = device_imu_caps_.find(device_id);
@@ -1173,6 +1191,7 @@ void VoiceStickCoordinator::HandleImuFrame(const std::string& device_id, const I
 }
 
 void VoiceStickCoordinator::StartShakeCancellationIfSupported(const std::string& device_id) {
+    if (pending_paste_state_.editing_started) return;
     if (shake_device_id_ == device_id) return;
     auto it = device_imu_caps_.find(device_id);
     if (it == device_imu_caps_.end() || !it->second.has_accel || it->second.accel_lsb_per_g == 0) {
@@ -1830,10 +1849,11 @@ void VoiceStickCoordinator::CommitPendingPaste(const std::string& text, bool use
 
 void VoiceStickCoordinator::CompletePendingPaste(const std::string& text, bool use_current_field) {
     const bool should_press_enter = use_current_field ? false : config_.auto_enter;
+    const bool allow_shake_cancel = !pending_paste_state_.editing_started;
     RememberInput(text);
     const bool pasted = input_injector_->Paste(text, should_press_enter);
     if (!pasted) {
-        EnterPausedConfirmation(text, "paste_failed");
+        EnterPausedConfirmation(text, "paste_failed", allow_shake_cancel);
         ui_->ShowConfirmationSendFailure(active_device_id_);
         return;
     }
@@ -1850,7 +1870,8 @@ ConfirmationShortcuts VoiceStickCoordinator::ShortcutsForDevice(const std::optio
     std::lock_guard lock(firmware_mutex_);
     auto it = firmware_info_by_device_id_.find(*device_id);
     if (it == firmware_info_by_device_id_.end()) return {};
-    return ConfirmationShortcuts::ForDevice(it->second.hardware, it->second.buttons);
+    return ConfirmationShortcuts::ForDevice(
+        it->second.hardware, it->second.buttons, !pending_paste_state_.editing_started);
 }
 
 void VoiceStickCoordinator::RefreshConfirmationShortcuts() {
@@ -1903,6 +1924,12 @@ void VoiceStickCoordinator::CancelPendingPaste(const std::string& device_id) {
         return;
     }
     if (active_device_id_ != device_id) return;
+    if (pending_paste_state_.kind == PendingPasteKind::kPaused) {
+        if (const auto edited = ui_->CurrentConfirmationDraft(active_device_id_);
+            edited && !TrimWhitespace(*edited).empty()) {
+            RememberInput(*edited);
+        }
+    }
     StopShakeCancellation();
     pending_paste_state_ = {};
     FinishRecognitionCycle();
@@ -2230,16 +2257,21 @@ void VoiceStickCoordinator::EnterPendingConfirmation(const std::string& text, st
     });
 }
 
-void VoiceStickCoordinator::EnterPausedConfirmation(const std::string& text, std::string_view reason) {
+void VoiceStickCoordinator::EnterPausedConfirmation(const std::string& text, std::string_view reason,
+                                                    bool allow_shake_cancel) {
     const auto confirmation_id = next_confirmation_id_++;
-    pending_paste_state_ = {PendingPasteKind::kPaused, confirmation_id, text};
+    pending_paste_state_ = {PendingPasteKind::kPaused, confirmation_id, text, !allow_shake_cancel};
     SetSessionState(SessionState::kPausedConfirmation, reason);
     ui_->SetStatus("Awaiting confirmation");
     ui_->ShowPausedConfirmation(confirmation_id, text, active_device_id_,
                                 ShortcutsForDevice(active_device_id_));
     if (active_device_id_) {
         ble_->StopAudioIn(*active_device_id_);
-        StartShakeCancellationIfSupported(*active_device_id_);
+        if (allow_shake_cancel) {
+            StartShakeCancellationIfSupported(*active_device_id_);
+        } else {
+            StopShakeCancellation();
+        }
     }
     SendUiStateForActiveDevice("pending_confirmation");
 }

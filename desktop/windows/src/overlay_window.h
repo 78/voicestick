@@ -38,6 +38,7 @@ public:
 
     std::function<void()> on_send_confirmation;
     std::function<void()> on_cancel_confirmation;
+    std::function<void()> on_begin_editing_confirmation;
     void ShowError(const std::string& text, std::function<void()> on_complete);
     void Hide(std::function<void()> on_hidden = {});
     void SetThemeColor(OverlayThemeColor color);
@@ -106,6 +107,7 @@ private:
     UINT confirmation_font_dpi_ = 0;
     bool confirmation_active_ = false;
     bool editing_draft_ = false;
+    bool confirmation_has_secondary_button_ = false;
     RECT draft_area_{};
     bool retrying_paste_ = false;
     Mode mode_ = Mode::kHidden;
