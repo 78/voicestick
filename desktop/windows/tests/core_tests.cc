@@ -1731,15 +1731,17 @@ void TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError() {
     ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 3));
     ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 4, 600));
     ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 5, 660));
-    asr_ptr->on_error("ASR timeout", "discard this partial");
-    assert(ui.paused_finals.back() == "discard this partial");
+    asr_ptr->on_error("ASR timeout", "latest partial");
+    assert(ui.paused_finals.back() == "latest partial");
 
     ble_ptr->on_button_event("5A74", "secondary", true, 4000);
     ble_ptr->on_button_event("5A74", "secondary", false, 4100);
     assert(ble_ptr->sent_displays.back().scene == "idle");
     assert(input.pasted_text == "already recognized");
+    // Cancelling skips paste but keeps the most recent transcript for explicit restore.
     assert(coordinator.RestoreLastInputConfirmation());
-    assert(ui.paused_finals.back() == "already recognized");
+    assert(ui.paused_finals.back() == "latest partial");
+    assert(input.pasted_text == "already recognized");
 }
 
 void TestHapticControl() {
@@ -1983,7 +1985,7 @@ int main() {
         if (kind == _CRT_ASSERT || kind == _CRT_ERROR) {
             std::fprintf(stderr, "%s\n", message);
             std::fflush(stderr);
-            std::abort();
+            std::_Exit(EXIT_FAILURE);
         }
         return 0;
     });
