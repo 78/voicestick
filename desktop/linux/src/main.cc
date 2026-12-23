@@ -5,6 +5,13 @@
 #include <adwaita.h>
 
 int main(int argc, char** argv) {
+    // Prefer X11/XWayland when DISPLAY is available so GNOME honors always-on-top,
+    // non-activating input hints, click-through masks, and explicit overlay placement.
+    if (!g_getenv("GDK_BACKEND")) {
+        if (const char* display = g_getenv("DISPLAY"); display && display[0] != '\0') {
+            g_setenv("GDK_BACKEND", "x11,wayland", FALSE);
+        }
+    }
     adw_init();
     auto* application = adw_application_new("me.voicestick.VoiceStick", G_APPLICATION_DEFAULT_FLAGS);
     voicestick::LogApp(std::string("VoiceStick ") + VOICESTICK_VERSION_STR + " starting");

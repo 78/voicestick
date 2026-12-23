@@ -8,6 +8,7 @@
 #include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 #include <atspi/atspi.h>
+#include <gdk/x11/gdkx.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -33,7 +34,7 @@ constexpr const char* kRemoteDesktop = "org.freedesktop.portal.RemoteDesktop";
 constexpr guint32 kDeviceKeyboard = 1;
 constexpr guint32 kDevicePointer = 2;
 constexpr guint32 kPersistUntilRevoked = 2;
-constexpr guint kClipboardSettleMs = 120;
+constexpr guint kClipboardSettleMs = 50;
 constexpr guint kPortalFocusMs = 180;
 constexpr guint kPortalKeyStepMs = 20;
 constexpr guint kEnterAfterPasteMs = 120;
@@ -42,6 +43,16 @@ bool IsWaylandSession() {
     if (const char* wd = g_getenv("WAYLAND_DISPLAY"); wd && wd[0] != '\0') return true;
     if (const char* st = g_getenv("XDG_SESSION_TYPE"); st && std::string_view(st) == "wayland") return true;
     return false;
+}
+
+bool NeedsManualX11ClipboardBridge() {
+    if (!IsWaylandSession()) return false;
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return true;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    const bool is_x11 = GDK_IS_X11_DISPLAY(display);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    return !is_x11;
 }
 
 struct AtspiBudget {
@@ -354,7 +365,7 @@ GSourceFuncs kX11SourceFuncs = {
 } // namespace
 
 InputInjectorLinux::InputInjectorLinux(GtkApplication* application) : application_(application) {
-    if (IsWaylandSession()) {
+    if (NeedsManualX11ClipboardBridge()) {
         EnsureX11Clipboard();
     }
 }
@@ -459,7 +470,7 @@ void InputInjectorLinux::ReplySelectionRequest(void* raw_event) {
 }
 
 void InputInjectorLinux::CopyToClipboard(const std::string& text) {
-    if (IsWaylandSession()) {
+    if (NeedsManualX11ClipboardBridge()) {
         OfferX11Clipboard(text);
     }
     auto* display = gdk_display_get_default();
@@ -887,18 +898,18 @@ void InputInjectorLinux::FinishPaste() {
             if (pending_enter_) ScheduleX11Enter();
             return;
         }
-    } else {
-        CopyToClipboard(pending_text_);
-        if (InsertWithAtspi(pending_text_)) {
-            LogApp("Inserted text through AT-SPI");
-            if (pending_enter_ && portal_ready_ && !portal_session_path_.empty()) {
-                SchedulePortalEnter();
-            }
+    } else if (portal_ready_ && !portal_session_path_.empty()) {
+        if (InjectPortalCtrlV(pending_enter_)) {
+            LogApp("Pasted through RemoteDesktop portal");
             return;
         }
     }
     EnsurePortalKeyboard([this](bool granted) {
         if (!granted) {
+            if (IsWaylandSession() && InsertWithAtspi(pending_text_)) {
+                LogApp("Inserted text through AT-SPI");
+                return;
+            }
             LogApp("Automatic paste is not available; use Ctrl+V");
             NotifyCopied();
             if (on_paste_failed) on_paste_failed(pending_text_);
