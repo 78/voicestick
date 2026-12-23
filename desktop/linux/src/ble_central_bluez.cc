@@ -342,12 +342,17 @@ struct BleCentralBluez::Impl {
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
         std::shared_ptr<AudioInputStream> audio_input = std::make_shared<AudioInputStream>();
+        struct ImuRequest {
+            bool include_gyro = false;
+            int rate_hz = 0;
+            int lease_ms = 0;
+            bool hold = false;
+            bool operator==(const ImuRequest&) const = default;
+        };
         std::uint16_t imu_stream_id = 0;
-        std::uint64_t imu_request_gen = 0;
-        bool imu_in_flight = false;
-        bool imu_include_gyro = false;
-        bool imu_hold = false;
-        int imu_rate_hz = 0;
+        bool imu_rpc_pending = false;
+        std::optional<ImuRequest> requested_imu;
+        std::optional<ImuRequest> running_imu;
         std::optional<std::uint16_t> last_input_seq;
         std::uint32_t buttons_mask = 0;
         bool initialized = false;
@@ -946,6 +951,74 @@ struct BleCentralBluez::Impl {
         LogBle("Legacy get_device_info + ready sent to " + device_id);
     }
 
+    void UpdateImuStream(const std::string& device_id) {
+        std::uint16_t old_stream = 0;
+        std::optional<DeviceProtocolState::ImuRequest> request;
+        {
+            std::lock_guard lock(mutex);
+            auto it = proto_states.find(device_id);
+            if (it == proto_states.end() || !it->second.initialized || !it->second.info || !it->second.info->imu) {
+                return;
+            }
+            auto& state = it->second;
+            if (state.imu_rpc_pending || state.requested_imu == state.running_imu) {
+                return;
+            }
+            if (state.imu_stream_id == 0 && !state.requested_imu) {
+                state.running_imu.reset();
+                return;
+            }
+            state.imu_rpc_pending = true;
+            old_stream = std::exchange(state.imu_stream_id, 0);
+            if (old_stream != 0) {
+                state.running_imu.reset();
+            } else {
+                request = state.requested_imu;
+            }
+        }
+        if (old_stream != 0) {
+            SendRpc(device_id, [old_stream](std::uint32_t rpc_id) {
+                return BleProtocol::RpcStreamStop(rpc_id, old_stream);
+            }, [this, token = alive_token, device_id](std::optional<ControlRpcResponse>) {
+                if (!token->load()) return;
+                {
+                    std::lock_guard lock(mutex);
+                    auto it = proto_states.find(device_id);
+                    if (it == proto_states.end()) return;
+                    it->second.imu_rpc_pending = false;
+                }
+                UpdateImuStream(device_id);
+            });
+            return;
+        }
+        if (!request) return;
+        const std::string axes = request->include_gyro ? "6axis" : "3axis";
+        SendRpc(device_id, [axes, req = *request](std::uint32_t rpc_id) {
+            return BleProtocol::RpcStreamStartImu(rpc_id, axes, req.rate_hz, req.lease_ms, req.hold);
+        }, [this, token = alive_token, device_id, req = *request](std::optional<ControlRpcResponse> resp) {
+            if (!token->load()) return;
+            bool changed = false;
+            {
+                std::lock_guard lock(mutex);
+                auto it = proto_states.find(device_id);
+                if (it == proto_states.end()) return;
+                auto& state = it->second;
+                state.imu_rpc_pending = false;
+                if (!resp || resp->is_error || !resp->stream_id) {
+                    LogBle("stream.start(imu) failed for " + device_id);
+                    state.running_imu.reset();
+                } else {
+                    state.imu_stream_id = *resp->stream_id;
+                    state.running_imu = req;
+                }
+                changed = state.requested_imu != req;
+            }
+            if (changed) {
+                UpdateImuStream(device_id);
+            }
+        });
+    }
+
     void SetAudioInput(const std::string& id, std::optional<InteractionMode> mode, bool confirmation_press = false) {
         std::shared_ptr<AudioInputStream> audio;
         std::optional<AudioInputStream::Request> request;
@@ -1108,9 +1181,7 @@ struct BleCentralBluez::Impl {
                     if (state_it->second.imu_stream_id == *ev.stream_id) {
                         imu_closed = true;
                         state_it->second.imu_stream_id = 0;
-                        state_it->second.imu_include_gyro = false;
-                        state_it->second.imu_hold = false;
-                        state_it->second.imu_rate_hz = 0;
+                        state_it->second.running_imu.reset();
                     }
                     if (state_it->second.input_stream_id == *ev.stream_id) {
                         state_it->second.input_stream_id = 0;
@@ -1893,9 +1964,7 @@ void BleCentralBluez::StopAudioIn(const std::string& id) {
 }
 
 void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, int rate_hz, int lease_ms, bool hold) {
-    std::uint16_t previous_stream_id = 0;
     std::uint16_t renew_stream_id = 0;
-    std::uint64_t request_gen = 0;
     {
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->proto_states.find(device_id);
@@ -1903,73 +1972,22 @@ void BleCentralBluez::StartImu(const std::string& device_id, bool include_gyro, 
             !it->second.info || !it->second.info->imu) {
             return;
         }
-        if (it->second.imu_stream_id != 0 &&
-            it->second.imu_include_gyro == include_gyro &&
-            it->second.imu_hold == hold &&
-            it->second.imu_rate_hz == rate_hz) {
+        const Impl::DeviceProtocolState::ImuRequest req{include_gyro, rate_hz, lease_ms, hold};
+        if (!it->second.imu_rpc_pending &&
+            it->second.imu_stream_id != 0 &&
+            it->second.running_imu == req) {
+            it->second.requested_imu = req;
             if (hold) return;
             renew_stream_id = it->second.imu_stream_id;
         } else {
-            if (it->second.imu_in_flight &&
-                it->second.imu_include_gyro == include_gyro &&
-                it->second.imu_hold == hold &&
-                it->second.imu_rate_hz == rate_hz) {
-                return;
-            }
-            previous_stream_id = it->second.imu_stream_id;
-            it->second.imu_stream_id = 0;
-            request_gen = ++it->second.imu_request_gen;
-            it->second.imu_in_flight = true;
-            it->second.imu_include_gyro = include_gyro;
-            it->second.imu_hold = hold;
-            it->second.imu_rate_hz = rate_hz;
+            it->second.requested_imu = req;
         }
     }
     if (renew_stream_id != 0) {
         impl_->SendControlNotification(device_id, BleProtocol::RpcStreamRenewNotification(renew_stream_id));
         return;
     }
-    const std::string axes = include_gyro ? "6axis" : "3axis";
-    auto start_new = [this, device_id, axes, rate_hz, lease_ms, hold, request_gen] {
-        impl_->SendRpc(device_id, [axes, rate_hz, lease_ms, hold](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStartImu(rpc_id, axes, rate_hz, lease_ms, hold);
-        }, [this, device_id, request_gen](std::optional<ControlRpcResponse> resp) {
-            if (!impl_->alive) return;
-            std::uint16_t stale_id = 0;
-            {
-                std::lock_guard lock(impl_->mutex);
-                auto it = impl_->proto_states.find(device_id);
-                if (it == impl_->proto_states.end()) return;
-                const bool wanted = it->second.imu_in_flight && it->second.imu_request_gen == request_gen;
-                if (wanted) {
-                    it->second.imu_in_flight = false;
-                }
-                if (!resp || resp->is_error || !resp->stream_id) {
-                    LogBle("stream.start(imu) failed for " + device_id);
-                    return;
-                }
-                if (!wanted) {
-                    stale_id = *resp->stream_id;
-                } else {
-                    it->second.imu_stream_id = *resp->stream_id;
-                }
-            }
-            if (stale_id != 0) {
-                impl_->SendRpc(device_id, [stale_id](std::uint32_t rpc_id) {
-                    return BleProtocol::RpcStreamStop(rpc_id, stale_id);
-                });
-            }
-        });
-    };
-    if (previous_stream_id != 0) {
-        impl_->SendRpc(device_id, [previous_stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, previous_stream_id);
-        }, [start_new = std::move(start_new)](std::optional<ControlRpcResponse>) {
-            start_new();
-        });
-    } else {
-        start_new();
-    }
+    impl_->UpdateImuStream(device_id);
 }
 
 void BleCentralBluez::RenewImu(const std::string& device_id) {
@@ -1978,32 +1996,25 @@ void BleCentralBluez::RenewImu(const std::string& device_id) {
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->proto_states.find(device_id);
         if (it == impl_->proto_states.end() || !it->second.initialized) return;
-        stream_id = it->second.imu_stream_id;
+        if (it->second.requested_imu == it->second.running_imu) {
+            stream_id = it->second.imu_stream_id;
+        }
     }
     if (stream_id != 0) {
         impl_->SendControlNotification(device_id, BleProtocol::RpcStreamRenewNotification(stream_id));
+    } else {
+        impl_->UpdateImuStream(device_id);
     }
 }
 
 void BleCentralBluez::StopImu(const std::string& device_id) {
-    std::uint16_t stream_id = 0;
     {
         std::lock_guard lock(impl_->mutex);
         auto it = impl_->proto_states.find(device_id);
         if (it == impl_->proto_states.end() || !it->second.initialized) return;
-        stream_id = it->second.imu_stream_id;
-        it->second.imu_stream_id = 0;
-        ++it->second.imu_request_gen;
-        it->second.imu_in_flight = false;
-        it->second.imu_include_gyro = false;
-        it->second.imu_hold = false;
-        it->second.imu_rate_hz = 0;
+        it->second.requested_imu.reset();
     }
-    if (stream_id != 0) {
-        impl_->SendRpc(device_id, [stream_id](std::uint32_t rpc_id) {
-            return BleProtocol::RpcStreamStop(rpc_id, stream_id);
-        });
-    }
+    impl_->UpdateImuStream(device_id);
 }
 
 std::vector<std::string> BleCentralBluez::ConnectedReadyDeviceIds() const {
