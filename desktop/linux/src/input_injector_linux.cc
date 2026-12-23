@@ -11,6 +11,7 @@
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <linux/input-event-codes.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -34,6 +35,7 @@ constexpr guint32 kDevicePointer = 2;
 constexpr guint32 kPersistUntilRevoked = 2;
 constexpr guint kClipboardSettleMs = 120;
 constexpr guint kPortalFocusMs = 180;
+constexpr guint kPortalKeyStepMs = 20;
 constexpr guint kEnterAfterPasteMs = 120;
 
 bool IsWaylandSession() {
@@ -290,12 +292,12 @@ void PortalCall(GDBusConnection* connection,
         wait);
 }
 
-void PortalKeysymAsync(GDBusConnection* connection, const std::string& session, gint32 keysym, bool press) {
+void PortalKeycodeAsync(GDBusConnection* connection, const std::string& session, gint32 keycode, bool press) {
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
     g_dbus_connection_call(
-        connection, kPortalName, kPortalPath, kRemoteDesktop, "NotifyKeyboardKeysym",
-        g_variant_new("(oa{sv}iu)", session.c_str(), &options, keysym, press ? 1u : 0u),
+        connection, kPortalName, kPortalPath, kRemoteDesktop, "NotifyKeyboardKeycode",
+        g_variant_new("(oa{sv}iu)", session.c_str(), &options, keycode, press ? 1u : 0u),
         nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr,
         [](GObject* source, GAsyncResult* result, gpointer) {
             GError* error = nullptr;
@@ -360,6 +362,8 @@ InputInjectorLinux::InputInjectorLinux(GtkApplication* application) : applicatio
 InputInjectorLinux::~InputInjectorLinux() {
     if (paste_timeout_) g_source_remove(paste_timeout_);
     if (enter_timeout_) g_source_remove(enter_timeout_);
+    if (portal_focus_timeout_) g_source_remove(portal_focus_timeout_);
+    CancelPortalKeySequence();
     if (x11_source_id_) g_source_remove(x11_source_id_);
     HidePortalParentWindow();
     ClosePortalSession();
@@ -475,10 +479,10 @@ bool InputInjectorLinux::InjectX11CtrlV() {
     const KeyCode ctrl = XKeysymToKeycode(display, XK_Control_L);
     const KeyCode v = XKeysymToKeycode(display, XK_v);
     if (ctrl == 0 || v == 0) return false;
-    XTestFakeKeyEvent(display, ctrl, True, CurrentTime);
-    XTestFakeKeyEvent(display, v, True, CurrentTime);
-    XTestFakeKeyEvent(display, v, False, CurrentTime);
-    XTestFakeKeyEvent(display, ctrl, False, CurrentTime);
+    XTestFakeKeyEvent(display, ctrl, True, 0);
+    XTestFakeKeyEvent(display, v, True, 15);
+    XTestFakeKeyEvent(display, v, False, 30);
+    XTestFakeKeyEvent(display, ctrl, False, 45);
     XFlush(display);
     return true;
 }
@@ -521,6 +525,11 @@ void InputInjectorLinux::NotifyCopied() {
 }
 
 void InputInjectorLinux::ClosePortalSession() {
+    CancelPortalKeySequence();
+    if (portal_focus_timeout_) {
+        g_source_remove(portal_focus_timeout_);
+        portal_focus_timeout_ = 0;
+    }
     auto* connection = static_cast<GDBusConnection*>(portal_connection_);
     if (portal_closed_sub_ && connection) {
         g_dbus_connection_signal_unsubscribe(connection, portal_closed_sub_);
@@ -740,22 +749,94 @@ void InputInjectorLinux::EnsurePortalKeyboard(std::function<void(bool)> done) {
     ShowPortalParentWindow();
 }
 
-bool InputInjectorLinux::InjectPortalCtrlV() {
+void InputInjectorLinux::CancelPortalKeySequence() {
+    if (portal_key_timeout_) {
+        g_source_remove(portal_key_timeout_);
+        portal_key_timeout_ = 0;
+    }
+    if (portal_ctrl_held_) {
+        portal_ctrl_held_ = false;
+        auto* connection = static_cast<GDBusConnection*>(portal_connection_);
+        if (connection && !portal_session_path_.empty()) {
+            PortalKeycodeAsync(connection, portal_session_path_, KEY_LEFTCTRL, false);
+        }
+    }
+}
+
+bool InputInjectorLinux::InjectPortalCtrlV(bool press_enter) {
     auto* connection = static_cast<GDBusConnection*>(portal_connection_);
     if (!connection || portal_session_path_.empty()) return false;
-    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, true);
-    PortalKeysymAsync(connection, portal_session_path_, XK_v, true);
-    PortalKeysymAsync(connection, portal_session_path_, XK_v, false);
-    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, false);
+    CancelPortalKeySequence();
+
+    struct KeyStep {
+        gint32 keycode;
+        bool press;
+    };
+    struct KeySequence {
+        InputInjectorLinux* self;
+        std::vector<KeyStep> steps;
+        std::size_t index = 0;
+        bool press_enter = false;
+    };
+
+    portal_ctrl_held_ = true;
+    PortalKeycodeAsync(connection, portal_session_path_, KEY_LEFTCTRL, true);
+
+    auto* seq = new KeySequence{
+        this,
+        {
+            {KEY_V, true},
+            {KEY_V, false},
+            {KEY_LEFTCTRL, false},
+        },
+        0,
+        press_enter,
+    };
+
+    portal_key_timeout_ = g_timeout_add_full(
+        G_PRIORITY_DEFAULT, kPortalKeyStepMs,
+        [](gpointer data) -> gboolean {
+            auto* s = static_cast<KeySequence*>(data);
+            auto* self = s->self;
+            auto* conn = static_cast<GDBusConnection*>(self->portal_connection_);
+            if (!conn || self->portal_session_path_.empty() || s->index >= s->steps.size()) {
+                self->portal_key_timeout_ = 0;
+                self->portal_ctrl_held_ = false;
+                return G_SOURCE_REMOVE;
+            }
+            const KeyStep step = s->steps[s->index++];
+            if (step.keycode == KEY_LEFTCTRL) {
+                self->portal_ctrl_held_ = step.press;
+            }
+            PortalKeycodeAsync(conn, self->portal_session_path_, step.keycode, step.press);
+            if (s->index < s->steps.size()) {
+                return G_SOURCE_CONTINUE;
+            }
+            self->portal_key_timeout_ = 0;
+            if (s->press_enter) {
+                self->SchedulePortalEnter();
+            }
+            return G_SOURCE_REMOVE;
+        },
+        seq,
+        [](gpointer data) { delete static_cast<KeySequence*>(data); });
     return true;
 }
 
 bool InputInjectorLinux::InjectPortalEnter() {
     auto* connection = static_cast<GDBusConnection*>(portal_connection_);
     if (!connection || portal_session_path_.empty()) return false;
-    PortalKeysymAsync(connection, portal_session_path_, XK_Control_L, false);
-    PortalKeysymAsync(connection, portal_session_path_, XK_Return, true);
-    PortalKeysymAsync(connection, portal_session_path_, XK_Return, false);
+    CancelPortalKeySequence();
+    PortalKeycodeAsync(connection, portal_session_path_, KEY_ENTER, true);
+    portal_key_timeout_ = g_timeout_add(kPortalKeyStepMs, [](gpointer data) -> gboolean {
+        auto* self = static_cast<InputInjectorLinux*>(data);
+        self->portal_key_timeout_ = 0;
+        auto* conn = static_cast<GDBusConnection*>(self->portal_connection_);
+        if (conn && !self->portal_session_path_.empty()) {
+            PortalKeycodeAsync(conn, self->portal_session_path_, KEY_ENTER, false);
+        }
+        return G_SOURCE_REMOVE;
+    }, this);
     return true;
 }
 
@@ -781,6 +862,11 @@ bool InputInjectorLinux::Paste(const std::string& text, bool press_enter) {
         g_source_remove(enter_timeout_);
         enter_timeout_ = 0;
     }
+    if (portal_focus_timeout_) {
+        g_source_remove(portal_focus_timeout_);
+        portal_focus_timeout_ = 0;
+    }
+    CancelPortalKeySequence();
     if (paste_timeout_) {
         g_source_remove(paste_timeout_);
         paste_timeout_ = 0;
@@ -818,12 +904,16 @@ void InputInjectorLinux::FinishPaste() {
             if (on_paste_failed) on_paste_failed(pending_text_);
             return;
         }
-        g_timeout_add(kPortalFocusMs, [](gpointer data) -> gboolean {
+        if (portal_focus_timeout_) {
+            g_source_remove(portal_focus_timeout_);
+            portal_focus_timeout_ = 0;
+        }
+        portal_focus_timeout_ = g_timeout_add(kPortalFocusMs, [](gpointer data) -> gboolean {
             auto* self = static_cast<InputInjectorLinux*>(data);
+            self->portal_focus_timeout_ = 0;
             self->CopyToClipboard(self->pending_text_);
-            if (self->InjectPortalCtrlV()) {
+            if (self->InjectPortalCtrlV(self->pending_enter_)) {
                 LogApp("Pasted through RemoteDesktop portal");
-                if (self->pending_enter_) self->SchedulePortalEnter();
             } else {
                 LogApp("RemoteDesktop inject failed; use Ctrl+V");
                 self->NotifyCopied();

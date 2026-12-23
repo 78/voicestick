@@ -32,9 +32,10 @@ private:
     void BeginPortalSession();
     void ShowPortalParentWindow();
     void HidePortalParentWindow();
-    bool InjectPortalCtrlV();
+    bool InjectPortalCtrlV(bool press_enter);
     bool InjectPortalEnter();
     void SchedulePortalEnter();
+    void CancelPortalKeySequence();
     void ClosePortalSession();
 
     GtkApplication* application_ = nullptr;
@@ -42,6 +43,9 @@ private:
     bool pending_enter_ = false;
     guint paste_timeout_ = 0;
     guint enter_timeout_ = 0;
+    guint portal_focus_timeout_ = 0;
+    guint portal_key_timeout_ = 0;
+    bool portal_ctrl_held_ = false;
     void* x11_display_ = nullptr;
     unsigned long x11_window_ = 0;
     unsigned long x11_atom_clipboard_ = 0;
