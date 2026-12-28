@@ -292,6 +292,8 @@ struct OverlayWindow::Impl {
             scope + " textview.voicestick-overlay-editor { font-size: 30px; color: rgba(0,0,0,0.68); "
             "caret-color: rgba(0,0,0,0.68); background-color: transparent; border: none; padding: 4px 2px; }\n" +
             scope + " textview.voicestick-overlay-editor text { background-color: transparent; color: rgba(0,0,0,0.68); }\n" +
+            scope + " textview.voicestick-overlay-editor text selection { "
+            "background-color: rgba(37, 99, 235, 0.24); color: rgba(0,0,0,0.88); }\n" +
             scope + " .voicestick-overlay-failure { font-size: 13px; font-weight: 500; color: rgba(0,0,0,0.68); }\n" +
             scope + " button.voicestick-overlay-cancel { "
             "background-color: rgba(255,255,255,0.84); background-image: none; color: rgba(0,0,0,0.84); "
@@ -644,6 +646,46 @@ struct OverlayWindow::Impl {
         if (cb) cb(id, draft, current_field);
     }
 
+    void ActivateForEditing(guint32 event_time) {
+        if (phase != Phase::kConfirmation || !window) return;
+        if (!gtk_window_is_active(GTK_WINDOW(window))) {
+            if (GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window))) {
+                G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+                if (GDK_IS_X11_SURFACE(surface)) {
+                    Display* xdisplay = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+                    const Window xid = gdk_x11_surface_get_xid(surface);
+                    if (xdisplay && xid) {
+                        const guint32 ts = event_time != GDK_CURRENT_TIME
+                                               ? event_time
+                                               : gdk_x11_get_server_time(surface);
+                        if (ts != GDK_CURRENT_TIME) {
+                            gdk_x11_surface_set_user_time(surface, ts);
+                        }
+                        const Atom active_atom = XInternAtom(xdisplay, "_NET_ACTIVE_WINDOW", False);
+                        if (active_atom != None) {
+                            XEvent ev{};
+                            ev.xclient.type = ClientMessage;
+                            ev.xclient.window = xid;
+                            ev.xclient.message_type = active_atom;
+                            ev.xclient.format = 32;
+                            ev.xclient.data.l[0] = 1; // application source
+                            ev.xclient.data.l[1] = static_cast<long>(ts);
+                            ev.xclient.data.l[2] = 0;
+                            XSendEvent(xdisplay, DefaultRootWindow(xdisplay), False,
+                                       SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+                            XFlush(xdisplay);
+                        }
+                    }
+                }
+                G_GNUC_END_IGNORE_DEPRECATIONS
+            }
+            gtk_window_present(GTK_WINDOW(window));
+        }
+        if (draft_editor && !gtk_widget_has_focus(draft_editor)) {
+            gtk_widget_grab_focus(draft_editor);
+        }
+    }
+
     void NotifyEditingStarted() {
         if (phase != Phase::kConfirmation || editing_started) return;
         editing_started = true;
@@ -772,7 +814,7 @@ struct OverlayWindow::Impl {
         gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(preview_scroller), max_body_h - 48);
         gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
         gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(preview_scroller), FALSE);
-        gtk_widget_set_can_focus(preview_scroller, FALSE);
+        gtk_widget_set_focusable(preview_scroller, FALSE);
         gtk_widget_set_hexpand(preview_scroller, TRUE);
         gtk_widget_add_css_class(preview_scroller, "voicestick-overlay-preview-scroller");
 
@@ -797,6 +839,7 @@ struct OverlayWindow::Impl {
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 0);
         gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(draft_scroller), 200);
         gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(draft_scroller), TRUE);
+        gtk_widget_set_focusable(draft_scroller, FALSE);
         gtk_widget_set_hexpand(draft_scroller, TRUE);
         gtk_widget_set_valign(draft_scroller, GTK_ALIGN_CENTER);
         gtk_widget_set_visible(draft_scroller, FALSE);
@@ -854,7 +897,9 @@ struct OverlayWindow::Impl {
         gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
         gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
         gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(canvas_scroller), FALSE);
-        gtk_widget_set_can_focus(canvas_scroller, FALSE);
+        // Keep canvas_scroller itself unfocusable without disabling can-focus for
+        // its entire descendant subtree (which would block draft_editor focus in GTK4).
+        gtk_widget_set_focusable(canvas_scroller, FALSE);
         gtk_widget_add_css_class(canvas_scroller, "voicestick-overlay-canvas");
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(canvas_scroller), canvas_box);
 
@@ -871,10 +916,14 @@ struct OverlayWindow::Impl {
         }), this);
 
         auto* editor_click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(editor_click), 0);
         gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(editor_click), GTK_PHASE_CAPTURE);
         g_signal_connect(editor_click, "pressed",
-                         reinterpret_cast<GCallback>(+[](GtkGestureClick*, int, double, double, gpointer data) {
-                             static_cast<Impl*>(data)->NotifyEditingStarted();
+                         reinterpret_cast<GCallback>(+[](GtkGestureClick* gesture, int, double, double, gpointer data) {
+                             auto* self = static_cast<Impl*>(data);
+                             self->ActivateForEditing(
+                                 gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture)));
+                             self->NotifyEditingStarted();
                          }),
                          this);
         gtk_widget_add_controller(draft_editor, GTK_EVENT_CONTROLLER(editor_click));
@@ -1052,6 +1101,7 @@ struct OverlayWindow::Impl {
         card_opacity = 0.0;
         if (card) gtk_widget_set_opacity(card, 0.0);
         if (window) {
+            gtk_window_set_focus(GTK_WINDOW(window), nullptr);
             suppress_close_cancel = true;
             gtk_widget_set_visible(window, FALSE);
             suppress_close_cancel = false;
@@ -1397,7 +1447,9 @@ struct OverlayWindow::Impl {
 
         gdk_x11_surface_set_skip_taskbar_hint(surface, TRUE);
         gdk_x11_surface_set_skip_pager_hint(surface, TRUE);
-        gdk_x11_surface_set_user_time(surface, 0);
+        if (!editing_started && !gtk_window_is_active(GTK_WINDOW(window))) {
+            gdk_x11_surface_set_user_time(surface, 0);
+        }
 
         const Atom wm_type = XInternAtom(xdisplay, "_NET_WM_WINDOW_TYPE", False);
         const Atom type_utility = XInternAtom(xdisplay, "_NET_WM_WINDOW_TYPE_UTILITY", False);
